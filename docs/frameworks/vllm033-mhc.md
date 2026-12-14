@@ -230,8 +230,9 @@ draft M42 43.519→29.333 µs。M257 的直接边界调用反而变慢，
 ## TRA-114 review synchronization (2026-12-11)
 
 Packed mHC weights refresh existing buffers in place after weight changes,
-preserving addresses captured by Graph. The boundary custom-op schema declares
-its in-place aliases. The norm path uses the small-row boundary only through
+preserving addresses captured by Graph. The pre-only custom op returns only
+new tensors; Python restores the passthrough residual outside the op, avoiding
+an undeclared input/output alias. The norm path uses the small-row boundary only through
 M=64 and retains Mega for larger rows. Inverse-RoPE version-1 admission cannot
 bypass qualification; compressor fusion declines batch-invariant mode.
 Optional LightOp import/probe failures fall back, while OOM propagates;
