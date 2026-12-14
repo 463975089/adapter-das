@@ -38,6 +38,8 @@ closure 接受空 provider 关键字并保持自己的 scorer；非空 C4 provid
   零跳过；包含隔离子进程对真实 Core 的 bridge 注册及健康检查，以及实际 GLM
   scorer closure 的空/非空 provider 调用。设备检测只用于隔离 ABI 注册测试，
   没有设备算子执行或伪称设备验收。
+- 最终 scorer 修复后的真实合并树完整合同（增加 HY4、all-to-all registry、CPU
+  manifest）178 passed、零跳过；scratch 补齐原仓库 .github 工作流后完整重跑。
 
 这不是新 head 的 HCU 数值、Graph、服务启动或全模型精度验收；合并发布前仍需
 使用最终三仓组合执行设备门禁。TP8 gfx938 不能在只有旧 ABI 的 Core 上启动该优化。
