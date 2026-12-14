@@ -5,14 +5,13 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
-vLLM 0.33 自有 all-to-all provider 经
-[平台注册桥](../../docs/frameworks/vllm033-all2all-providers.md)接入。
-保留未注册后端的官方 communicator；具体传输实现属于 Plugin，不修改 Core。
-
-DeepSeek-V4-Flash-0731 Channel-FP8 的 gfx938 DP8 适配见
-[C4 准入与模型验证记录](../../docs/frameworks/vllm033-dsv4-channel-fp8.md)。
-当前 Core 零修改组合已完成服务及 HumanEval 157/164；保留七题截断，
-同协议 v0.28 对照尚未完成，不能宣称精度无回退或全部发布门禁通过。
+DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
+契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
+非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
+TP8 gfx938 prefill 仍需要显式 Core provider，DP8 保留独立 reduced workspace。
+不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
+CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
+配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。
 
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
@@ -536,3 +535,7 @@ For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existi
 Regression: tests/adapter/test_glm_flashmla_cpu.py exercises real configure, private config ownership, foreign-draft rejection and real Core MRV1 function body. With VLLM_TARGET_ROOT it audits the actual registry/source chain and the 99/100-page layout counterexamples. Each PR branch: 6 CPU tests passed against source snapshots from pinned Core6d95a597b8; also passed against official4ba787ec. This is a source/config contract check, not full live ModelRegistry/backend construction, HCU attention execution, Graph or model accuracy qualification. Rerun target service/MTP3 and HumanEval after deployment; prior model scores do not validate this changed draft route.
 
 GLM4 BF16 NN uses the existing synchronous post-model-load seam, not a new platform bridge. See [paired Plugin layout/rollback validation](../../docs/frameworks/vllm033-glm4-nn.md). The Adapter addition only registers the existing HCU_DISABLE_OPS key glm4_linear_nn.
+
+vLLM 0.33 自有 all-to-all provider 经
+[平台注册桥](../../docs/frameworks/vllm033-all2all-providers.md)接入。
+保留未注册后端的官方 communicator；具体传输实现属于 Plugin，不修改 Core。
