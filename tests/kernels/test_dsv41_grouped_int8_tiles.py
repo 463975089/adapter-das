@@ -73,3 +73,22 @@ def test_graph_replay_consumes_changed_values():
     expected, cols = _reference(x, weight, scales)
     torch.testing.assert_close(out[:, :, cols], expected, rtol=0, atol=0)
     assert not torch.equal(out, initial)
+
+
+@pytest.mark.parametrize("pitch", [4096, 4160])
+@torch.inference_mode()
+def test_prefill_quantization_matches_lightop(pitch):
+    from lightop.quant import per_token_quant_int8
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import _quantize_wo_a, _quantizer
+
+    quantize = _quantizer()
+    if quantize is None:
+        pytest.skip("native LightOP quantizer unavailable")
+    torch.manual_seed(643)
+    x = torch.randn((4096, 8, 4096), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    x[-1].mul_(1e-12)
+    expected, scales = per_token_quant_int8(x.flatten(0, 1))
+    actual, row_scale = _quantize_wo_a(x, quantize, pitch)
+    assert torch.equal(actual[:, :4096], expected)
+    assert torch.equal(row_scale, scales.flatten())

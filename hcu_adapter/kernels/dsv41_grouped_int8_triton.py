@@ -52,6 +52,17 @@ def supports_grouped_projection(device):
     return device.type == 'cuda' and _supported_device(device.index)
 
 
+def _quantize_wo_a(x, quantize, pitch):
+    # A 4096-row PCP8 step has 32768 independent reductions. Two
+    # wavefronts per row reduce cross-wave synchronization on gfx938.
+    rows = x.shape[0]
+    codes = torch.empty((rows * 8, pitch), dtype=torch.int8, device=x.device)
+    scales = torch.empty(rows * 8, dtype=torch.float32, device=x.device)
+    quantize[(rows * 8,)](x, codes, scales, 4096, pitch, 4096, 4096,
+                          num_warps=2 if rows == 4096 else 8, num_stages=1)
+    return codes, scales
+
+
 def try_grouped_projection(x, weight, scale):
     if (not x.is_cuda or x.ndim != 3 or x.shape[1:] != (8, 4096)
             or not 128 <= x.shape[0] <= 16384 or not x.is_contiguous()
@@ -67,10 +78,7 @@ def try_grouped_projection(x, weight, scale):
     rows = x.shape[0]
     # The 64-byte pad breaks the 32 KiB row stride on full prefill batches.
     pitch = 4160 if rows >= 2048 else 4096
-    codes = torch.empty((rows * 8, pitch), dtype=torch.int8, device=x.device)
-    scales = torch.empty(rows * 8, dtype=torch.float32, device=x.device)
-    quantize[(rows * 8,)](x, codes, scales, 4096, pitch, 4096, 4096,
-                          num_warps=8, num_stages=1)
+    codes, scales = _quantize_wo_a(x, quantize, pitch)
     out = x.new_empty((rows, 8, 1024))
     # For exactly one 128-row block, a narrower output tile increases
     # parallelism and the longer reduction tile reduces loop iterations.
@@ -88,7 +96,14 @@ def grouped_projection(x, weight, scale):
     rank = weight.shape[0] // groups
     result = x.new_empty((rows, groups, rank))
     if rows:
-        codes, scales = per_token_quant_int8(x.reshape(rows * groups, width).contiguous())
+        quantize = None
+        if (x.shape == (4096, 8, 4096) and rank == 1024 and x.is_contiguous()
+                and x.dtype == torch.bfloat16 and supports_grouped_projection(x.device)):
+            quantize = _quantizer()
+        if quantize is None:
+            codes, scales = per_token_quant_int8(x.reshape(rows * groups, width).contiguous())
+        else:
+            codes, scales = _quantize_wo_a(x, quantize, width)
         # A full 32K-token PCP8 prefill step supplies 4096 rows per rank.
         # Wider tiles reuse activations across more output channels on gfx938.
         if rows >= 512 and (groups, rank, width) == (8, 1024, 4096) and _supported_device(x.device.index):
