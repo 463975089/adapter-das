@@ -169,6 +169,14 @@ def test_glm_and_c4_accept_the_same_provider_core(monkeypatch):
 
     original = official.rocm_aiter_sparse_attn_indexer
     registrations = []
+    scorers = {}
+    bind_native = glm_sparse_indexer.bind_native
+
+    def capture_native(source, overrides):
+        scorers.update(overrides)
+        return bind_native(source, overrides)
+
+    monkeypatch.setattr(glm_sparse_indexer, 'bind_native', capture_native)
     monkeypatch.setattr(glm_sparse_indexer, '_registered', None)
     monkeypatch.setattr(torch_utils, 'direct_register_custom_op',
                         lambda *args, **kwargs: registrations.append((args, kwargs)))
@@ -179,6 +187,34 @@ def test_glm_and_c4_accept_the_same_provider_core(monkeypatch):
     assert callable(glm_sparse_indexer._register('CUDA'))
     assert len(registrations) == 1
     assert official.rocm_aiter_sparse_attn_indexer is original
+    monkeypatch.setattr(official, 'fp8_mqa_logits_torch', lambda *args: 'glm-prefill')
+    query = NS(shape=(2, 32, 128))
+    keys = NS(shape=(2, 128))
+    assert scorers['rocm_fp8_mqa_logits'](
+        query, (keys, None), None, None, None, provider_path='') == 'glm-prefill'
+    with pytest.raises(RuntimeError, match='cannot use a C4 prefill provider'):
+        scorers['rocm_fp8_mqa_logits'](
+            query, (keys, None), None, None, None, provider_path='foreign.provider')
+
+
+def test_bridge_registers_against_the_real_core_without_device_execution():
+    import os
+    import subprocess
+    import sys
+
+    script = '''
+from unittest.mock import patch
+from hcu_adapter.bridges import vllm as host, vllm_sparse_indexer as bridge
+with patch.object(host, 'detect_hcu', return_value=host.HcuDetection(True, 'gfx936', 'CPU ABI probe')):
+    assert bridge.install()
+    bridge.require_healthy()
+'''
+    environment = dict(os.environ, HCU_ADAPTER_HOST='none',
+                       HCU_VLLM_SPARSE_INDEXER_IMPL='native', HCU_DISABLE_OPS='',
+                       HIP_VISIBLE_DEVICES='', CUDA_VISIBLE_DEVICES='', ROCR_VISIBLE_DEVICES='')
+    result = subprocess.run([sys.executable, '-c', script], env=environment,
+                            text=True, capture_output=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize('architecture', ['gfx936', 'gfx938', 'gfx950'])

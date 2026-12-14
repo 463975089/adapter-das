@@ -5,7 +5,7 @@ import inspect
 import pytest
 
 from hcu_adapter.features.dsa.sparse_indexer_abi import (
-    DEFAULTS, PARAMETERS, require_indexer_abi,
+    DEFAULTS, PARAMETERS, require_indexer_abi, require_paged_abi, require_prefill_abi,
 )
 
 
@@ -51,3 +51,43 @@ def test_uninspected_signatures_fail_closed(change):
     function.__signature__ = inspect.Signature(parameters)
     with pytest.raises(RuntimeError, match='ABI changed'):
         require_indexer_abi(function)
+
+
+@pytest.mark.parametrize('provider', [False, True])
+def test_prefill_scorer_accepts_only_known_keyword_extension(provider):
+    def scorer(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
+        pass
+
+    signature = inspect.signature(scorer)
+    if provider:
+        scorer.__signature__ = signature.replace(parameters=[
+            *signature.parameters.values(),
+            inspect.Parameter('provider_path', inspect.Parameter.KEYWORD_ONLY, default=''),
+        ])
+    require_prefill_abi(scorer)
+    scorer.__signature__ = signature.replace(parameters=[
+        *signature.parameters.values(),
+        inspect.Parameter('provider_path', inspect.Parameter.KEYWORD_ONLY, default=None),
+    ])
+    with pytest.raises(RuntimeError, match='prefill ABI changed'):
+        require_prefill_abi(scorer)
+
+
+@pytest.mark.parametrize('layout', [False, True])
+def test_paged_scorer_accepts_only_known_layout_extension(layout):
+    def scorer(q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len):
+        pass
+
+    signature = inspect.signature(scorer)
+    if layout:
+        scorer.__signature__ = signature.replace(parameters=[
+            *signature.parameters.values(),
+            inspect.Parameter('cache_layout', inspect.Parameter.KEYWORD_ONLY, default='NORMAL'),
+        ])
+    require_paged_abi(scorer)
+    scorer.__signature__ = signature.replace(parameters=[
+        *signature.parameters.values(),
+        inspect.Parameter('cache_layout', inspect.Parameter.KEYWORD_ONLY, default='SHUFFLE'),
+    ])
+    with pytest.raises(RuntimeError, match='paged scorer ABI changed'):
+        require_paged_abi(scorer)

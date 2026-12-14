@@ -26,3 +26,29 @@ def require_indexer_abi(function, *, require_provider=False):
             raise RuntimeError('Core sparse indexer ABI changed')
     if require_provider and tuple(parameters) != extended:
         raise RuntimeError('C4 native prefill requires the explicit Core prefill_logits_provider seam')
+
+
+def require_prefill_abi(function):
+    parameters = inspect.signature(function).parameters
+    names = ('q', 'kv', 'weights', 'cu_seqlen_ks', 'cu_seqlen_ke')
+    if tuple(parameters) not in (names, names + ('provider_path',)):
+        raise RuntimeError('Core sparse indexer prefill ABI changed')
+    for name, parameter in parameters.items():
+        default = '' if name == 'provider_path' else inspect.Parameter.empty
+        kind = (inspect.Parameter.KEYWORD_ONLY if name == 'provider_path'
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if parameter.default != default or parameter.kind != kind:
+            raise RuntimeError('Core sparse indexer prefill ABI changed')
+
+
+def require_paged_abi(function):
+    parameters = inspect.signature(function).parameters
+    names = ('q_fp8', 'kv_cache_fp8', 'weights', 'context_lens', 'block_tables', 'max_model_len')
+    if tuple(parameters) not in (names, names + ('cache_layout',)):
+        raise RuntimeError('Core sparse indexer paged scorer ABI changed')
+    for name, parameter in parameters.items():
+        default = 'NORMAL' if name == 'cache_layout' else inspect.Parameter.empty
+        kind = (inspect.Parameter.KEYWORD_ONLY if name == 'cache_layout'
+                else inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if parameter.default != default or parameter.kind != kind:
+            raise RuntimeError('Core sparse indexer paged scorer ABI changed')
