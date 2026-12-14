@@ -82,7 +82,8 @@ def try_grouped_projection(x, weight, scale):
     out = x.new_empty((rows, 8, 1024))
     # For exactly one 128-row block, a narrower output tile increases
     # parallelism and the longer reduction tile reduces loop iterations.
-    bn, bk = (128, 128) if rows == 128 else (256, 64)
+    # A padded 257-row replay also benefits from the narrower output tile.
+    bn, bk = (128, 128) if rows in (128, 257) else (256, 64)
     _grouped_int8[(triton.cdiv(rows, 128), triton.cdiv(1024, bn), 8)](
         codes, weight, scales, scale, out, rows, pitch, 8, 1024, 4096, 128, bn, bk,
         num_warps=8, matrix_instr_nonkdim=16)
@@ -108,6 +109,10 @@ def grouped_projection(x, weight, scale):
         # Wider tiles reuse activations across more output channels on gfx938.
         if rows >= 512 and (groups, rank, width) == (8, 1024, 4096) and _supported_device(x.device.index):
             bm, bn, bk, warps = 128, 256, 64, 8
+        elif (rows, groups, rank, width) == (257, 8, 1024, 4096) and _supported_device(x.device.index):
+            # Bounded replay has only three row tiles. A shorter reduction
+            # tile retains INT32 accumulation and is faster on gfx938.
+            bm, bn, bk, warps = 128, 128, 128, 8
         elif width >= 256 and rank >= 64 and _supported_device(x.device.index):
             # Decode and its padded verification rows benefit from a longer
             # integer reduction tile. Grow the row tile with the workload so

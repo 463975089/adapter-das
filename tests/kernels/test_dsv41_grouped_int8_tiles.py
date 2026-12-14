@@ -29,7 +29,8 @@ def _reference(x, weight, scales):
     (0, 8, 4096, 1024), (1, 8, 4096, 1024), (12, 8, 4096, 1024),
     (31, 3, 513, 129), (33, 3, 513, 129), (63, 3, 513, 129),
     (65, 3, 513, 129), (72, 8, 4096, 1024), (127, 3, 513, 129),
-    (129, 3, 513, 129), (256, 8, 4096, 1024), (513, 8, 4096, 1024),
+    (129, 3, 513, 129), (256, 8, 4096, 1024), (257, 8, 4096, 1024),
+    (513, 8, 4096, 1024),
     (65, 4, 2048, 256), (129, 5, 3073, 257),
 ])
 @torch.inference_mode()
@@ -92,3 +93,19 @@ def test_prefill_quantization_matches_lightop(pitch):
     actual, row_scale = _quantize_wo_a(x, quantize, pitch)
     assert torch.equal(actual[:, :4096], expected)
     assert torch.equal(row_scale, scales.flatten())
+
+
+@torch.inference_mode()
+def test_padded_replay_matches_grouped_projection():
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, try_grouped_projection,
+    )
+
+    torch.manual_seed(113)
+    x = torch.randn((257, 8, 4096), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(-128, 128, (8192, 4096), device="cuda", dtype=torch.int8)
+    scales = torch.rand((8192, 1), device="cuda") * .02
+    actual = try_grouped_projection(x, weight, scales)
+    if actual is None:
+        pytest.skip("native LightOP quantizer unavailable")
+    assert torch.equal(actual, grouped_projection(x, weight, scales))
