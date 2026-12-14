@@ -86,8 +86,22 @@ These are operator results, not whole-model or serving-performance qualification
 
 ## Exceptional correction-bias values
 
-Native numerical parity above is validated with finite correction/vision bias.
-Structural admission checks metadata, not tensor values. Non-finite bias keeps
+The native-comparison range uses finite effective ranking candidates and at
+least six candidates strictly greater than -10000 in each valid row. Core's
+legacy non-hash path clears each selected candidate to -10000; the provider
+tracks selected experts separately. Structural admission checks metadata, not
+candidate values, so this range is a numerical-parity boundary rather than an
+additional runtime guard.
+
+This distinction also matters for finite bias. With zero logits and
+`bias=[0]*4+[-20000]*380`, the provider returns `[0,1,2,3,4,5]`; the installed
+Core returns `[0,1,2,3,0,0]` because a cleared winner beats the remaining
+candidates. A gfx938 native probe and scalar replay confirm the difference.
+The regression locks in six unique IDs, finite weights and normalization for
+this extreme finite case. We retain that uniqueness contract without claiming
+that arbitrary finite bias magnitudes reproduce Core's sentinel behavior.
+
+Non-finite bias likewise keeps
 the provider's existing robustness policy: NaN candidates are excluded, selected
 NaN/negative-infinite weights are sanitized, and expert IDs stay unique. This is
 not native equivalence for a checkpoint containing NaN or infinite bias.
@@ -100,3 +114,5 @@ weights; the provider emits six distinct IDs and zero weights. These exceptional
 cases are robustness checks, not native-accuracy evidence or recovery of invalid
 model parameters. Version 2 preserves the finite-bias add/sub rounding contract;
 it does not certify non-finite bias as equivalent to Core.
+
+The extreme finite-bias case is included in the 45-case gfx938 provider suite, which passes. Native and scalar probes independently reproduce Core's repeated IDs; no operator arithmetic changed.

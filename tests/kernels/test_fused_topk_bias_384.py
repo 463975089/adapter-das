@@ -210,10 +210,13 @@ def test_correction_bias_roundtrip_matches_native_and_graph(renormalize, indices
         torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("case", ("all_nan", "all_neginf", "partial_neginf", "nan_bigbias", "neg_inf_bias"))
+@pytest.mark.parametrize("case", (
+    "all_nan", "all_neginf", "partial_neginf", "nan_bigbias", "neg_inf_bias",
+    "finite_bias_below_sentinel",
+))
 @torch.inference_mode()
 def test_nan_and_inf_rows_emit_strictly_unique_experts(case: str) -> None:
-    """F-005: NaN/-inf rows must always produce 6 strictly distinct expert IDs."""
+    """NaN/-inf and extreme finite bias must still produce six distinct IDs."""
     dev = torch.device("cuda:0")
     logits = torch.full((4, _EXPERTS), -40.0, dtype=torch.float32, device=dev)
     bias = torch.zeros((_EXPERTS,), dtype=torch.float32, device=dev)
@@ -234,6 +237,12 @@ def test_nan_and_inf_rows_emit_strictly_unique_experts(case: str) -> None:
     elif case == "neg_inf_bias":
         logits.fill_(float("nan"))
         bias.fill_(float("-inf"))
+    elif case == "finite_bias_below_sentinel":
+        # Core clears each winner to -10000 and can reselect it after four
+        # ordinary experts. The provider preserves its unique-expert contract.
+        logits.zero_()
+        bias.fill_(-20000.)
+        bias[:4] = 0.
 
     w, idx = fused_topk_bias_384_k6(
         logits,
@@ -249,6 +258,9 @@ def test_nan_and_inf_rows_emit_strictly_unique_experts(case: str) -> None:
         routed_scaling_factor=1.0,
     )
     assert torch.isfinite(w).all()
+    if case == "finite_bias_below_sentinel":
+        assert torch.equal(idx, torch.arange(_TOPK, device=dev, dtype=idx.dtype).expand_as(idx))
+        torch.testing.assert_close(w.sum(dim=1), torch.ones(4, device=dev), atol=1e-6, rtol=1e-6)
     for row in range(idx.shape[0]):
         row_ids = idx[row].tolist()
         assert len(set(row_ids)) == _TOPK, f"{case} row {row} duplicated expert ids: {row_ids}"
