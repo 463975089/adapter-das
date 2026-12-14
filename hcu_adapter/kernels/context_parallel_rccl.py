@@ -154,7 +154,7 @@ def cp_compress_plan(cuq, cuk, cuc, mapping, reverse, index, local_index, batch,
         else:
             compressed_reverse.fill_(-1)
     lengths = (cuq[1:] - cuq[:-1]).clamp(max=tail_size)
-    cu_tail[0] = 0
+    cu_tail[:1].zero_()
     torch.cumsum(lengths, 0, dtype=torch.int32, out=cu_tail[1:])
     if tails > 0 and q > 0:
         ord_idx = torch.arange(tails, dtype=torch.int32, device=device)
