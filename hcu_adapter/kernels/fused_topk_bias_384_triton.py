@@ -19,8 +19,8 @@ import triton.language as tl
 
 _EXPERTS = 384
 _TOPK = 6
-# Version 2 preserves Core's FP32 (score + bias) - bias weight round trip.
-TOPK_384_K6_CONTRACT_VERSION = 2
+# Version 3 also preserves HIP sqrtf rounding before ranking adjacent scores.
+TOPK_384_K6_CONTRACT_VERSION = 3
 _SCORING_MODES = {
     "sigmoid": 0,
     "sqrtsoftplus": 1,
@@ -31,8 +31,11 @@ _SCORING_MODES = {
 def _compute_expert_score(x, SCORING_MODE: tl.constexpr):
     if SCORING_MODE == 0:
         return tl.sigmoid(x)
-    # Match Core dsv4_topk.py: tl.sqrt(tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))).
-    return tl.sqrt(tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x))))
+    # The ROCm non-hash kernel calls sqrtf. On gfx938 tl.sqrt can differ by
+    # one ULP, breaking a native tie at the sixth expert. Keep the rounded
+    # FP32 addition before log, including its zero-score underflow boundary.
+    softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+    return tl.sqrt_rn(softplus)
 
 
 @triton.jit
@@ -271,7 +274,6 @@ def _validate_optional_routing_tensors(
     is_padding: torch.Tensor | None,
     input_ids: torch.Tensor | None,
     bias_vl: torch.Tensor | None,
-    image_sentinel_lo: int,
 ) -> bool:
     if e_score_correction_bias is not None:
         if (
@@ -280,6 +282,7 @@ def _validate_optional_routing_tensors(
             or e_score_correction_bias.dtype
             not in (torch.float32, torch.bfloat16, torch.float16)
             or tuple(e_score_correction_bias.shape) != (_EXPERTS,)
+            or e_score_correction_bias.is_neg()
             or not e_score_correction_bias.is_contiguous()
         ):
             return False
@@ -290,21 +293,24 @@ def _validate_optional_routing_tensors(
             or is_padding.dtype != torch.bool
             or is_padding.ndim != 1
             or is_padding.shape[0] < num_tokens
+            or is_padding.is_neg()
             or not is_padding.is_contiguous()
         ):
             return False
-    if bias_vl is not None and image_sentinel_lo > 0:
+    if bias_vl is not None:
         if (
             not isinstance(bias_vl, torch.Tensor)
             or bias_vl.device != dev
             or bias_vl.dtype not in (torch.float32, torch.bfloat16, torch.float16)
             or tuple(bias_vl.shape) != (_EXPERTS,)
+            or bias_vl.is_neg()
             or not bias_vl.is_contiguous()
             or not isinstance(input_ids, torch.Tensor)
             or input_ids.device != dev
             or input_ids.ndim != 1
             or input_ids.shape[0] < num_tokens
             or input_ids.dtype not in (torch.int32, torch.int64)
+            or input_ids.is_neg()
             or not input_ids.is_contiguous()
         ):
             return False
@@ -332,6 +338,7 @@ def supported_topk_384_k6(
         or gating_output.ndim != 2
         or gating_output.shape[1] != _EXPERTS
         or gating_output.dtype != torch.float32
+        or gating_output.is_neg()
         or not gating_output.is_contiguous()
         or scoring_func != "sqrtsoftplus"
         or topk != _TOPK
@@ -350,7 +357,6 @@ def supported_topk_384_k6(
         is_padding,
         input_ids,
         bias_vl,
-        image_sentinel_lo,
     )
 
 
@@ -399,8 +405,8 @@ def fused_topk_bias_384_k6(
         gating_output,
         e_score_correction_bias,
         is_padding,
-        input_ids,
-        bias_vl,
+        input_ids if has_vl else None,
+        bias_vl if has_vl else None,
         int(image_sentinel_lo),
         topk_weights,
         topk_ids,

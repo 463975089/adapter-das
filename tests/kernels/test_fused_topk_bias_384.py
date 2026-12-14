@@ -210,6 +210,66 @@ def test_correction_bias_roundtrip_matches_native_and_graph(renormalize, indices
         torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("renormalize", [False, True])
+@torch.inference_mode()
+def test_adjacent_fp32_logits_preserve_native_sixth_expert(renormalize):
+    from vllm import _custom_ops  # noqa: F401
+
+    # A one-ULP difference after sqrt can turn a native tie into a different
+    # sixth expert. Include both a known counterexample and a sweep of pairs.
+    device = torch.device("cuda")
+    values = torch.linspace(-16., 4., 4096, device=device)
+    values[0] = -1.1223828792572021
+    higher = torch.nextafter(values, torch.full_like(values, float("inf")))
+    rows = values.numel()
+    logits = torch.full((rows, _EXPERTS), -24., device=device)
+    logits[:, :5] = 6.
+    bias = torch.zeros(_EXPERTS, device=device)
+    weights = torch.empty(rows, _TOPK, device=device)
+    ids = torch.empty_like(weights, dtype=torch.int32)
+    sources = torch.empty_like(ids)
+
+    def fused():
+        return fused_topk_bias_384_k6(logits, bias, renormalize=renormalize,
+                                      routed_scaling_factor=2.5)
+
+    def compare(result):
+        torch.ops._moe_C.topk_softplus_sqrt(
+            weights, ids, sources, logits, renormalize, 2.5, bias,
+            None, None, None, None, 0)
+        assert torch.equal(result[1], ids)
+        torch.testing.assert_close(result[0], weights, rtol=0, atol=0)
+
+    logits[:, 5], logits[:, 6] = values, higher
+    compare(fused())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = fused()
+    for lo, hi in ((6, 5), (65, 383)):
+        logits[:, 5:] = -24.
+        logits[:, lo], logits[:, hi] = values, higher
+        graph.replay()
+        compare(captured)
+
+
+@torch.inference_mode()
+def test_topk_declines_unresolved_negative_views():
+    logits = torch.randn(2, _EXPERTS, device="cuda")
+    bias = torch.randn(_EXPERTS, device="cuda")
+    tokens = torch.tensor([1000, 1004], device="cuda")
+    assert supported_topk_384_k6(logits, bias, input_ids=tokens,
+                                 bias_vl=bias, image_sentinel_lo=1000)
+    assert not supported_topk_384_k6(logits, bias, bias_vl=bias, image_sentinel_lo=0)
+    assert not supported_topk_384_k6(logits, bias, input_ids=tokens,
+                                     bias_vl=bias[:2], image_sentinel_lo=0)
+    assert not supported_topk_384_k6(torch._neg_view(logits), bias)
+    assert not supported_topk_384_k6(logits, torch._neg_view(bias))
+    assert not supported_topk_384_k6(logits, bias, input_ids=tokens,
+                                     bias_vl=torch._neg_view(bias), image_sentinel_lo=1000)
+    assert not supported_topk_384_k6(logits, bias, input_ids=torch._neg_view(tokens),
+                                     bias_vl=bias, image_sentinel_lo=1000)
+
+
 @pytest.mark.parametrize("case", (
     "all_nan", "all_neginf", "partial_neginf", "nan_bigbias", "neg_inf_bias",
     "finite_bias_below_sentinel",

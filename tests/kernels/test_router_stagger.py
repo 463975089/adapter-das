@@ -53,6 +53,8 @@ def test_cancellation_keeps_native_experts_across_capture_buckets():
     first_ids = None
     for m in (1, 2, 4, 32, 48, 64):
         x = torch.ones(m, 5120, device='cuda', dtype=torch.bfloat16)
+        assert not supported(torch._neg_view(x), w)
+        assert not supported(x, torch._neg_view(w))
         actual = project(x, w)
         native = torch.mm(x, w.T, out_dtype=torch.float32)
         torch.testing.assert_close(actual, native, rtol=0, atol=0)

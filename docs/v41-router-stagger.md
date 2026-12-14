@@ -73,9 +73,10 @@ Interpreter results do not establish gfx938, Graph or model qualification.
 Core writes the selected FP32 biased score minus its selected correction/vision
 bias. This rounded add/sub round trip can differ from the original score; the
 fused provider now preserves it before the sequential Top-6 normalization sum.
-`TOPK_384_K6_CONTRACT_VERSION=2` identifies that numerical contract. The companion
-Plugin requires version 2 both when binding and when dispatching, so older
-Adapter wheels retain native routing even with the feature switch enabled.
+Version 2 introduced this add/sub behavior. The current contract is
+`TOPK_384_K6_CONTRACT_VERSION=3` and also covers square-root rounding.
+The companion Plugin checks version 3 at binding and dispatch. Older Adapter
+wheels retain native routing even with the feature switch enabled.
 
 The reported -16/-14-logit, unit-bias case reproduced a 6.67572e-5 weight
 difference before the fix and matches after it. On nmz30/gfx938 (64 CUs), all
@@ -112,7 +113,26 @@ renormalization enabled, 1/5 for the five remaining weights. With all-NaN or
 all-negative-infinite bias, native can repeat an expert and emit non-finite
 weights; the provider emits six distinct IDs and zero weights. These exceptional
 cases are robustness checks, not native-accuracy evidence or recovery of invalid
-model parameters. Version 2 preserves the finite-bias add/sub rounding contract;
-it does not certify non-finite bias as equivalent to Core.
+model parameters. Version 3 retains the finite-bias add/sub rounding behavior.
+Non-finite bias remains outside the native parity range.
 
 The extreme finite-bias case is included in the 45-case gfx938 provider suite, which passes. Native and scalar probes independently reproduce Core's repeated IDs; no operator arithmetic changed.
+
+## Sixth-expert ties on gfx938
+
+For the non-hash HIP kernel, the FP32 square root must match native `sqrtf`.
+With five logits at 6, experts 5 and 6 at -1.1223828792572021 and
+-1.1223827600479126, and the rest at -24, Core ties the two scores and
+selects expert 5. The previous `tl.sqrt` selected expert 6. Version 3 uses
+`tl.sqrt_rn`. It retains the rounded FP32 addition inside softplus, bias
+round trip and ordered normalization. The native sentinel limits above still
+apply. Both the projection and the selector decline unresolved negative views
+because raw pointers expose the underlying values without the sign change.
+
+In a gfx938 sweep with 16,384 adjacent FP32 pairs between -16 and 4, the
+previous kernel differed from Core on 417 rows. The new kernel matched every
+ID and weight in this sweep and four equally sized groups covering ordinary
+bias, vision plus padding, no correction and equal scores. This constructed
+sweep does not estimate the frequency of a changed route in a model.
+The maintained test covers renormalization on and off and changed-input HIP
+Graph replay against the installed native operator.
