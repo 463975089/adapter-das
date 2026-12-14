@@ -293,3 +293,7 @@ replacement, runtime switch changes and a real fork; device qualification
 remains a separate gate.
 
 Round-four relevant Adapter CPU checks pass 213 cases (6 GPU skips on that CPU run); the complete TRA-114 file passes all 26 cases on gfx938. The same forty-call missing-entry probe now emits one warning. The full native/Graph and OOM/fallback checks are retained.
+
+The throttled Stage-2 failure logger is classified as a per-process warning
+under the existing startup-log policy. It stays visible for each worker; the
+classification does not demote failures or exempt other warning sites.
