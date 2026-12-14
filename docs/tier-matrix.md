@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-05）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-14）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -809,6 +809,28 @@ deep_gemm.cublaslt_gemm_nt
 
 路由变量：（auto）
 
+## tile_kernels.quant.norm_forward
+
+tile_kernels.quant.norm_forward
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate 2D/3D RMSNorm with optional residual |
+| torch | candidate Pure torch 2D/3D RMSNorm with option |
+
+路由变量：（auto）
+
+## tile_kernels.quant.norm_forward_and_per_token_cast
+
+tile_kernels.quant.norm_forward_and_per_token_cast
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate 2D/3D RMSNorm + FP8 E4M3 per32 UE8M0 |
+| torch | candidate Pure torch 2D/3D RMSNorm + FP8 E4M3  |
+
+路由变量：（auto）
+
 ## tile_kernels.quant.swiglu_forward
 
 tile_kernels.quant.swiglu_forward
@@ -852,18 +874,6 @@ tilelang_ops.gather_tl
 
 路由变量：（auto）
 
-## tilelang_ops.norm_tl
-
-tilelang_ops.norm_tl
-
-| 档位 | 状态 / 备注 |
-|---|---|
-| triton | candidate BF16/FP32, FP8 per32/per128; no mode |
-| lightop | candidate Explicit LightOp b2f8c9d; preserve r |
-| torch | candidate BF16/FP32, FP8 per32/per128; no mode |
-
-路由变量：（auto）
-
 ## tilelang_ops.expand_swa_index_tl
 
 tilelang_ops.expand_swa_index_tl
@@ -875,15 +885,26 @@ tilelang_ops.expand_swa_index_tl
 
 路由变量：（auto）
 
-## tilelang_ops.fused_norm_rope_hadamard_cast_store_kvcache_tl
+## tilelang_ops.expand_swa_index_remap_tl
 
-tilelang_ops.fused_norm_rope_hadamard_cast_store_kvcache_tl
+tilelang_ops.expand_swa_index_remap_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Norm via norm_tl provider, torch RoP |
+| triton | candidate CP-aware SWA pivot expansion + rever |
+| torch | candidate CP-aware SWA pivot expansion + rever |
+
+路由变量：（auto）
+
+## tilelang_ops.fused_norm_rope_cast_store_kvcache_tl
+
+tilelang_ops.fused_norm_rope_cast_store_kvcache_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Norm via norm facade, torch RoPE/cas |
 | lightop | candidate Native norm/RoPE and block32/128 FP8 |
-| torch | candidate Norm via norm_tl provider, torch RoP |
+| torch | candidate Norm via norm facade, torch RoPE/cas |
 
 路由变量：（auto）
 
@@ -982,6 +1003,17 @@ tilelang_ops.compress_and_update_state_decode_tl
 |---|---|
 | triton | candidate Torch gather/softmax/scatter on devi |
 | torch | candidate Torch gather/softmax/scatter on devi |
+
+路由变量：（auto）
+
+## tilelang_ops.cp_compress_plan_tl
+
+tilelang_ops.cp_compress_plan_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only compression-group plan i |
+| torch | candidate Device-only compression-group plan i |
 
 路由变量：（auto）
 
@@ -1410,6 +1442,16 @@ tile_kernels.mhc.norm_fn_kernel.mhc_fn_normw_merge_fwd
 
 路由变量：（auto）
 
+## tile_kernels.mhc.norm_fn_kernel.default_n_splits
+
+tile_kernels.mhc.norm_fn_kernel.default_n_splits
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| torch | candidate Returns 1 split for HCU FP32 mHC pre |
+
+路由变量：（auto）
+
 ## tile_kernels.mhc.norm_fn_kernel.mhc_reduce_partials_and_rmsnorm_fwd
 
 tile_kernels.mhc.norm_fn_kernel.mhc_reduce_partials_and_rmsnorm_fwd
@@ -1564,6 +1606,39 @@ tilelang_ops.random_sampling_tl
 
 路由变量：（auto）
 
+## tilelang_ops.rejection_sampling_tl
+
+tilelang_ops.rejection_sampling_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only fixed-point rejection sa |
+| torch | candidate Device-only fixed-point rejection sa |
+
+路由变量：（auto）
+
+## tilelang_ops.sampling_config_tl
+
+tilelang_ops.sampling_config_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Host layout config matching upstream |
+| torch | candidate Host layout config matching upstream |
+
+路由变量：（auto）
+
+## tilelang_ops.sampling_debug_config_tl
+
+tilelang_ops.sampling_debug_config_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Test sampling debug config matching  |
+| torch | candidate Test sampling debug config matching  |
+
+路由变量：（auto）
+
 ## tilelang_ops.prepare_v4_decode_metadata_tl
 
 tilelang_ops.prepare_v4_decode_metadata_tl
@@ -1619,25 +1694,14 @@ tilelang_ops.compute_seqlens_k_zos_tl
 
 路由变量：（auto）
 
-## tilelang_ops.prepare_verification_metadata_tl
+## tilelang_ops.prepare_verification_input_tl
 
-tilelang_ops.prepare_verification_metadata_tl
-
-| 档位 | 状态 / 备注 |
-|---|---|
-| triton | candidate Device-only torch mirror of the upst |
-| torch | candidate Device-only torch mirror of the upst |
-
-路由变量：（auto）
-
-## tilelang_ops.expand_sampling_params_tl
-
-tilelang_ops.expand_sampling_params_tl
+tilelang_ops.prepare_verification_input_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Device-only torch mirror of the upst |
-| torch | candidate Device-only torch mirror of the upst |
+| triton | candidate Device-only torch mirror of upstream |
+| torch | candidate Device-only torch mirror of upstream |
 
 路由变量：（auto）
 
@@ -1674,14 +1738,14 @@ tilelang_ops.get_accept_result_tl
 
 路由变量：（auto）
 
-## tilelang_ops.finalize_verification_tl
+## tilelang_ops.finalize_sampling_tl
 
-tilelang_ops.finalize_verification_tl
+tilelang_ops.finalize_sampling_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Device-only torch mirror of the upst |
-| torch | candidate Device-only torch mirror of the upst |
+| triton | candidate Device-only torch mirror of upstream |
+| torch | candidate Device-only torch mirror of upstream |
 
 路由变量：（auto）
 
@@ -1824,14 +1888,14 @@ tilelang_ops.load_state_to_cache_tl
 
 路由变量：（auto）
 
-## tilelang_ops.apply_token_bitmask_by_step_inplace_tl
+## tilelang_ops.apply_token_bitmask_tl
 
-tilelang_ops.apply_token_bitmask_by_step_inplace_tl
+tilelang_ops.apply_token_bitmask_tl
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| triton | candidate Device-only MTP/state/constraint con |
-| torch | candidate Device-only MTP/state/constraint con |
+| triton | candidate Triton token bitmask application + b |
+| torch | candidate Triton token bitmask application + b |
 
 路由变量：（auto）
 
@@ -1890,6 +1954,17 @@ tilelang_ops.rgb_pad_to_patches_tl
 
 路由变量：（auto）
 
+## tilelang_ops.prepare_image_attn_pos_id_tl
+
+tilelang_ops.prepare_image_attn_pos_id_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only ViT global pos-id comput |
+| torch | candidate Device-only ViT global pos-id comput |
+
+路由变量：（auto）
+
 ## tilelang_ops.yoco_cp_boundary_fused_tl
 
 tilelang_ops.yoco_cp_boundary_fused_tl
@@ -1898,6 +1973,94 @@ tilelang_ops.yoco_cp_boundary_fused_tl
 |---|---|
 | triton | candidate Device-only vision/CP metadata contr |
 | torch | candidate Device-only vision/CP metadata contr |
+
+路由变量：（auto）
+
+## tilelang_ops.prepare_cp_prefill_metadata_tl
+
+tilelang_ops.prepare_cp_prefill_metadata_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only CP prefill metadata expa |
+| torch | candidate Device-only CP prefill metadata expa |
+
+路由变量：（auto）
+
+## tilelang_ops.prepare_cp_compressed_metadata_tl
+
+tilelang_ops.prepare_cp_compressed_metadata_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only CP compressed metadata e |
+| torch | candidate Device-only CP compressed metadata e |
+
+路由变量：（auto）
+
+## tilelang_ops.prepare_prefill_ngram_tl
+
+tilelang_ops.prepare_prefill_ngram_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only prefill Engram n-gram wi |
+| torch | candidate Device-only prefill Engram n-gram wi |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_replicate_gain_tl
+
+tilelang_ops.eplb_replicate_gain_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB replication gain; n |
+| torch | candidate Device-only EPLB replication gain; n |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_replicate_apply_tl
+
+tilelang_ops.eplb_replicate_apply_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB replication apply;  |
+| torch | candidate Device-only EPLB replication apply;  |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_batch_greedy_score_tl
+
+tilelang_ops.eplb_batch_greedy_score_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB greedy rank scoring |
+| torch | candidate Device-only EPLB greedy rank scoring |
+
+路由变量：（auto）
+
+## tilelang_ops.eplb_batch_greedy_place_tl
+
+tilelang_ops.eplb_batch_greedy_place_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only EPLB greedy placement; n |
+| torch | candidate Device-only EPLB greedy placement; n |
+
+路由变量：（auto）
+
+## tilelang_ops.update_eplb_step_tl
+
+tilelang_ops.update_eplb_step_tl
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| triton | candidate Device-only graph-safe EPLB step sta |
+| torch | candidate Device-only graph-safe EPLB step sta |
 
 路由变量：（auto）
 

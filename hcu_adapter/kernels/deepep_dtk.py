@@ -326,7 +326,7 @@ class EngramBuffer:
     graph_capture_enabled = False
     retain_gpu_storage = False
 
-    def __init__(self, group, num_gpu_bytes, num_rdma_storage_size,
+    def __init__(self, group, num_gpu_bytes, num_rdma_storage_bytes,
                  use_cpu_rdma_storage, num_allocated_qps, qp_depth,
                  restrict_rd_atomic=False, allow_hybrid_mode=True,
                  explicitly_destroy=False):
@@ -335,7 +335,7 @@ class EngramBuffer:
         self.group = group
         self.rank_idx, self.num_ranks = group.rank(), group.size()
         self.num_gpu_bytes = num_gpu_bytes
-        self.num_rdma_storage_bytes = num_rdma_storage_size
+        self.num_rdma_storage_bytes = num_rdma_storage_bytes
         self.storages = self.sfs = None
         self.config = None
 
