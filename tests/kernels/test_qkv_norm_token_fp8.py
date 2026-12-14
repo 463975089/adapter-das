@@ -99,3 +99,19 @@ def test_native_norm_quant_int8_bytes_and_changing_graph(m,q,k):
             torch.testing.assert_close(x.view(torch.uint8),before.view(torch.uint8),rtol=0,atol=0)
         torch.testing.assert_close(qw,qw_before,rtol=0,atol=0)
         torch.testing.assert_close(kw,kw_before,rtol=0,atol=0)
+
+
+@torch.inference_mode()
+def test_qkv_norm_declines_unresolved_negative_views():
+    from hcu_adapter.kernels.qkv_norm_token_fp8_triton import supported
+
+    if (not torch.cuda.is_available() or torch.version.hip is None
+            or torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx938'):
+        pytest.skip('Qualified gfx938 required')
+    args = [torch.ones(shape, device='cuda', dtype=torch.bfloat16)
+            for shape in ((2, 1792), (1280,), (512,))]
+    assert supported(*args, 1e-6)
+    for i, tensor in enumerate(args):
+        negative = args.copy()
+        negative[i] = torch._neg_view(tensor)
+        assert not supported(*negative, 1e-6)

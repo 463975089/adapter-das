@@ -347,6 +347,39 @@ def native_provider():
     return flash_mla_with_kvcache, get_mla_metadata
 
 
+@pytest.mark.parametrize('heads', [64, 128])
+def test_graph_builds_selectors_after_eager_warmup_in_same_forward(
+        native_provider, heads, monkeypatch):
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    monkeypatch.setenv('HCU_MLA_STEP_HOIST', '1')
+    provider, meta = native_provider
+    # Move the finite, independently packed fixture to HCU. This exercises
+    # the native reader without depending on the installed KV writer.
+    a = arguments(rows=8, heads=heads)
+    a = {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in a.items()}
+    slots = a['swa_k_cache'].shape[0] * a['swa_k_cache'].shape[1]
+
+    def run():
+        assert kernel.try_decode(**a, provider=provider, metadata_factory=meta,
+                                 epilogue=epilogue) == 0
+
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    with override_forward_context(ctx):
+        run()
+        assert ctx._hcu_mla_decode_step_cache['sel']
+        graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+        for graph in graphs:
+            with torch.cuda.graph(graph):
+                run()
+        for step, graph in enumerate(graphs * 2, start=1):
+            a['swa_indices'].add_(step).remainder_(slots)
+            a['topk_lens'].add_(1)
+            a['output'].fill_(7.)
+            graph.replay()
+            assert_decode_numerics(a)
+
+
 @pytest.mark.xfail(
     strict=False,
     reason="known-baseline (2026-11-19): vllm _C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert "

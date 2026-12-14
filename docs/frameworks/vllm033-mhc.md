@@ -297,3 +297,26 @@ Round-four relevant Adapter CPU checks pass 213 cases (6 GPU skips on that CPU r
 The throttled Stage-2 failure logger is classified as a per-process warning
 under the existing startup-log policy. It stays visible for each worker; the
 classification does not demote failures or exempt other warning sites.
+
+## Capture and eager cache ownership
+
+Recording a HIP Graph does not execute a pending packed-weight copy. A dirty
+mHC entry or a changed version therefore uses private packing during capture.
+The next eager refresh updates the shared address in place after waiting for
+any earlier writer on another stream. Clean captures keep the warmed buffer.
+This covers in-place weight reloads. Replacing a captured input allocation
+still requires recapture.
+
+Sparse MLA reuses versioned selectors and plan tensors within one eager
+forward and stream. Each capture records its own selector and plan generation.
+A shared forward context and static input pointers cannot identify a graph.
+The 64- and 128-head regressions warm up and capture two graphs in the same
+vLLM context, then alternate them after in-place index and length changes.
+They use finite, independently packed KV pages and compare native FlashMLA
+outputs with the FP64 reference. Both cases exceeded 0.77 relative error
+before this fix and pass the existing 0.02 bound and cosine check afterward.
+
+Compressor GEMM, Q/KV normalization and inverse RoPE decline unresolved
+negative views. Inverse RoPE preflight propagates allocation failures.
+The effect of regenerating metadata during Graph replay on model throughput
+has not been measured.

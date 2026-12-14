@@ -51,7 +51,7 @@ def _fn_matches_cache(fn, block_k, packed):
 
 def _refresh_cached_weights(*, mark_dirty):
     for key, entry in list(_PACKED_FN_CACHE.items()):
-        ref, _version, _dirty, (packed, _event, _stream_id) = entry
+        ref, _version, _dirty, (packed, event, stream_id) = entry
         fn = ref()
         block_k = key[1]
         if fn is None or not _fn_matches_cache(fn, block_k, packed):
@@ -66,6 +66,9 @@ def _refresh_cached_weights(*, mark_dirty):
             entry[2] = True
             continue
         stream = torch.cuda.current_stream(fn.device)
+        if stream.cuda_stream != stream_id:
+            stream.wait_event(event)
+            packed.record_stream(stream)
         with torch.inference_mode():
             packed.copy_(_pack_dense_fn(fn, block_k))
         event = torch.cuda.Event()
@@ -93,8 +96,10 @@ def _pack_fn(fn, block_k=32):
     refresh the existing cached buffer in-place via .copy_() so already-captured
     HIP graphs continue reading updated weights at the same device address.
     If a tensor has no version counter, shape/device changes, or stream capture
-    is active without a cached entry, pack cleanly without stale cache hits.
+    is active without a clean cached entry, pack into a private buffer.
     """
+    if torch.is_inference(fn):
+        return _pack_dense_fn(fn, block_k)
     key = (id(fn), block_k)
     stream = torch.cuda.current_stream(fn.device)
     try:
@@ -107,19 +112,22 @@ def _pack_fn(fn, block_k=32):
     if entry is not None:
         ref, cached_version, dirty, (packed, event, stream_id) = entry
         if ref() is fn and _fn_matches_cache(fn, block_k, packed):
-            if cached_version != version or dirty:
-                with torch.inference_mode():
-                    packed.copy_(_pack_dense_fn(fn, block_k))
-                entry[1] = version
-                entry[2] = False
-                if not torch.cuda.is_current_stream_capturing():
-                    event = torch.cuda.Event()
-                    event.record(stream)
-                    entry[3] = (packed, event, stream.cuda_stream)
-                    stream_id = stream.cuda_stream
-            if not torch.cuda.is_current_stream_capturing() and stream.cuda_stream != stream_id:
+            refresh = cached_version != version or dirty
+            if torch.cuda.is_current_stream_capturing():
+                # Capture records writes for later replay. It cannot publish a
+                # refreshed shared buffer to eager callers or an older graph.
+                return _pack_dense_fn(fn, block_k) if refresh else packed
+            if stream.cuda_stream != stream_id:
                 stream.wait_event(event)
                 packed.record_stream(stream)
+            if refresh:
+                with torch.inference_mode():
+                    packed.copy_(_pack_dense_fn(fn, block_k))
+                event = torch.cuda.Event()
+                event.record(stream)
+                entry[1] = version
+                entry[2] = False
+                entry[3] = (packed, event, stream.cuda_stream)
             return packed
         _PACKED_FN_CACHE.pop(key, None)
 

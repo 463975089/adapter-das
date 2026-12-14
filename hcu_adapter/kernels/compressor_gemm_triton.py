@@ -75,6 +75,7 @@ def supported(x, weight):
             or x.ndim != 2 or weight.ndim != 2
             or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
             or not x.is_cuda or weight.device != x.device
+            or x.is_neg() or weight.is_neg()
             or not x.is_contiguous() or not weight.is_contiguous()
             or not 0 < x.shape[0] <= 256
             or x.shape[1] != 5120 or weight.shape[1] != 5120

@@ -150,6 +150,37 @@ def test_f002_hot_reload_captured_hip_graph_and_edge_cases():
     boundary_mod._PACKED_FN_CACHE.clear()
 
 
+@pytest.mark.parametrize("mutation", ["version", "dirty"])
+def test_packed_weight_capture_does_not_publish_pending_refresh(monkeypatch, mutation):
+    if not _is_gfx938():
+        pytest.skip("gfx938 ROCm GPU required")
+    monkeypatch.setattr(boundary_mod, "_PACKED_FN_CACHE", {})
+    with torch.inference_mode(False), torch.no_grad():
+        fn = torch.zeros((24, 20480), dtype=torch.float32, device="cuda")
+    packed = boundary_mod._pack_fn(fn)
+    if mutation == "version":
+        fn.fill_(1.)
+    else:
+        boundary_mod.invalidate_packed_weights()
+        fn.data.fill_(1.)  # Weight loaders can bypass the version counter.
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = boundary_mod._pack_fn(fn).clone()
+    # No graph replay yet. Capturing a copy does not execute it. An eager
+    # consumer must see the new weights at the original shared address.
+    eager = boundary_mod._pack_fn(fn)
+    assert eager.data_ptr() == packed.data_ptr()
+    assert torch.equal(eager, boundary_mod._pack_dense_fn(fn))
+    for value in (2., -3.):
+        fn.fill_(value)
+        boundary_mod.refresh_packed_weights()
+        graph.replay()
+        ref = boundary_mod._pack_dense_fn(fn)
+        assert torch.equal(captured, ref)
+        assert torch.equal(packed, ref)
+
+
 def test_f002_worker_reload_and_finish_weight_update_refresh(monkeypatch):
     from hcu_adapter.bridges import vllm_worker
 
@@ -348,6 +379,8 @@ def test_f007_compressor_gemm_rejects_batch_invariant(monkeypatch):
         pass
     with torch.inference_mode():
         assert compressor_gemm_triton.supported(x, w)
+        assert not compressor_gemm_triton.supported(torch._neg_view(x), w)
+        assert not compressor_gemm_triton.supported(x, torch._neg_view(w))
 
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         assert not compressor_gemm_triton.supported(x, w)

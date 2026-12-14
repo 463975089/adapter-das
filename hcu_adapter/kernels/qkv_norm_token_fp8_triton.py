@@ -71,6 +71,7 @@ def supported(x,q_weight,kv_weight,eps):
             or q_weight.ndim!=1 or kv_weight.ndim!=1
             or q_weight.dtype not in (torch.bfloat16,torch.float32)
             or kv_weight.dtype not in (torch.bfloat16,torch.float32)
+            or x.is_neg() or q_weight.is_neg() or kv_weight.is_neg()
             or not q_weight.is_contiguous() or not kv_weight.is_contiguous()
             or q_weight.device!=x.device or kv_weight.device!=x.device
             or x.shape[1]!=q_weight.numel()+kv_weight.numel()

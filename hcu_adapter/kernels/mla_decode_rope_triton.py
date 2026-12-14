@@ -174,6 +174,8 @@ def qualify_inverse_rope(device):
                 # next case; the generator also drops its previous references.
                 del case, result, main, extra, positions, cos_sin, expected
             matched_mode = modes[0]
+        except torch.cuda.OutOfMemoryError:
+            raise
         except (AttributeError, OSError, TypeError, ValueError, RuntimeError) as error:
             _preflight['refusal'] = 'preflight unavailable: %s' % error
             _LOG.warning('HCU inverse RoPE preflight unavailable: %s', error)
@@ -193,7 +195,8 @@ def try_mask_copy_rope(result, output, main_lens, extra_lens, positions, cos_sin
             or result.shape[1:] not in ((64, 512), (128, 512))
             or output is None or output.shape != result.shape
             or result.dtype != torch.bfloat16 or output.dtype != torch.bfloat16
-            or not all(t.is_cuda and t.device == result.device and t.is_contiguous() for t in tensors)
+            or not all(t.is_cuda and t.device == result.device and t.is_contiguous()
+                       and not t.is_neg() for t in tensors)
             or main_lens.shape != (result.shape[0],) or main_lens.dtype != torch.int32
             or (extra_lens is not None and (extra_lens.shape != main_lens.shape or extra_lens.dtype != torch.int32))
             or positions.shape != main_lens.shape or positions.dtype not in (torch.int32, torch.int64)

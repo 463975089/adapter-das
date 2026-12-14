@@ -18,13 +18,12 @@ SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
 _STEP_HOIST_ENV = "HCU_MLA_STEP_HOIST"
 
 
-def _step_cache():
-    """Return a dict scoped strictly to the active vLLM forward_context, or None.
+def _step_cache(q):
+    """Reuse versioned inputs only within one eager forward and stream.
 
-    The dict is stored on the current forward_context instance and holds strong
-    references to all keyed input tensors so Python cannot recycle an object id
-    within a step or CUDA Graph capture. When the forward_context exits, the
-    dict is released automatically (zero cross-step leakage).
+    A warmup or a different graph can share the same forward context and
+    static input addresses. Each capture must record its own selector and
+    plan construction so that replay reads the current device values.
     """
     if os.environ.get(_STEP_HOIST_ENV, '1') == '0':
         return None
@@ -35,9 +34,14 @@ def _step_cache():
         ctx = get_forward_context()
     except Exception:
         return None
+    stream = None
+    if q.is_cuda:
+        if q.device.index != torch.cuda.current_device() or torch.cuda.is_current_stream_capturing():
+            return None
+        stream = torch.cuda.current_stream(q.device)
     cache = getattr(ctx, '_hcu_mla_decode_step_cache', None)
-    if cache is None:
-        cache = {'sel': {}, 'plan': {}, 'refs': []}
+    if cache is None or cache.get('stream') != stream:
+        cache = {'stream': stream, 'sel': {}, 'plan': {}, 'refs': []}
         try:
             setattr(ctx, '_hcu_mla_decode_step_cache', cache)
         except (AttributeError, TypeError):
@@ -155,9 +159,8 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
 
     BF16 output owes the caller its inverse-RoPE (return 0). MXFP8 delegates
     inverse-RoPE/quantization to the original core epilogue (return every row).
-    A fresh plan per invocation prevents stale lengths across layers, warmup,
-    capture and forwards. Supported native descriptors are recomputed from
-    current counts; other contracts retain the native generator.
+    Eager calls can reuse plan tensors for unchanged versioned counts. Every
+    invocation gets its own metadata wrapper. Graphs build their own plans.
     """
     if ((head_dim, nope_head_dim, rope_head_dim) != (512, 448, 64)
             or q.ndim != 3 or not 0 < q.shape[1] <= 128 or q.shape[0] == 0
@@ -195,7 +198,7 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
           or output.device != q.device or output.stride(-1) != 1):
         return None
 
-    step_cache = _step_cache()
+    step_cache = _step_cache(q)
     main_slots = swa_k_cache.shape[0] * swa_k_cache.shape[1]
     extra_slots = 0 if swa_only else kv_cache.shape[0] * kv_cache.shape[1]
     main_t = (swa_indices, swa_lens, swa_ragged_indices, swa_ragged_indptr)
@@ -270,7 +273,7 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
                 and isinstance(getattr(metadata, 'tile_scheduler_metadata', None), torch.Tensor)
                 and isinstance(getattr(metadata, 'num_splits', None), torch.Tensor)):
             step_cache['plan'][plan_key] = (metadata.tile_scheduler_metadata, metadata.num_splits)
-            step_cache['refs'].append((main_lens, extra_lens))
+            step_cache['refs'].append((main_lens, extra_lens, provider, metadata_factory))
     result, _ = provider(q=queries, k_cache=swa_k_cache.unsqueeze(-2),
         block_table=None, cache_seqlens=None, head_dim_v=512,
         tile_scheduler_metadata=metadata, softmax_scale=scale,
