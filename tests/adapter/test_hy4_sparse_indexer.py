@@ -50,7 +50,7 @@ def test_v4_c4_routes_before_native_gfx938_rejection(monkeypatch):
     from hcu_adapter.features.dsa import deepseek_v4_indexer
 
     base, layer = make_layer()
-    layer._hcu_v4_c4 = True
+    layer._hcu_dsv4_c4 = True
     calls = []
     monkeypatch.setattr(deepseek_v4_indexer, 'forward',
         lambda *args: calls.append(args) or 'v4-c4')
