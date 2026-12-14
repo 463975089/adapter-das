@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-05）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-14）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -244,6 +244,16 @@ vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales
 | triton | candidate Opt-in existing official vLLM Triton |
 | emu | candidate Explicit HCU page64/D128 next_n=1 pr |
 | aiter | candidate Default HCU AITER Opus page64 provid |
+
+路由变量：（auto）
+
+## vllm_aiter_ep_ipc
+
+vLLM 0.33 HCU AITER EP4 masks and raw IPC admission
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native | candidate Explicit strict preload only. gfx938 |
 
 路由变量：（auto）
 

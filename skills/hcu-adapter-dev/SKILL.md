@@ -527,3 +527,12 @@ For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existi
 Regression: tests/adapter/test_glm_flashmla_cpu.py exercises real configure, private config ownership, foreign-draft rejection and real Core MRV1 function body. With VLLM_TARGET_ROOT it audits the actual registry/source chain and the 99/100-page layout counterexamples. Each PR branch: 6 CPU tests passed against source snapshots from pinned Core6d95a597b8; also passed against official4ba787ec. This is a source/config contract check, not full live ModelRegistry/backend construction, HCU attention execution, Graph or model accuracy qualification. Rerun target service/MTP3 and HumanEval after deployment; prior model scores do not validate this changed draft route.
 
 GLM4 BF16 NN uses the existing synchronous post-model-load seam, not a new platform bridge. See [paired Plugin layout/rollback validation](../../docs/frameworks/vllm033-glm4-nn.md). The Adapter addition only registers the existing HCU_DISABLE_OPS key glm4_linear_nn.
+
+### vLLM 0.33 strict preload
+
+See [stock Core and HCU IPC](../../docs/frameworks/vllm033-strict-preload.md).
+Keep the CLI spawn entry and the public unquantized OOT in Adapter. The
+optional Plugin owns the producer, loader, fingerprint, PLE transfer and
+engine-local scratch. Test the installed Core directly, including the original
+draft-routing helper and child plugin discovery. A patched Core from an older
+qualification cannot validate this route.
