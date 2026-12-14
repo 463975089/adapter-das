@@ -472,6 +472,34 @@ def build_classes():
             forward = DeepseekV4Attention.forward
             _alloc_attn_out = DeepseekV4Attention._alloc_attn_out
 
+            def _run_parallel_input_projections(self, hidden_states):
+                # PCP runs these projections serially. On gfx938 the full
+                # BF16 -> FP32 compressor GEMM falls back to scalar FMAs.
+                # Split only the output channels so both halves use MMAC.
+                x = hidden_states
+                if (self.compressor is None or self.aux_stream_list is not None
+                        or not x.is_cuda or x.dtype != torch.bfloat16
+                        or x.shape != (4096, 5120) or not x.is_contiguous()):
+                    return super()._run_parallel_input_projections(x)
+
+                weight = self.compressor.fused_wkv_wgate.weight
+                if (weight.shape != (1024, 5120) or weight.dtype != x.dtype
+                        or weight.device != x.device or not weight.is_contiguous()
+                        or getattr(torch.cuda.get_device_properties(x.device),
+                                   "gcnArchName", "").split(":")[0]
+                        != "gfx938"):
+                    return super()._run_parallel_input_projections(x)
+
+                qr_kv = self._fused_wqa_wkv_gemm(x)
+                kv_score = torch.cat([
+                    torch.mm(x, part.T, out_dtype=torch.float32)
+                    for part in weight.chunk(2, dim=0)
+                ], dim=1)
+                weights = None
+                if self.indexer is not None:
+                    weights, _ = self.indexer.weights_proj(x)
+                return qr_kv, kv_score, weights
+
             def _pcp_kv_allgather_stream(self):
                 """Optional eager overlap stream supplied by the owning runner."""
                 return None
