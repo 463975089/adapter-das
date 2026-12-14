@@ -149,6 +149,21 @@ def test_publication_is_idempotent_and_mutates_only_output(seams):
     assert s.envs.environment_variables[s.m.COMPILE_FACTOR]().startswith('official-c4:')
 
 
+@pytest.mark.parametrize('provider', [False, True])
+def test_publication_accepts_both_inspected_core_abis(seams, provider):
+    import inspect
+
+    function = seams.official.rocm_aiter_sparse_attn_indexer
+    signature = inspect.signature(function)
+    if provider:
+        function.__signature__ = signature.replace(parameters=[
+            *signature.parameters.values(),
+            inspect.Parameter('prefill_logits_provider',
+                              inspect.Parameter.POSITIONAL_OR_KEYWORD, default=''),
+        ])
+    assert seams.m.install()
+
+
 @pytest.mark.parametrize('arch', ['gfx928', 'gfx92a', 'gfx938', 'gfx942', 'gfx950', None])
 def test_unvalidated_arch_rejects_before_framework_import(seams, monkeypatch, arch):
     monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))

@@ -1,0 +1,32 @@
+# C4 共同准入与 ABI 回归（2026-12-14）
+
+Adapter #337 与 #338 使用相同的 C4 分发源码，避免同名模块互相覆盖：
+
+| 配置 | 接管条件 | 执行路径 |
+| --- | --- | --- |
+| TP8 / DP1 / EP | gfx936 或 gfx938、PCP1/DCP1、fp8_ds_mla | 原生 Core operator；仅 gfx938 使用显式 prefill provider |
+| TP1 / DP8 / EP | gfx938、PCP1/DCP1、fp8_ds_mla | 独立 DP operator，保留 reduced workspace 和原生 cache/metadata 所有权 |
+| 其他模型、拓扑、缓存或设备 | 不接管 | 原始路由 |
+
+非目标模型与关闭开关在读取 parallel_config 前返回。prepare 继续检查实际 layer
+契约；forward 根据该 layer 已准入的路径分发，不在运行中改写架构标志或 Core 函数。
+共同编译因子包含两个 C4 文件、ABI 契约文件及 Core indexer 源码。
+
+GLM、稀疏 indexer bridge 和 C4 共用严格 ABI 检查，只接受已检查的旧签名，以及
+末尾增加 `prefill_logits_provider: str = ""` 的扩展签名；其余参数、默认值和参数类型
+变化均拒绝。gfx938 TP8 provider 路径仍要求扩展签名，不绕过缺失 Core 能力。
+
+## 验证范围
+
+- CPU：ABI、两种拓扑正反例、非目标简化配置、kill switch、缓存/PCP/DCP 回退。
+- 宿主 CPU：两笔分支各自运行 indexer/GLM 契约集，90 passed、4 skipped；
+  跳过项为要求显式 Core 路径的 GLM 源码检查，随后单独补跑。
+- 宿主 CPU 补跑：显式提供 Core 路径，并启用 offline bridge 测试宿主标记；
+  bridge 与 GLM 契约集各 51 passed、无跳过。
+- 同一份真实 provider Core 上验证 GLM 注册与 C4 prepare 均接受该 ABI，
+  不替换 Core callable；注册调用被隔离，未执行设备数学。
+- Core 来源：已有验证快照 `nmz-final-source-811-20261212_125725/sources/core`。
+  所有测试使用 scratch PYTHONPATH，未改安装包或现有模型工作目录。
+
+这不是新 head 的 HCU 数值、Graph、服务启动或全模型精度验收；合并发布前仍需
+使用最终三仓组合执行设备门禁。TP8 gfx938 不能在只有旧 ABI 的 Core 上启动该优化。
