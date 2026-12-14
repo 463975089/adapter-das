@@ -473,6 +473,55 @@ def test_normalization_does_not_change_upstream_patterns_or_standard_matcher():
     assert tokenization_auto.fnmatch.fnmatchcase is fnmatch.fnmatchcase
 
 
+@pytest.mark.parametrize('subfolder', [None, '', 'missing'])
+@pytest.mark.parametrize('target', [True, False])
+def test_optional_subfolder_with_explicit_config(checkpoint, subfolder, target):
+    root = checkpoint
+    if not target:
+        root = checkpoint.parent / 'ordinary-llama'
+        shutil.copytree(checkpoint, root)
+    options = {} if subfolder == 'missing' else {'subfolder': subfolder}
+    config = LlamaConfig()
+    reference = (TokenizersBackend.from_pretrained(root, local_files_only=True)
+                 if target else AutoTokenizer.from_pretrained(
+                     root, config=config, local_files_only=True, **options))
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        root, config=config, local_files_only=True, **options)
+    text = 'hello world\n中文 café'
+    expected = reference.encode(text, add_special_tokens=False)
+    assert type(actual) is type(reference)
+    assert actual.encode(text, add_special_tokens=False) == expected
+    assert actual.decode(expected) == reference.decode(expected)
+
+
+@pytest.mark.parametrize('hub_checkpoint', ['unrelated-org', 'hygon'], indirect=True)
+@pytest.mark.parametrize('source', ['hub', 'snapshot'])
+def test_nested_snapshot_cannot_inherit_local_basename_alias(
+    checkpoint, hub_checkpoint, source,
+):
+    cache, snapshot = hub_checkpoint
+    child = snapshot / checkpoint.name
+    shutil.copytree(checkpoint, child)
+    namespace = snapshot.parents[1].name.split('--')[1]
+    name = namespace + '/' + checkpoint.name if source == 'hub' else child
+    options = {'subfolder': child.name} if source == 'hub' else {}
+    config = LlamaConfig()
+    reference = AutoTokenizer.from_pretrained(
+        name, config=config, cache_dir=cache, local_files_only=True, **options)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained(
+        name, config=config, cache_dir=cache, local_files_only=True, **options)
+    assert type(actual) is type(reference)
+    assert actual.backend_tokenizer.to_str() == reference.backend_tokenizer.to_str()
+    for text in ('hello world\n中文 café', 'def answer():\n    return 42\n'):
+        expected = reference.encode(text, add_special_tokens=False)
+        assert actual.encode(text, add_special_tokens=False) == expected
+        assert actual.decode(expected) == reference.decode(expected)
+    actual.pad_token = reference.pad_token = '!'
+    assert actual(['a', 'two words'], padding=True) == reference(['a', 'two words'], padding=True)
+
+
 def test_foreign_matcher_is_rejected_before_alias_publication(monkeypatch):
     original = tuple(tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND)
     monkeypatch.setattr(tokenization_auto, "fnmatch", object())

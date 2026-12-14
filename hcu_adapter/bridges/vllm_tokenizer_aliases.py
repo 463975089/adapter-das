@@ -33,14 +33,17 @@ class _CheckpointMatcher:
             name, local = checkpoint if checkpoint is not None else (name, False)
             name = posixpath.normpath(name.lower())
             parts = name.split("/")
-            if (
-                len(parts) >= 3
-                and parts[-3] == "models--hygon--" + _ALIASES[0]
-                and parts[-2] == "snapshots"
-                and re.fullmatch(r"[0-9a-f]{40}", parts[-1])
-            ):
-                name = _ALIASES[1]
-            elif name != _ALIASES[1] and not local:
+            for position, part in enumerate(parts[:-2]):
+                if part.startswith("models--") and parts[position + 1] == "snapshots":
+                    if (
+                        part == "models--hygon--" + _ALIASES[0]
+                        and position + 3 == len(parts)
+                        and re.fullmatch(r"[0-9a-f]{40}", parts[position + 2])
+                    ):
+                        name = _ALIASES[1]
+                        break
+                    return False
+            if name != _ALIASES[1] and not local:
                 return False
         return fnmatch.fnmatch(name, pattern)
 
@@ -94,7 +97,7 @@ def install() -> bool:
             _tokenizer_checkpoint.set(None)
             config = original(pretrained_model_name_or_path, *args, **kwargs)
             name = str(pretrained_model_name_or_path)
-            subfolder = kwargs.get("subfolder", "")
+            subfolder = kwargs.get("subfolder") or ""
             if subfolder:
                 name = posixpath.join(name, subfolder)
             try:
