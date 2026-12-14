@@ -285,8 +285,50 @@ def test_f006_no_v1_contract_bypass_and_real_fma_probe(monkeypatch):
             assert rope_mod.qualify_inverse_rope(dev)
             key = (os.getpid(), dev, *rope_mod._native_entries(native))
             assert key in rope_mod._qualified_inverse_rope
-            assert rope_mod._selected_fma_mode(dev) in (0, 1)
+            selected = rope_mod._selected_fma_mode(dev)
+            assert selected == rope_mod._qualified_inverse_rope[key]
+            assert selected in range(6)
             assert rope_mod._native_matches(dev)
+
+            with torch.cuda.device(dev), torch.inference_mode():
+                generator = torch.Generator(device=dev).manual_seed(231214)
+                result = torch.randn((3, 64, 512), device=dev, generator=generator).bfloat16()
+                output = torch.empty_like(result)
+                main = torch.tensor([0, 2, -1], device=dev, dtype=torch.int32)
+                extra = torch.tensor([0, 0, 3], device=dev, dtype=torch.int32)
+                positions = torch.tensor([3, 7, 17], device=dev, dtype=torch.int64)
+                angle = torch.arange(24 * 32, device=dev, dtype=torch.float32).reshape(24, 32) / 61
+                cos_sin = torch.cat((angle.cos(), angle.sin()), dim=1)
+
+                def check_native_bytes():
+                    expected = torch.where((main + extra > 0)[:, None, None], result, 0.)
+                    native.rocm_inverse_rope_rows_(expected, positions, cos_sin, 64)
+                    torch.testing.assert_close(
+                        output.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0)
+
+                assert rope_mod.try_mask_copy_rope(result, output, main, extra, positions, cos_sin)
+                check_native_bytes()
+                stream = torch.cuda.Stream(device=dev)
+                stream.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        assert rope_mod.try_mask_copy_rope(
+                            result, output, main, extra, positions, cos_sin)
+                stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    assert rope_mod.try_mask_copy_rope(
+                        result, output, main, extra, positions, cos_sin)
+                graph.replay()
+                check_native_bytes()
+                for turn, (main_values, extra_values) in enumerate(
+                        (([2, -1, 0], [0, 0, 3]), ([1, 0, -1], [0, 2, 0])), start=1):
+                    result.normal_(mean=.1 * turn, std=.25 * turn, generator=generator)
+                    main.copy_(torch.tensor(main_values, device=dev, dtype=torch.int32))
+                    extra.copy_(torch.tensor(extra_values, device=dev, dtype=torch.int32))
+                    positions.add_(5).remainder_(24)
+                    graph.replay()
+                    check_native_bytes()
     finally:
         rope_mod._qualified_inverse_rope.clear()
         rope_mod._qualified_inverse_rope.update(saved)

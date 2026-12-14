@@ -266,3 +266,11 @@ before the next case, and the large temporary integer input is released early.
 On nmz30/gfx938, the selected mode stays 5 and measured peak extra allocated
 memory decreases from 520301568 to 134354944 bytes (496.2 to 128.1 MiB).
 Model accuracy and final serving performance remain separate gates.
+
+The F006 device regression accepts whichever of the six supported modes
+passes native qualification and checks it against the recorded cache entry;
+restricting it to modes 0/1 incorrectly rejected the qualified gfx938 mode 5. It retains the version-1
+contract refusal and compares actual fused writeback with Core byte-for-byte,
+including empty rows, eager execution, an initial Graph replay and two replays
+after in-place changes to source values, both length banks and positions.
+This correction changes tests and documentation only.
