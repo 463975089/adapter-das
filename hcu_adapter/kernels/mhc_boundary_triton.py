@@ -514,7 +514,10 @@ def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None
         matrix_instr_nonkdim=16,
         enable_fp_fusion=False,
     )
-    layer = layer_buf if has_combine else res_out_arg[:, 0].contiguous()
+    # A singleton-row slice is already contiguous and would alias updated.
+    # Custom-op outputs require independent storage even when M == 1.
+    layer = (layer_buf if has_combine else
+             res_out_arg[:, 0].clone(memory_format=torch.contiguous_format))
 
     stage2_fn = (
         stage2_lightop_available(residual.device)

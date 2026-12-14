@@ -244,3 +244,25 @@ Source: `00c9e5c5738cf2a961b91d5b8f577833c329e03a`. Current CPU contracts:
 only the probe module to avoid import-time device discovery; it does not run
 a vendor kernel. New device, Graph and model/performance qualification remains
 required. The companion native LightOp fix is outside this Adapter PR.
+
+## Additional community review corrections (2026-12-14)
+
+The no-pre-mix boundary always allocates an independent collapse output. In
+particular, an M=1 slice may already be contiguous; `.contiguous()` cannot be
+used to guarantee storage independence. CPU checks cover LightOp/fallback
+branches and output mutation; the real gfx938 no-mix/no-norm Post path passes
+custom-op schema/FakeTensor opcheck and changing-input HIP Graph replay.
+
+Forward-context selector/plan caching now refuses tensors without a version
+counter. Holding a strong reference prevents address reuse but cannot detect
+in-place writes to inference tensors. Dense SWA and compressed TopK banks
+recompute when updates cannot be tracked; versioned, unchanged selectors still
+reuse their results. No GPU content hash or host synchronization is added.
+
+Inverse-RoPE qualification streams the same twenty native-reference cases,
+eliminating failing FMA modes in the original preference order. Every surviving
+mode still passes all cases byte-for-byte. Inputs/reference outputs are freed
+before the next case, and the large temporary integer input is released early.
+On nmz30/gfx938, the selected mode stays 5 and measured peak extra allocated
+memory decreases from 520301568 to 134354944 bytes (496.2 to 128.1 MiB).
+Model accuracy and final serving performance remain separate gates.

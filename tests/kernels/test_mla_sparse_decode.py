@@ -296,6 +296,47 @@ def test_real_cpu_input_is_not_admitted():
                              metadata_factory=factory, epilogue=epilogue) is None
 
 
+@pytest.mark.parametrize('versionless', [False, True])
+@pytest.mark.parametrize('hoist', [False, True])
+@pytest.mark.parametrize('swa_only', [False, True])
+def test_inplace_selector_updates_within_one_forward(admitted, monkeypatch, versionless, hoist, swa_only):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import vllm.forward_context as context
+
+    ctx = SimpleNamespace()
+    monkeypatch.setattr(context, 'is_forward_context_available', lambda: True)
+    monkeypatch.setattr(context, 'get_forward_context', lambda: ctx)
+    monkeypatch.setenv('HCU_MLA_STEP_HOIST', '1' if hoist else '0')
+    a = arguments(rows=1, heads=64, width=8, swa_only=swa_only)
+    scope = torch.inference_mode if versionless else nullcontext
+    with scope():
+        a['swa_indices'] = torch.tensor([[1, 2]], dtype=torch.int32)
+        a['swa_lens'] = torch.tensor([2], dtype=torch.int32)
+        if not swa_only:
+            a['topk_indices'] = torch.tensor([[3, 4]], dtype=torch.int32)
+            a['topk_lens'] = torch.tensor([2], dtype=torch.int32)
+        record = Recorder(1, 64, 64)
+        for mutate in (False, False, True):
+            if mutate:
+                a['swa_indices'][0, 0] = 7
+                a['swa_lens'].fill_(1)
+                if not swa_only:
+                    a['topk_indices'][0, 0] = 9
+                    a['topk_lens'].fill_(1)
+            assert kernel.try_decode(**a, provider=record, metadata_factory=factory,
+                                     epilogue=epilogue) == 0
+    assert record.calls[0]['indices'][0, 0, :2].tolist() == [1, 2]
+    assert record.calls[0]['topk_length'].tolist() == [2]
+    assert record.calls[2]['indices'][0, 0, :2].tolist() == [7, -1]
+    assert record.calls[2]['topk_length'].tolist() == [1]
+    if hoist and not versionless:
+        assert record.calls[0]['indices'] is record.calls[1]['indices']
+    if not swa_only:
+        assert record.calls[2]['extra_indices_in_kvcache'][0, 0, :2].tolist() == [9, -1]
+        assert record.calls[2]['extra_topk_length'].tolist() == [1]
+
+
 @pytest.fixture
 def native_provider():
     if not torch.cuda.is_available() or torch.version.hip is None:

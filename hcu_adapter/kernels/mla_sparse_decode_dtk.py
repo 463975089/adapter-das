@@ -54,7 +54,9 @@ def _tensor_id_key(tensors, extra_fields):
             try:
                 version = t._version
             except RuntimeError:
-                version = None
+                # Strong references prevent address reuse, not in-place writes.
+                # Inference tensors need an explicit generation before reuse.
+                return None
             key.append((id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride()), version))
     return tuple(key) + extra_fields
 
@@ -199,9 +201,10 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
     extra_key = (_tensor_id_key(extra_t, (rows, extra_slots))
                  if (step_cache is not None and not swa_only) else None)
 
-    cached_main = step_cache['sel'].get(main_key) if step_cache is not None else None
+    cached_main = (step_cache['sel'].get(main_key)
+                   if step_cache is not None and main_key is not None else None)
     cached_extra = (step_cache['sel'].get(extra_key)
-                    if (step_cache is not None and not swa_only) else None)
+                    if (step_cache is not None and extra_key is not None and not swa_only) else None)
 
     if cached_main is not None and (swa_only or cached_extra is not None):
         main_ids, main_lens = cached_main
@@ -211,8 +214,9 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
         main_ids, main_lens = cached_main
         extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
             topk_ragged_indptr, rows, extra_slots)
-        step_cache['sel'][extra_key] = (extra_ids, extra_lens)
-        step_cache['refs'].append(extra_t)
+        if extra_key is not None:
+            step_cache['sel'][extra_key] = (extra_ids, extra_lens)
+            step_cache['refs'].append(extra_t)
     else:
         paired = None
         if not swa_only and cached_extra is None and enabled(_FUSED_SELECTORS_ENV):
@@ -231,9 +235,10 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
                 extra_ids, extra_lens = _selectors(topk_indices, topk_lens, topk_ragged_indices,
                     topk_ragged_indptr, rows, extra_slots)
         if step_cache is not None:
-            step_cache['sel'][main_key] = (main_ids, main_lens)
-            step_cache['refs'].append(main_t)
-            if not swa_only and cached_extra is None:
+            if main_key is not None:
+                step_cache['sel'][main_key] = (main_ids, main_lens)
+                step_cache['refs'].append(main_t)
+            if not swa_only and extra_key is not None and cached_extra is None:
                 step_cache['sel'][extra_key] = (extra_ids, extra_lens)
                 step_cache['refs'].append(extra_t)
     # DTK D512 native decode consumes H64/H128. Pad queries/sinks only, so TP
@@ -251,14 +256,14 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
         plan_key = _tensor_id_key(
             (main_lens, extra_lens),
             (native_heads, main_width, extra_width, cache_blocks, id(provider), id(metadata_factory)))
-        cached_plan = step_cache['plan'].get(plan_key)
+        cached_plan = step_cache['plan'].get(plan_key) if plan_key is not None else None
         if cached_plan is not None:
             metadata = metadata_factory()[0]
             metadata.tile_scheduler_metadata, metadata.num_splits = cached_plan
     if metadata is None:
         metadata = prepare_native_plan(main_lens, extra_lens, native_heads,
             main_width, extra_width, provider, metadata_factory, cache_blocks)
-        if (step_cache is not None
+        if (step_cache is not None and plan_key is not None
                 and isinstance(getattr(metadata, 'tile_scheduler_metadata', None), torch.Tensor)
                 and isinstance(getattr(metadata, 'num_splits', None), torch.Tensor)):
             step_cache['plan'][plan_key] = (metadata.tile_scheduler_metadata, metadata.num_splits)

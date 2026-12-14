@@ -244,6 +244,27 @@ def test_f005_custom_ops_non_aliasing_and_opcheck():
     assert all(t.data_ptr() != residual.data_ptr() for t in out_full)
     torch.library.opcheck(op_full, full_args, test_utils=("test_schema", "test_faketensor"))
 
+    # Singleton rows are contiguous views even when their storage aliases the
+    # updated residual. Exercise the actual no-mix/no-norm device path too.
+    residual, fn, scale, base, previous, x, post_in, comb_in, norm_weight = _make_mhc_inputs(
+        1, with_post=True, with_prev=False, with_norm=False, seed=22)
+    single_args = (residual, x, post_in, comb_in, fn, scale, base, previous,
+                   norm_weight, 1e-6, 1e-20, 1e-6, 2.0, 20)
+    single = op_full(*single_args)
+    assert len({t.untyped_storage().data_ptr() for t in single}) == 5
+    torch.library.opcheck(op_full, single_args, test_utils=('test_schema', 'test_faketensor'))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = op_full(*single_args)
+    for _ in range(2):
+        residual.add_(.02)
+        x.add_(.01)
+        graph.replay()
+        eager = op_full(*single_args)
+        assert captured[0].untyped_storage().data_ptr() != captured[3].untyped_storage().data_ptr()
+        for actual, expected in zip(captured, eager):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
 
 def test_f006_no_v1_contract_bypass_and_real_fma_probe(monkeypatch):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as native
@@ -353,7 +374,7 @@ def test_f010_tensor_id_key_tracks_version_and_invalidates_inplace():
     assert k1 != k2
     assert k1[0][:4] == k2[0][:4]  # same id, ptr, shape, stride; version bumped
 
-    # Missing _version falls back cleanly to None in tuple.
+    # Missing _version must refuse caching: an inference tensor may be mutable.
     class NoVerTensor(torch.Tensor):
         @property
         def _version(self):
@@ -361,7 +382,126 @@ def test_f010_tensor_id_key_tracks_version_and_invalidates_inplace():
 
     tv = t.as_subclass(NoVerTensor)
     kv = dtk_mod._tensor_id_key((tv,), ())
-    assert kv[0][4] is None
+    assert kv is None
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("vendor", [False, True])
+def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, rows, vendor):
+    """Exercise the real boundary wrapper, doubling only device kernel leaves."""
+    class Launch:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __getitem__(self, grid):
+            return self.fn
+
+    def partials(*args, **kwargs):
+        args[6].copy_(args[1] + args[0][:, None, :])
+        args[8].zero_()
+        args[9].fill_(1)
+
+    def reduce(*args, **kwargs):
+        for tensor in args[4:7]:
+            tensor.fill_(1)
+
+    def stage2(mix, square, *args):
+        m = mix.shape[1]
+        return (torch.ones(m, 4), torch.ones(m, 4, 1), torch.ones(m, 4, 4),
+                None, None, None)
+
+    monkeypatch.setattr(boundary_mod, '_pack_fn', lambda fn, block_k: fn)
+    monkeypatch.setattr(boundary_mod, '_boundary_partials_packed', Launch(partials))
+    monkeypatch.setattr(boundary_mod, '_mix_reduce', Launch(reduce))
+    monkeypatch.setattr(boundary_mod, 'stage2_lightop_available',
+                        lambda device: stage2 if vendor else None)
+
+    def compute(residual: torch.Tensor, x: torch.Tensor, post: torch.Tensor,
+                comb: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor,
+                base: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor,
+                                             torch.Tensor, torch.Tensor]:
+        return boundary_mod.boundary_with_norm(
+            residual, fn, scale, base, None, x, post, comb)[:5]
+
+    residual = torch.ones(rows, 4, 5120, dtype=torch.bfloat16)
+    args = (residual, torch.ones(rows, 5120, dtype=torch.bfloat16),
+            torch.ones(rows, 4, 1), torch.ones(rows, 4, 4),
+            torch.zeros(24, 20480), torch.ones(3), torch.zeros(24))
+    updated, _, _, layer, _ = compute(*args)
+    assert layer.untyped_storage().data_ptr() != updated.untyped_storage().data_ptr()
+    before = updated.clone()
+    with torch.inference_mode():
+        layer.fill_(9)
+    assert torch.equal(updated, before)
+
+    op = torch.library.custom_op(
+        f'tra114_review::boundary_{rows}_{int(vendor)}', mutates_args=())(compute)
+
+    @op.register_fake
+    def fake(residual, x, post, comb, fn, scale, base):
+        m, c, h = residual.shape
+        return (torch.empty_like(residual), residual.new_empty((m, c, 1), dtype=torch.float32),
+                residual.new_empty((m, c, c), dtype=torch.float32),
+                residual.new_empty((m, h)), residual.new_empty((m, c), dtype=torch.float32))
+
+    torch.library.opcheck(op, args, test_utils=('test_schema', 'test_faketensor'))
+
+
+@pytest.mark.parametrize('all_fail', [False, True])
+def test_inverse_rope_preflight_streams_cases_and_keeps_mode_priority(monkeypatch, all_fail):
+    import weakref
+    from contextlib import nullcontext
+
+    old = []
+    calls = []
+
+    def cases(device, native):
+        for sample in range(20):
+            assert all(ref() is None for ref in old)
+            result = torch.full((1, 1, 512), float(sample), dtype=torch.bfloat16)
+            expected = result.clone()
+            old[:] = [weakref.ref(result), weakref.ref(expected)]
+            yield ('sample', 1, 1, False, result, torch.ones(1, dtype=torch.int32),
+                   None, torch.zeros(1, dtype=torch.int32), torch.zeros(1, 64), expected)
+            del result, expected
+
+    class Probe:
+        def __getitem__(self, grid):
+            def run(result, output, main, extra, positions, cs, heads, with_extra,
+                    block_heads, mode, **kwargs):
+                sample = int(result[0, 0, 0])
+                calls.append((sample, mode))
+                output.copy_(result)
+                if all_fail or (mode == 1 and sample == 2) or (mode == 3 and sample == 5):
+                    output.add_(1)
+            return run
+
+    class TorchProxy:
+        cuda = SimpleNamespace(
+            get_device_properties=lambda device: SimpleNamespace(gcnArchName='gfx938'),
+            is_current_stream_capturing=lambda: False,
+            device=lambda device: nullcontext())
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    entries = (lambda *args: None, lambda *args: None)
+    monkeypatch.setattr(rope_mod, 'torch', TorchProxy())
+    monkeypatch.setattr(rope_mod, '_native_entries', lambda native: entries)
+    monkeypatch.setattr(rope_mod, '_native_matches', lambda device: False)
+    monkeypatch.setattr(rope_mod, '_qualified_inverse_rope', {})
+    monkeypatch.setattr(rope_mod, '_preflight', {'refusal': None})
+    monkeypatch.setattr(rope_mod, '_inverse_rope_cases', cases)
+    monkeypatch.setattr(rope_mod, '_mask_copy_inverse_rope_heads', Probe())
+    device = torch.device('cuda:0')
+    assert rope_mod.qualify_inverse_rope(device) is (not all_fail)
+    if all_fail:
+        assert not rope_mod._qualified_inverse_rope
+        assert 'output bytes differ' in rope_mod.inverse_rope_refusal()
+    else:
+        assert rope_mod._selected_fma_mode(device) == 2
+        assert [sample for sample, mode in calls if mode == 2] == list(range(20))
+    assert all(ref() is None for ref in old)
 
 
 def test_manual_p1_mega_seam_plus_norm_m128_and_boundary_m64_gpu_parity():
