@@ -67,3 +67,19 @@ Source: `d794ff7fe0fcf3babfecd7b4797b8da98eb23860`. CPU contracts: 39 passed,
 CPU interpreter mode matched an independent reference for FP32 underflow,
 NaN, negative-infinite bias, vision/padding and both renormalization modes.
 Interpreter results do not establish gfx938, Graph or model qualification.
+
+## Nonzero-bias native parity (2026-12-14)
+
+Core writes the selected FP32 biased score minus its selected correction/vision
+bias. This rounded add/sub round trip can differ from the original score; the
+fused provider now preserves it before the sequential Top-6 normalization sum.
+`TOPK_384_K6_CONTRACT_VERSION=2` identifies that numerical contract. The companion
+Plugin requires version 2 both when binding and when dispatching, so older
+Adapter wheels retain native routing even with the feature switch enabled.
+
+The reported -16/-14-logit, unit-bias case reproduced a 6.67572e-5 weight
+difference before the fix and matches after it. On nmz30/gfx938 (64 CUs), all
+44 provider cases pass; the new cases compare IDs and weights to the installed
+`_moe_C.topk_softplus_sqrt`, cover int32/int64 and renormalization on/off, and
+change logits/bias in HIP Graph replay. The native-order projection is unchanged.
+These are operator results, not whole-model or serving-performance qualification.

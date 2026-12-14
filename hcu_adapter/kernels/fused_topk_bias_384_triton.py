@@ -19,6 +19,8 @@ import triton.language as tl
 
 _EXPERTS = 384
 _TOPK = 6
+# Version 2 preserves Core's FP32 (score + bias) - bias weight round trip.
+TOPK_384_K6_CONTRACT_VERSION = 2
 _SCORING_MODES = {
     "sigmoid": 0,
     "sqrtsoftplus": 1,
@@ -47,12 +49,12 @@ def _sanitize_candidate(c):
 
 @triton.jit
 def _select_topk_64x6_store(
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
+    b0,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
     c0,
     c1,
     c2,
@@ -68,13 +70,6 @@ def _select_topk_64x6_store(
     RENORM: tl.constexpr,
     HAS_PADDING: tl.constexpr,
 ):
-    s0 = _sanitize_score(s0)
-    s1 = _sanitize_score(s1)
-    s2 = _sanitize_score(s2)
-    s3 = _sanitize_score(s3)
-    s4 = _sanitize_score(s4)
-    s5 = _sanitize_score(s5)
-
     c0 = _sanitize_candidate(c0)
     c1 = _sanitize_candidate(c1)
     c2 = _sanitize_candidate(c2)
@@ -130,28 +125,30 @@ def _select_topk_64x6_store(
         )
         eid = tl.min(cand, axis=0).to(tl.int32)
 
-        win_v = tl.where(
+        win_bias = tl.where(
             l == eid,
-            s0,
+            b0,
             tl.where(
                 l + 64 == eid,
-                s1,
+                b1,
                 tl.where(
                     l + 128 == eid,
-                    s2,
+                    b2,
                     tl.where(
                         l + 192 == eid,
-                        s3,
+                        b3,
                         tl.where(
                             l + 256 == eid,
-                            s4,
-                            tl.where(l + 320 == eid, s5, 0.0),
+                            b4,
+                            tl.where(l + 320 == eid, b5, 0.0),
                         ),
                     ),
                 ),
             ),
         )
-        sw = tl.sum(win_v, axis=0)
+        # Core subtracts bias from the selected, already-rounded candidate.
+        # Reading the original score loses this FP32 add/sub rounding.
+        sw = _sanitize_score(gmax - tl.sum(win_bias, axis=0))
 
         used0 = used0 | (l == eid)
         used1 = used1 | (l + 64 == eid)
@@ -235,12 +232,12 @@ def _topk_bias_384_k6_64x6_kernel(
         b5 = tl.where(is_img, tl.load(bias_vl_ptr + l + 320).to(tl.float32), b5)
 
     _select_topk_64x6_store(
-        s0,
-        s1,
-        s2,
-        s3,
-        s4,
-        s5,
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
         s0 + b0,
         s1 + b1,
         s2 + b2,
@@ -414,11 +411,13 @@ def fused_topk_bias_384_k6(
         HAS_PADDING=is_padding is not None,
         HAS_VL=has_vl,
         num_warps=1,
+        enable_fp_fusion=False,
     )
     return topk_weights, topk_ids
 
 
 __all__ = [
+    "TOPK_384_K6_CONTRACT_VERSION",
     "fused_topk_bias_384_k6",
     "supported_topk_384_k6",
 ]

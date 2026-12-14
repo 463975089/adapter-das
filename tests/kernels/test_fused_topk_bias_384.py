@@ -57,10 +57,14 @@ def _reference_topk_bias_384_k6(
 
     # Sort descending while preserving lowest expert index on exact ties.
     topk_ids = torch.argsort(-cand, dim=-1, stable=True)[:, :_TOPK]
-    topk_weights = torch.gather(scores, dim=-1, index=topk_ids)
+    topk_weights = (torch.gather(cand, dim=-1, index=topk_ids)
+                    - torch.gather(eff_bias, dim=-1, index=topk_ids))
+    topk_weights = torch.where(torch.isnan(topk_weights), 0.0, topk_weights)
 
     if renormalize:
-        denom = topk_weights.sum(dim=-1, keepdim=True)
+        denom = torch.zeros_like(topk_weights[:, :1])
+        for slot in range(_TOPK):
+            denom += topk_weights[:, slot:slot + 1]
         denom = torch.where(denom > 0.0, denom, 1.0)
         topk_weights = topk_weights * (routed_scaling_factor / denom)
     else:
@@ -152,6 +156,58 @@ def test_sqrtsoftplus_matches_core_threshold_and_underflow() -> None:
     # Specifically verify -20.0 (row 1) and -18.0 (row 2) match Core FP32 underflow (0.0).
     assert torch.equal(w[1], torch.zeros(_TOPK, dtype=torch.float32, device=dev))
     assert torch.equal(w[2], torch.zeros(_TOPK, dtype=torch.float32, device=dev))
+
+
+@pytest.mark.parametrize('renormalize', [False, True])
+@pytest.mark.parametrize('indices_dtype', [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_correction_bias_roundtrip_matches_native_and_graph(renormalize, indices_dtype):
+    from vllm import _custom_ops  # noqa: F401; load the installed HCU kernels
+
+    logits = torch.full((2, 384), -24., device='cuda')
+    logits[:, :5] = -16.
+    logits[:, 5] = -14.
+    bias = torch.zeros(384, device='cuda')
+    bias[:6] = 1.
+    options = dict(renormalize=renormalize, routed_scaling_factor=2.5,
+                   indices_dtype=indices_dtype)
+
+    def native():
+        weights = torch.empty(2, 6, device='cuda', dtype=torch.float32)
+        ids = torch.empty(2, 6, device='cuda', dtype=indices_dtype)
+        sources = torch.empty(2, 6, device='cuda', dtype=torch.int32)
+        torch.ops._moe_C.topk_softplus_sqrt(
+            weights, ids, sources, logits, renormalize, 2.5, bias,
+            None, None, None, None, 0)
+        return weights, ids
+
+    expected_w, expected_ids = native()
+    actual_w, actual_ids = fused_topk_bias_384_k6(logits, bias, **options)
+    assert torch.equal(actual_ids, expected_ids)
+    torch.testing.assert_close(actual_w, expected_w, atol=1e-5, rtol=1e-5)
+    # The host reference must model the same rounded add/sub, independently
+    # verified against the installed native operator rather than against itself.
+    ref_w, ref_ids = _reference_topk_bias_384_k6(logits, bias, **options)
+    assert torch.equal(ref_ids, expected_ids)
+    torch.testing.assert_close(ref_w, expected_w, atol=1e-5, rtol=1e-5)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fused_topk_bias_384_k6(logits, bias, **options)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured_w, captured_ids = fused_topk_bias_384_k6(logits, bias, **options)
+    for offset, value in ((0, -13.), (100, -12.), (378, -14.)):
+        logits.fill_(-24.)
+        logits[:, offset:offset + 6] = value
+        bias.zero_()
+        bias[offset:offset + 6] = 1.
+        graph.replay()
+        expected_w, expected_ids = native()
+        assert torch.equal(captured_ids, expected_ids)
+        torch.testing.assert_close(captured_w, expected_w, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("case", ("all_nan", "all_neginf", "partial_neginf", "nan_bigbias", "neg_inf_bias"))
