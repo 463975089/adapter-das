@@ -51,28 +51,39 @@ def test_projection_matches_integer_reduction(m, g, k, n):
         torch.testing.assert_close(actual[:, :, cols], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("m,g,k,n,padded", [
+    (72, 3, 513, 129, False),
+    (257, 8, 4096, 1024, False), (257, 8, 4096, 1024, True),
+    (4096, 8, 4096, 1024, False), (4096, 8, 4096, 1024, True),
+])
 @torch.inference_mode()
-def test_graph_replay_consumes_changed_values():
-    from hcu_adapter.kernels.dsv41_grouped_int8_triton import grouped_projection
+def test_graph_replay_consumes_changed_values(m, g, k, n, padded):
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, try_grouped_projection,
+    )
 
+    project = try_grouped_projection if padded else grouped_projection
     torch.manual_seed(193)
-    x = torch.randn((72, 3, 513), device="cuda", dtype=torch.bfloat16)
-    weight = torch.randint(-128, 128, (3 * 129, 513), device="cuda", dtype=torch.int8)
-    scales = torch.rand((3 * 129, 1), device="cuda") * .02
+    x = torch.randn((m, g, k), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(-128, 128, (g * n, k), device="cuda", dtype=torch.int8)
+    scales = torch.rand((g * n, 1), device="cuda") * .02
     for _ in range(3):
-        grouped_projection(x, weight, scales)
+        if project(x, weight, scales) is None:
+            pytest.skip("native LightOP quantizer unavailable")
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = grouped_projection(x, weight, scales)
+        out = project(x, weight, scales)
     graph.replay()
     initial = out.clone()
     x.normal_()
     weight.random_(-128, 128)
     scales.mul_(.5)
     graph.replay()
-    expected, cols = _reference(x, weight, scales)
-    torch.testing.assert_close(out[:, :, cols], expected, rtol=0, atol=0)
+    # Sample the large step to bound the explicit integer reference's workspace.
+    rows = [0, m // 2, m - 1] if m == 4096 else slice(None)
+    expected, cols = _reference(x[rows], weight, scales)
+    torch.testing.assert_close(out[rows][:, :, cols], expected, rtol=0, atol=0)
     assert not torch.equal(out, initial)
 
 
