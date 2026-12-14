@@ -13,8 +13,8 @@ Adapter #337 与 #338 使用相同的 C4 分发源码，避免同名模块互相
 共同编译因子包含两个 C4 文件、ABI 契约文件及 Core indexer 源码。
 
 GLM、稀疏 indexer bridge 和 C4 共用严格 ABI 检查，只接受已检查的旧签名，以及
-末尾增加 `prefill_logits_provider: str = ""` 的扩展签名；其余参数、默认值和参数类型
-变化均拒绝。gfx938 TP8 provider 路径仍要求扩展签名，不绕过缺失 Core 能力。
+末尾增加 `prefill_logits_provider: str = ""` 的扩展签名；其他参数名、默认值和
+位置/关键字约束变化均拒绝。gfx938 TP8 provider 路径仍要求扩展签名，不绕过缺失 Core 能力。
 
 ## 验证范围
 
@@ -27,6 +27,8 @@ GLM、稀疏 indexer bridge 和 C4 共用严格 ABI 检查，只接受已检查�
   不替换 Core callable；注册调用被隔离，未执行设备数学。
 - Core 来源：已有验证快照 `nmz-final-source-811-20261212_125725/sources/core`。
   所有测试使用 scratch PYTHONPATH，未改安装包或现有模型工作目录。
+- 最终两分支真实 Git 合并无冲突；合并树 CPU 清单/路由/注册回归 52 passed，
+  宿主 C4/ABI/HY4 回归 103 passed、零跳过。统一实际 layer 标记，保留 HY4 原始分支。
 
 这不是新 head 的 HCU 数值、Graph、服务启动或全模型精度验收；合并发布前仍需
 使用最终三仓组合执行设备门禁。TP8 gfx938 不能在只有旧 ABI 的 Core 上启动该优化。
