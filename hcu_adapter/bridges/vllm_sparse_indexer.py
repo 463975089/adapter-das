@@ -273,18 +273,18 @@ def install() -> bool:
             'candidate_block_size', 'candidate_write'), dict(skip_k_cache_insert=False,
             use_fp4_cache=False, compress_ratio=1, candidate_blocks=None,
             candidate_block_size=0, candidate_write=False))
-        _require_parameters(official.rocm_fp8_paged_mqa_logits_triton,
-            ('q_fp8', 'kv_cache_fp8', 'weights', 'context_lens', 'block_tables', 'max_model_len'))
-        _require_parameters(official.rocm_fp8_mqa_logits,
-            ('q', 'kv', 'weights', 'cu_seqlen_ks', 'cu_seqlen_ke'))
         _require_parameters(official.cp_gather_indexer_k_quant_cache_triton,
             ('k_cache', 'k_fp8', 'k_fp8_scale', 'block_table', 'cu_seqlen', 'token_to_seq',
              'block_tile_size', 'head_tile_size', 'cache_layout'),
             dict(block_tile_size=16, head_tile_size=16, cache_layout=None))
-        from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi
+        from hcu_adapter.features.dsa.sparse_indexer_abi import (
+            require_indexer_abi, require_paged_abi, require_prefill_abi,
+        )
 
         try:
             require_indexer_abi(official.rocm_aiter_sparse_attn_indexer)
+            require_prefill_abi(official.rocm_fp8_mqa_logits)
+            require_paged_abi(official.rocm_fp8_paged_mqa_logits_triton)
         except RuntimeError as error:
             raise SparseIndexerCompatibilityError(str(error)) from error
         _require_parameters(common.PackSeqTritonKernel.__call__, ('self', 'x_reshaped', 'out',

@@ -161,6 +161,16 @@ def test_publication_accepts_both_inspected_core_abis(seams, provider):
             inspect.Parameter('prefill_logits_provider',
                               inspect.Parameter.POSITIONAL_OR_KEYWORD, default=''),
         ])
+        scorer = seams.official.rocm_fp8_mqa_logits
+        scorer.__signature__ = inspect.signature(scorer).replace(parameters=[
+            *inspect.signature(scorer).parameters.values(),
+            inspect.Parameter('provider_path', inspect.Parameter.KEYWORD_ONLY, default=''),
+        ])
+        paged = seams.official.rocm_fp8_paged_mqa_logits_triton
+        paged.__signature__ = inspect.signature(paged).replace(parameters=[
+            *inspect.signature(paged).parameters.values(),
+            inspect.Parameter('cache_layout', inspect.Parameter.KEYWORD_ONLY, default='NORMAL'),
+        ])
     assert seams.m.install()
 
 

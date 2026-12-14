@@ -16,6 +16,11 @@ GLM、稀疏 indexer bridge 和 C4 共用严格 ABI 检查，只接受已检查�
 末尾增加 `prefill_logits_provider: str = ""` 的扩展签名；其他参数名、默认值和
 位置/关键字约束变化均拒绝。gfx938 TP8 provider 路径仍要求扩展签名，不绕过缺失 Core 能力。
 
+共同检查还覆盖 scorer 的两个已知扩展：prefill 的 keyword-only
+`provider_path=""` 和 paged scorer 的 `cache_layout="NORMAL"`。GLM 的私有 prefill
+closure 接受空 provider 关键字并保持自己的 scorer；非空 C4 provider 明确拒绝，
+避免只让注册检查通过、实际 prefill 调用却 TypeError。
+
 ## 验证范围
 
 - CPU：ABI、两种拓扑正反例、非目标简化配置、kill switch、缓存/PCP/DCP 回退。
@@ -29,6 +34,10 @@ GLM、稀疏 indexer bridge 和 C4 共用严格 ABI 检查，只接受已检查�
   所有测试使用 scratch PYTHONPATH，未改安装包或现有模型工作目录。
 - 最终两分支真实 Git 合并无冲突；合并树 CPU 清单/路由/注册回归 52 passed，
   宿主 C4/ABI/HY4 回归 103 passed、零跳过。统一实际 layer 标记，保留 HY4 原始分支。
+- scorer ABI 补齐后，两分支各自完整 C4/ABI/bridge/GLM 宿主合同 142 passed、
+  零跳过；包含隔离子进程对真实 Core 的 bridge 注册及健康检查，以及实际 GLM
+  scorer closure 的空/非空 provider 调用。设备检测只用于隔离 ABI 注册测试，
+  没有设备算子执行或伪称设备验收。
 
 这不是新 head 的 HCU 数值、Graph、服务启动或全模型精度验收；合并发布前仍需
 使用最终三仓组合执行设备门禁。TP8 gfx938 不能在只有旧 ABI 的 Core 上启动该优化。
