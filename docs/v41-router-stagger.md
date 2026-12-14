@@ -83,3 +83,20 @@ difference before the fix and matches after it. On nmz30/gfx938 (64 CUs), all
 `_moe_C.topk_softplus_sqrt`, cover int32/int64 and renormalization on/off, and
 change logits/bias in HIP Graph replay. The native-order projection is unchanged.
 These are operator results, not whole-model or serving-performance qualification.
+
+## Exceptional correction-bias values
+
+Native numerical parity above is validated with finite correction/vision bias.
+Structural admission checks metadata, not tensor values. Non-finite bias keeps
+the provider's existing robustness policy: NaN candidates are excluded, selected
+NaN/negative-infinite weights are sanitized, and expert IDs stay unique. This is
+not native equivalence for a checkpoint containing NaN or infinite bias.
+
+For example, on gfx938 with zero logits and only bias[0]=+inf, native produces a
+NaN first weight, while the provider produces zero for that weight and, with
+renormalization enabled, 1/5 for the five remaining weights. With all-NaN or
+all-negative-infinite bias, native can repeat an expert and emit non-finite
+weights; the provider emits six distinct IDs and zero weights. These exceptional
+cases are robustness checks, not native-accuracy evidence or recovery of invalid
+model parameters. Version 2 preserves the finite-bias add/sub rounding contract;
+it does not certify non-finite bias as equivalent to Core.
