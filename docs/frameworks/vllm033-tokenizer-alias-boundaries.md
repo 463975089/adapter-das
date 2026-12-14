@@ -9,5 +9,7 @@
 
 在隔离源码目录、离线模式下使用 Transformers 5.20.2 / tokenizers 0.23.3，
 执行 `tests/adapter/test_tokenizer_alias_bridge.py`：103 passed。
+另用隔离 PYTHONPATH 覆盖 Transformers 5.16.1（不修改安装版依赖），配合同一
+tokenizers 0.23.3 和真实 Core tokenizer registry 再跑完整文件：103 passed、零跳过。
 新增对照覆盖缺省/None/空 subfolder、显式 config，以及 Hub ID 与直接快照子目录
 的类型、backend 内容、编码、解码和 padding 一致性。本次没有重跑模型设备精度。
