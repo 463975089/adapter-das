@@ -8,7 +8,10 @@ and BF16 storage boundaries; no Core or provider symbols are changed.
 import logging
 import math
 import os
+import sys
+import time
 import weakref
+from importlib import import_module
 
 import torch
 import triton
@@ -16,6 +19,8 @@ import triton.language as tl
 
 _LOG = logging.getLogger('hcu.adapter')
 _PACKED_FN_CACHE = {}
+_LIGHTOP_STAGE2_MODULES = ('lightop', 'lightop.attention', 'lightop.attention.mhc')
+_LIGHTOP_STAGE2_STATE = None
 
 
 def _pack_dense_fn(fn, block_k=32):
@@ -134,21 +139,58 @@ def _pack_fn(fn, block_k=32):
     return packed
 
 
+def _lightop_stage2_state():
+    global _LIGHTOP_STAGE2_STATE
+    modules = tuple(sys.modules.get(name) for name in _LIGHTOP_STAGE2_MODULES)
+    exports = vars(modules[-1]) if modules[-1] is not None else {}
+    owners = modules + (exports.get('mhc_stage2_dual'), exports.get('supports_mhc_stage2_dual'))
+    state = _LIGHTOP_STAGE2_STATE
+    if (state is None or state['pid'] != os.getpid()
+            or any(old is not new for old, new in zip(state['owners'], owners))):
+        # Keep owners alive so replacement cannot recycle an object's identity.
+        state = {'pid': os.getpid(), 'owners': owners, 'unavailable': False, 'warnings': {}}
+        _LIGHTOP_STAGE2_STATE = state
+    return state
+
+
+def _warn_lightop_stage2(message, error):
+    warnings = _lightop_stage2_state()['warnings']
+    now = time.monotonic()
+    previous = warnings.get(message)
+    if previous is None or now - previous >= 60:
+        warnings[message] = now
+        _LOG.warning(message, error)
+
+
 def stage2_lightop_available(device=None):
-    """Return LightOp mhc_stage2_dual callable when enabled and supported on gfx938."""
+    """Probe capability per call; cache only missing modules/exports per process owner."""
     if os.getenv('HCU_MHC_STAGE2_LIGHTOP', '1') == '0':
         return None
+    if _lightop_stage2_state()['unavailable']:
+        return None
+    message = 'LightOp mhc_stage2_dual capability probe failed, falling back: %s'
     try:
-        from lightop.attention.mhc import mhc_stage2_dual, supports_mhc_stage2_dual
+        module = import_module('lightop.attention.mhc')
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (ImportError, OSError, RuntimeError) as error:
+        if isinstance(error, ModuleNotFoundError) and error.name in _LIGHTOP_STAGE2_MODULES:
+            _lightop_stage2_state()['unavailable'] = True
+        _warn_lightop_stage2(message, error)
+        return None
+    try:
+        mhc_stage2_dual = getattr(module, 'mhc_stage2_dual', None)
+        supports_mhc_stage2_dual = getattr(module, 'supports_mhc_stage2_dual', None)
+        if not callable(mhc_stage2_dual) or not callable(supports_mhc_stage2_dual):
+            _lightop_stage2_state()['unavailable'] = True
+            _warn_lightop_stage2(message, ImportError('LightOp Stage-2 callable exports unavailable'))
+            return None
         if not supports_mhc_stage2_dual(device):
             return None
     except torch.cuda.OutOfMemoryError:
         raise
     except (ImportError, OSError, RuntimeError) as error:
-        _LOG.warning(
-            'LightOp mhc_stage2_dual capability probe failed, falling back: %s',
-            error,
-        )
+        _warn_lightop_stage2(message, error)
         return None
     return mhc_stage2_dual
 
@@ -542,7 +584,7 @@ def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None
         except torch.cuda.OutOfMemoryError:
             raise
         except (ImportError, OSError, RuntimeError) as error:
-            _LOG.warning(
+            _warn_lightop_stage2(
                 'LightOp mhc_stage2_dual rejected call, falling back to Triton Stage-2: %s',
                 error,
             )

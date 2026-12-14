@@ -274,3 +274,22 @@ contract refusal and compares actual fused writeback with Core byte-for-byte,
 including empty rows, eager execution, an initial Graph replay and two replays
 after in-place changes to source values, both length banks and positions.
 This correction changes tests and documentation only.
+
+Optional LightOp Stage-2 now remembers a missing module or callable export in
+its process, so forty repeated missing-entry probes fall back with one import
+attempt and one warning. The state resets after fork or replacement of the
+owning modules/exports. The environment switch is still checked on every call,
+and capability remains device-specific. Internal dependency/import failures,
+capability errors and call errors remain retryable; their warnings are limited
+to once per minute for each owner and failure phase. OOM continues to propagate
+from import, capability and execution, including consecutive calls.
+
+Sparse decode rejects inference tensor cache keys through `torch.is_inference`
+before reading `_version`, avoiding a repeated exception on this hot path.
+Other versionless wrappers still use the existing exception fallback, and
+inference selectors/plans still recompute after mutation. CPU regressions cover
+forty repeated boundary fallbacks and transient retries as well as module
+replacement, runtime switch changes and a real fork; device qualification
+remains a separate gate.
+
+Round-four relevant Adapter CPU checks pass 213 cases (6 GPU skips on that CPU run); the complete TRA-114 file passes all 26 cases on gfx938. The same forty-call missing-entry probe now emits one warning. The full native/Graph and OOM/fallback checks are retained.

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+from importlib import import_module
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
@@ -360,13 +361,123 @@ def test_f007_compressor_gemm_rejects_batch_invariant(monkeypatch):
             pass
 
 
-def test_f008_f009_lightop_probe_fallback_oom_and_block_k_warps_forwarding(monkeypatch):
+@pytest.fixture
+def lightop_stage2(monkeypatch):
     # Capability failures are a CPU dispatch contract. Importing the vendor
     # package itself probes a live GPU before these injected failures run.
     lightop_mhc = ModuleType("lightop.attention.mhc")
     lightop_mhc.mhc_stage2_dual = lambda *a, **kw: None
     lightop_mhc.supports_mhc_stage2_dual = lambda _dev: False
     monkeypatch.setitem(sys.modules, lightop_mhc.__name__, lightop_mhc)
+    monkeypatch.setattr(boundary_mod, '_LIGHTOP_STAGE2_STATE', None, raising=False)
+    monkeypatch.delenv('HCU_MHC_STAGE2_LIGHTOP', raising=False)
+    return lightop_mhc
+
+
+@pytest.mark.parametrize('missing', ['module', 'operator', 'capability'])
+def test_lightop_stage2_missing_entry_falls_back_once(monkeypatch, caplog, lightop_stage2, missing):
+    if missing == 'module':
+        monkeypatch.setitem(sys.modules, lightop_stage2.__name__, None)
+    else:
+        name = 'mhc_stage2_dual' if missing == 'operator' else 'supports_mhc_stage2_dual'
+        monkeypatch.delattr(lightop_stage2, name)
+    with patch.object(boundary_mod, 'import_module', wraps=import_module, create=True) as load:
+        for _ in range(40):
+            assert boundary_mod.stage2_lightop_available() is None
+        warnings = [r for r in caplog.records if 'LightOp mhc_stage2_dual' in r.message]
+        assert len(warnings) == 1
+        assert load.call_count == 1
+
+
+def test_lightop_stage2_owner_change_and_runtime_switch(monkeypatch, lightop_stage2):
+    monkeypatch.delattr(lightop_stage2, 'mhc_stage2_dual')
+    assert boundary_mod.stage2_lightop_available() is None
+    operator = lambda *a: None
+    # The same module can publish an entry later, or be replaced outright.
+    monkeypatch.setattr(lightop_stage2, 'mhc_stage2_dual', operator, raising=False)
+    monkeypatch.setattr(lightop_stage2, 'supports_mhc_stage2_dual', lambda dev: dev == 'supported')
+    assert boundary_mod.stage2_lightop_available('unsupported') is None
+    assert boundary_mod.stage2_lightop_available('supported') is operator
+    replacement = ModuleType(lightop_stage2.__name__)
+    replacement.mhc_stage2_dual = lambda *a: None
+    replacement.supports_mhc_stage2_dual = lambda dev: True
+    monkeypatch.setitem(sys.modules, replacement.__name__, replacement)
+    assert boundary_mod.stage2_lightop_available() is replacement.mhc_stage2_dual
+    monkeypatch.setenv('HCU_MHC_STAGE2_LIGHTOP', '0')
+    with patch.object(boundary_mod, 'import_module', side_effect=AssertionError('disabled')):
+        assert boundary_mod.stage2_lightop_available() is None
+    monkeypatch.setenv('HCU_MHC_STAGE2_LIGHTOP', '1')
+    assert boundary_mod.stage2_lightop_available() is replacement.mhc_stage2_dual
+
+
+@pytest.mark.parametrize('failure', ['import', 'probe'])
+def test_lightop_stage2_transient_errors_retry_and_limit_warnings(monkeypatch, caplog, lightop_stage2, failure):
+    attempts = []
+    clock = [0]
+    monkeypatch.setattr(boundary_mod, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def transient(*args):
+        attempts.append(args)
+        if len(attempts) <= 40:
+            if failure == 'import':
+                raise ModuleNotFoundError('temporary dependency failure', name='lightop_dependency')
+            raise RuntimeError('temporary probe failure')
+        return lightop_stage2 if failure == 'import' else True
+
+    if failure == 'import':
+        monkeypatch.setattr(boundary_mod, 'import_module', transient, raising=False)
+        monkeypatch.setattr(lightop_stage2, 'supports_mhc_stage2_dual', lambda dev: True)
+    else:
+        monkeypatch.setattr(lightop_stage2, 'supports_mhc_stage2_dual', transient)
+    for _ in range(40):
+        assert boundary_mod.stage2_lightop_available() is None
+    assert boundary_mod.stage2_lightop_available() is lightop_stage2.mhc_stage2_dual
+    assert len(attempts) == 41
+    warnings = [r for r in caplog.records if 'LightOp mhc_stage2_dual' in r.message]
+    assert len(warnings) == 1
+    # A continuing failure can report again after the warning interval.
+    attempts.clear()
+    clock[0] = 60
+    assert boundary_mod.stage2_lightop_available() is None
+    warnings = [r for r in caplog.records if 'LightOp mhc_stage2_dual' in r.message]
+    assert len(warnings) == 2
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork required')
+def test_lightop_stage2_missing_cache_is_process_local(monkeypatch, lightop_stage2):
+    import multiprocessing
+
+    monkeypatch.setitem(sys.modules, lightop_stage2.__name__, None)
+    with patch.object(boundary_mod, 'import_module', wraps=import_module, create=True) as load:
+        assert boundary_mod.stage2_lightop_available() is None
+        context = multiprocessing.get_context('fork')
+        parent, child = context.Pipe(duplex=False)
+
+        def probe_in_child():
+            load.reset_mock()
+            results = [boundary_mod.stage2_lightop_available() for _ in range(40)]
+            child.send((load.call_count, all(result is None for result in results)))
+            child.close()
+
+        worker = context.Process(target=probe_in_child)
+        worker.start()
+        child.close()
+        try:
+            assert parent.poll(10), 'child probe did not finish'
+            assert parent.recv() == (1, True)
+            worker.join(10)
+            assert worker.exitcode == 0
+            assert boundary_mod.stage2_lightop_available() is None
+            assert load.call_count == 1
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(10)
+            parent.close()
+
+
+def test_f008_f009_lightop_probe_fallback_oom_and_block_k_warps_forwarding(monkeypatch, lightop_stage2):
+    lightop_mhc = lightop_stage2
 
     # Transient probe errors fall back cleanly without raising.
     with monkeypatch.context() as mp:
@@ -384,8 +495,14 @@ def test_f008_f009_lightop_probe_fallback_oom_and_block_k_warps_forwarding(monke
             "supports_mhc_stage2_dual",
             lambda _dev: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("oom")),
         )
-        with pytest.raises(torch.cuda.OutOfMemoryError):
-            boundary_mod.stage2_lightop_available()
+        for _ in range(2):
+            with pytest.raises(torch.cuda.OutOfMemoryError):
+                boundary_mod.stage2_lightop_available()
+        mp.setattr(boundary_mod, 'import_module', lambda name: (
+            _ for _ in ()).throw(torch.cuda.OutOfMemoryError('import oom')))
+        for _ in range(2):
+            with pytest.raises(torch.cuda.OutOfMemoryError, match='import oom'):
+                boundary_mod.stage2_lightop_available()
 
     if not _is_gfx938():
         return
@@ -426,10 +543,36 @@ def test_f010_tensor_id_key_tracks_version_and_invalidates_inplace():
     kv = dtk_mod._tensor_id_key((tv,), ())
     assert kv is None
 
+    class NoVer:
+        @property
+        def _version(self):
+            raise RuntimeError('no version counter')
+
+    assert dtk_mod._tensor_id_key((NoVer(),), ()) is None
+
+
+def test_inference_tensor_key_skips_version_lookup():
+    class CountVersion(torch.Tensor):
+        version_reads = 0
+
+        @property
+        def _version(self):
+            type(self).version_reads += 1
+            return super()._version
+
+    with torch.inference_mode():
+        tensor = torch.zeros(4).as_subclass(CountVersion)
+        assert torch.is_inference(tensor)
+        for _ in range(40):
+            assert dtk_mod._tensor_id_key((tensor,), ()) is None
+        tensor.fill_(2)
+        assert dtk_mod._tensor_id_key((tensor,), ()) is None
+    assert CountVersion.version_reads == 0
+
 
 @pytest.mark.parametrize("rows", [1, 2])
-@pytest.mark.parametrize("vendor", [False, True])
-def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, rows, vendor):
+@pytest.mark.parametrize("vendor", [False, True, 'missing', 'retry'])
+def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, caplog, lightop_stage2, rows, vendor):
     """Exercise the real boundary wrapper, doubling only device kernel leaves."""
     class Launch:
         def __init__(self, fn):
@@ -444,10 +587,15 @@ def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, rows, 
         args[9].fill_(1)
 
     def reduce(*args, **kwargs):
-        for tensor in args[4:7]:
+        for tensor in args[5:8]:
             tensor.fill_(1)
 
+    attempts = []
+
     def stage2(mix, square, *args):
+        attempts.append(None)
+        if vendor == 'retry' and len(attempts) <= 40:
+            raise RuntimeError('temporary stage2 failure')
         m = mix.shape[1]
         return (torch.ones(m, 4), torch.ones(m, 4, 1), torch.ones(m, 4, 4),
                 None, None, None)
@@ -455,8 +603,14 @@ def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, rows, 
     monkeypatch.setattr(boundary_mod, '_pack_fn', lambda fn, block_k: fn)
     monkeypatch.setattr(boundary_mod, '_boundary_partials_packed', Launch(partials))
     monkeypatch.setattr(boundary_mod, '_mix_reduce', Launch(reduce))
-    monkeypatch.setattr(boundary_mod, 'stage2_lightop_available',
-                        lambda device: stage2 if vendor else None)
+    if vendor == 'missing':
+        monkeypatch.setitem(sys.modules, lightop_stage2.__name__, None)
+    elif vendor == 'retry':
+        monkeypatch.setattr(lightop_stage2, 'mhc_stage2_dual', stage2)
+        monkeypatch.setattr(lightop_stage2, 'supports_mhc_stage2_dual', lambda device: True)
+    else:
+        monkeypatch.setattr(boundary_mod, 'stage2_lightop_available',
+                            lambda device: stage2 if vendor else None)
 
     def compute(residual: torch.Tensor, x: torch.Tensor, post: torch.Tensor,
                 comb: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor,
@@ -476,8 +630,20 @@ def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, rows, 
         layer.fill_(9)
     assert torch.equal(updated, before)
 
+    if vendor in ('missing', 'retry'):
+        for _ in range(39):
+            outputs = compute(*args)
+            for actual, expected in zip(outputs, (updated, torch.ones(rows, 4, 1),
+                                                 torch.ones(rows, 4, 4), before[:, 0],
+                                                 torch.ones(rows, 4))):
+                torch.testing.assert_close(actual, expected)
+        warnings = [r for r in caplog.records if 'LightOp mhc_stage2_dual' in r.message]
+        assert len(warnings) == 1
+        if vendor == 'retry':
+            assert len(attempts) == 40
+
     op = torch.library.custom_op(
-        f'tra114_review::boundary_{rows}_{int(vendor)}', mutates_args=())(compute)
+        f'tra114_review::boundary_{rows}_{vendor}', mutates_args=())(compute)
 
     @op.register_fake
     def fake(residual, x, post, comb, fn, scale, base):
@@ -487,6 +653,13 @@ def test_single_row_post_without_mix_has_independent_outputs(monkeypatch, rows, 
                 residual.new_empty((m, h)), residual.new_empty((m, c), dtype=torch.float32))
 
     torch.library.opcheck(op, args, test_utils=('test_schema', 'test_faketensor'))
+    if vendor == 'retry':
+        assert len(attempts) > 40  # A later real vendor call succeeds again.
+        monkeypatch.setattr(lightop_stage2, 'mhc_stage2_dual', lambda *a: (
+            _ for _ in ()).throw(torch.cuda.OutOfMemoryError('stage2 oom')))
+        for _ in range(2):
+            with pytest.raises(torch.cuda.OutOfMemoryError, match='stage2 oom'):
+                compute(*args)
 
 
 @pytest.mark.parametrize('all_fail', [False, True])

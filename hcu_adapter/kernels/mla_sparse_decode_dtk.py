@@ -51,6 +51,9 @@ def _tensor_id_key(tensors, extra_fields):
         if t is None:
             key.append(None)
         else:
+            if isinstance(t, torch.Tensor) and torch.is_inference(t):
+                # Inference tensors have no version counter; avoid its exception.
+                return None
             try:
                 version = t._version
             except RuntimeError:
