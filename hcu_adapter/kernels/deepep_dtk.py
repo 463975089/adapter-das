@@ -9,7 +9,6 @@ Graph providers require fixed-capacity dispatch without CPU sync.
 """
 
 from dataclasses import dataclass
-from functools import lru_cache
 import os
 import socket
 
@@ -157,31 +156,16 @@ def get_logical_domain_size(group_or_buffer, allow_hybrid_mode=None):
     return 1, num_rdma_ranks * num_lsa_ranks
 
 
-@lru_cache(maxsize=1)
-def _qualified_mnvl_binary(path):
-    from hashlib import file_digest
-
-    try:
-        with open(path, "rb") as binary:
-            return file_digest(binary, "sha256").hexdigest() == (
-                "f09fd91b6c17bacf92a2715f702e5bab9a4bf9ca33d8c8602258b39929499738")
-    except OSError:
-        return False
-
-
 def _require_mnvl(group, hosts):
     if len(hosts) != 8 or hosts != [hosts[0]] * 4 + [hosts[-1]] * 4:
         raise NotImplementedError("Cross-host HCU EP requires two ordered nodes of four ranks")
-    from deep_ep import deep_ep_cpp
-
     flags = ("DEEP_EP_NORMAL_MNVL", "ROCSHMEM_IPC_MNVL", "ROCSHMEM_IPC_MNVL_NPES")
     enabled = tuple(map(os.environ.get, flags)) == ("1", "1", "16")
-    qualified = enabled and _qualified_mnvl_binary(deep_ep_cpp.__file__)
     admitted = [None] * group.size()
-    dist.all_gather_object(admitted, qualified, group=group)
+    dist.all_gather_object(admitted, enabled, group=group)
     if not all(admitted):
         raise NotImplementedError(
-            "Cross-host HCU EP requires the qualified DeepEP build and MNVL settings on every rank"
+            "Cross-host HCU EP requires MNVL settings on every rank"
         )
 
 
