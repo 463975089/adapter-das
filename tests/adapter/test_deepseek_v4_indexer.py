@@ -8,6 +8,13 @@ import torch
 from hcu_adapter.features.dsa import deepseek_v4_indexer as owner
 
 
+@pytest.fixture(autouse=True)
+def target_hardware(monkeypatch):
+    from hcu_adapter.bridges import vllm
+
+    monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture='gfx938'))
+
+
 def config():
     return NS(
         cache_config=NS(cache_dtype='fp8_ds_mla'),
@@ -136,7 +143,7 @@ def test_native_prefill_refuses_a_core_without_the_provider_schema(monkeypatch):
 
     monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture='gfx938'))
     monkeypatch.setattr(official, 'rocm_aiter_sparse_attn_indexer', lambda *args: None)
-    with pytest.raises(RuntimeError, match='explicit Core prefill_logits_provider seam'):
+    with pytest.raises(RuntimeError, match='Core sparse indexer ABI changed'):
         owner.prepare(layer(), config())
 
 
@@ -153,6 +160,25 @@ def test_existing_core_operator_is_not_replaced(monkeypatch):
                         raising=False)
     owner.ensure_native_operator()
     assert torch.ops.vllm.rocm_aiter_sparse_attn_indexer is existing
+
+
+def test_glm_and_c4_accept_the_same_provider_core(monkeypatch):
+    from hcu_adapter.features.dsa import glm_sparse_indexer
+    from vllm.utils import torch_utils
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as official
+
+    original = official.rocm_aiter_sparse_attn_indexer
+    registrations = []
+    monkeypatch.setattr(glm_sparse_indexer, '_registered', None)
+    monkeypatch.setattr(torch_utils, 'direct_register_custom_op',
+                        lambda *args, **kwargs: registrations.append((args, kwargs)))
+    monkeypatch.setattr(owner, 'ensure_native_operator', lambda: None)
+    for name in ('top_k_per_row_prefill', 'top_k_per_row_decode'):
+        monkeypatch.setattr(torch.ops._C, name, lambda *args: None, raising=False)
+    owner.prepare(layer(), config())
+    assert callable(glm_sparse_indexer._register('CUDA'))
+    assert len(registrations) == 1
+    assert official.rocm_aiter_sparse_attn_indexer is original
 
 
 @pytest.mark.parametrize('architecture', ['gfx936', 'gfx938', 'gfx950'])

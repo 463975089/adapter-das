@@ -29,20 +29,48 @@ def ensure_native_operator():
         )
 
 
-def matches(config):
+def _matches_tp(config):
     model = config.model_config.hf_config
-    return (
+    if not (
         not op_disabled('vllm_sparse_indexer')
         and getattr(model, 'model_type', None) == 'deepseek_v4'
         and getattr(model, 'hidden_size', None) == 4096
         and getattr(model, 'index_n_heads', None) == 64
         and getattr(model, 'index_head_dim', None) == 128
         and getattr(model, 'index_topk', None) == 512
-    )
+    ):
+        return False
+    parallel = getattr(config, 'parallel_config', None)
+    cache = getattr(config, 'cache_config', None)
+    if not (
+        getattr(parallel, 'tensor_parallel_size', None) == 8
+        and getattr(parallel, 'data_parallel_size', 1) == 1
+        and getattr(parallel, 'enable_expert_parallel', False)
+        and getattr(parallel, 'prefill_context_parallel_size', None) == 1
+        and getattr(parallel, 'decode_context_parallel_size', None) == 1
+        and getattr(cache, 'cache_dtype', None) == 'fp8_ds_mla'
+    ):
+        return False
+    from hcu_adapter.bridges.vllm import detect_hcu
+
+    detected = detect_hcu()
+    return detected.detected and detected.architecture in ('gfx936', 'gfx938')
+
+
+def matches(config):
+    from hcu_adapter.features.dsa import deepseek_v4_dp_indexer
+
+    return _matches_tp(config) or deepseek_v4_dp_indexer.matches(config)
+
+
+def publish_compile_factor():
+    from hcu_adapter.features.dsa.deepseek_v4_dp_indexer import publish_compile_factor as publish
+
+    publish()
 
 
 def prefill_provider_path(config):
-    if config is None:
+    if config is None or not _matches_tp(config):
         return None
     from hcu_adapter.bridges.vllm import detect_hcu
 
@@ -60,8 +88,13 @@ def prefill_provider_path(config):
 
 
 def prepare(layer, config):
+    from hcu_adapter.features.dsa import deepseek_v4_dp_indexer
     from hcu_adapter.bridges.vllm import detect_hcu
 
+    if deepseek_v4_dp_indexer.matches(config):
+        deepseek_v4_dp_indexer.prepare(layer, config)
+        layer._hcu_c4_dp = True
+        return
     detected = detect_hcu()
     parallel = config.parallel_config
     if not detected.detected or detected.architecture not in ('gfx936', 'gfx938'):
@@ -74,18 +107,19 @@ def prepare(layer, config):
         or layer.candidate_block_size or layer.candidate_write
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
-        or parallel.tensor_parallel_size != 8 or not parallel.enable_expert_parallel
+        or not _matches_tp(config)
     ):
         raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, TP8/EP, PCP1/DCP1 and no candidates')
     provider = prefill_provider_path(config)
     if provider:
-        import inspect
         from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
+        from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi
 
-        if 'prefill_logits_provider' not in inspect.signature(rocm_aiter_sparse_attn_indexer).parameters:
-            raise RuntimeError('C4 native prefill requires the explicit Core prefill_logits_provider seam')
+        require_indexer_abi(rocm_aiter_sparse_attn_indexer, require_provider=True)
+    layer._hcu_c4_dp = False
     layer._hcu_prefill_logits_provider = provider or ''
     ensure_native_operator()
+    publish_compile_factor()
     from vllm.logger import init_logger
 
     init_logger('vllm.hcu.deepseek_v4_indexer').info_once(
@@ -96,6 +130,10 @@ def prepare(layer, config):
 
 
 def forward(layer, hidden_states, q_quant, k, weights):
+    if getattr(layer, '_hcu_c4_dp', False):
+        from hcu_adapter.features.dsa import deepseek_v4_dp_indexer
+
+        return deepseek_v4_dp_indexer.forward(layer, hidden_states, q_quant, k, weights)
     import torch
     from vllm.utils.torch_utils import _encode_layer_name
 

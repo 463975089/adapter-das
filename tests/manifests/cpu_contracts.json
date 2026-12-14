@@ -1,6 +1,8 @@
 {
  "schema_version": 1,
  "cpu": [
+  "tests/adapter/test_deepseek_v4_indexer_routing.py",
+  "tests/adapter/test_sparse_indexer_abi.py",
   "tests/adapter/test_aiter_moe_bridge.py",
   "tests/adapter/test_ar_norm_install.py",
   "tests/adapter/test_bootstrap.py",
@@ -174,6 +176,7 @@
   "tests/vendor/test_flash_attn.py"
  ],
  "gpu": {
+  "tests/adapter/test_deepseek_v4_dp_indexer.py": "requires vllm host and torch FP8; run in vllm host contract lane",
   "tests/kernels/test_mla_native_plan_dynamic.py": "needs gfx938 and installed FlashMLA; exercises device scheduling and attention",
   "tests/adapter/test_ct_w4a8_real_loader.py": "no card: every test skips without a device",
   "tests/adapter/test_deepseek_v4_indexer.py": "needs the host package 'vllm' for admission and registration contracts (absent from the CPU job); native numerics are separate",
