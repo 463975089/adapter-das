@@ -107,6 +107,7 @@ def install() -> bool:
 
     import torch
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
+    from hcu_adapter.kernels.int8_hip_gemm_cpp import try_hip_scaled_mm
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_lt
 
@@ -131,12 +132,32 @@ def install() -> bool:
             # The vendor handle and capture predicate both follow the tensor device.
             with torch.cuda.device(A.device):
                 if A.dtype == torch.int8 and architecture == 'gfx938':
-                    if out_dtype == torch.bfloat16 and bias is None:
+                    # Official Triton indexes scales at unit stride. Keep the
+                    # original shapes and the same values on cold and hot paths.
+                    As = As.resolve_neg().contiguous()
+                    Bs = Bs.resolve_neg().contiguous()
+                    try_hip = 1 <= A.shape[0] <= 48
+                    if out_dtype == torch.bfloat16 and (try_hip or bias is None):
+                        # The HIP provider selects a kernel before loading its
+                        # library. Share the expanded scales with hipBLASLt on a miss.
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        optimized = try_int8_scaled_mm(A, B.t(), sa, sb)
-                        if optimized is not None:
-                            return optimized
+                        weight = B.t()
+                        if try_hip:
+                            optimized = try_hip_scaled_mm(A, weight, sa, sb, bias=bias)
+                            if optimized is not None:
+                                return optimized
+                        if bias is None:
+                            optimized = try_int8_scaled_mm(A, weight, sa, sb)
+                            if optimized is not None:
+                                return optimized
+                    # PyTorch ignores singleton strides but Triton checks both
+                    # matrices. Admission guarantees dense A and B.t(), so the
+                    # canonical views preserve each address and storage offset.
+                    if 1 in A.shape:
+                        A = A.as_strided(A.shape, (A.shape[1], 1))
+                    if 1 in B.shape:
+                        B = B.as_strided(B.shape, (1, B.shape[0]))
                     # Never enter the installed legacy INT8 dispatch on a miss:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.
