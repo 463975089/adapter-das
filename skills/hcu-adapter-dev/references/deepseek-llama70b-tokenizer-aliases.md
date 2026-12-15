@@ -97,11 +97,10 @@ The regression constructs a real offline Hub cache, executes Core's actual
 `resolve_tokenizer_args`, then checks AutoTokenizer ByteLevel IDs and Unicode,
 spaces and newlines. Also cover trailing `/`, `/.` and unrelated cache names.
 These CPU regressions do not requalify historical model serving or HumanEval.
-The dependency-only tokenizer CI executes the real offline Hub-cache test but
-explicitly deselects `real_core_hub_resolution`, which requires the paired Core
-runtime. Run the entire file without that filter in the GPU-hidden model
-environment to exercise Core resolution as well; no optional import skip hides
-this separate integration gate.
+The pinned tokenizer CPU job runs `test_tokenizer_alias_bridge.py` in full.
+The vLLM host lane runs `test_vllm_tokenizer_alias_bridge.py` against the real
+Core registry and an offline Hub cache. Both modules exclude the SGLang host
+before importing tokenizer dependencies.
 
 ## Ownership and scope
 

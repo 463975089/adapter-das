@@ -1,51 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import ContextVar
 import json
 from pathlib import PureWindowsPath
 import shutil
 import threading
 
 import pytest
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from _tokenizer_alias_fixtures import (
+    checkpoint as checkpoint,
+    hub_checkpoint as hub_checkpoint,
+    isolated_patterns as isolated_patterns,
+)
 from transformers import AutoConfig, AutoTokenizer, LlamaConfig, TokenizersBackend
 from transformers.models.auto import tokenization_auto
 
 from hcu_adapter.bridges import vllm_tokenizer_aliases as bridge
-
-
-@pytest.fixture(autouse=True)
-def isolated_patterns(monkeypatch):
-    import fnmatch
-
-    monkeypatch.setattr(tokenization_auto, "fnmatch", fnmatch)
-    original = (bridge._config_loader[0] if bridge._config_loader is not None
-                else tokenization_auto.get_tokenizer_config)
-    monkeypatch.setattr(tokenization_auto, "get_tokenizer_config", original)
-    monkeypatch.setattr(bridge, "_config_loader", None)
-    monkeypatch.setattr(bridge, "_tokenizer_checkpoint", ContextVar("test_tokenizer_checkpoint", default=None))
-    monkeypatch.setattr(
-        tokenization_auto,
-        "MODEL_IDS_TO_TOKENIZERS_BACKEND",
-        [pattern for pattern in tokenization_auto.MODEL_IDS_TO_TOKENIZERS_BACKEND
-         if pattern not in bridge._ALIASES],
-    )
-
-
-@pytest.fixture
-def checkpoint(tmp_path):
-    root = tmp_path / "DeepSeek-R1-Distill-Llama-70B-quantized.w8a8"
-    root.mkdir()
-    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-    backend = Tokenizer(models.BPE({token: index for index, token in enumerate(alphabet)}, []))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    backend.decoder = decoders.ByteLevel()
-    backend.save(str(root / "tokenizer.json"))
-    (root / "config.json").write_text(json.dumps({"model_type": "llama"}))
-    (root / "tokenizer_config.json").write_text(json.dumps({
-        "tokenizer_class": "LlamaTokenizerFast", "add_bos_token": False,
-        "add_eos_token": False,
-    }))
-    return root
 
 
 @pytest.mark.parametrize("path_kind", [
@@ -125,19 +93,6 @@ def test_ordinary_subfolder_does_not_inherit_target_identity(
     assert actual.padding_side == reference.padding_side
     actual.pad_token = reference.pad_token = "!"
     assert actual(["a", text], padding=True) == reference(["a", text], padding=True)
-
-
-@pytest.fixture
-def hub_checkpoint(checkpoint, tmp_path, request):
-    cache = tmp_path / "hub"
-    namespace = getattr(request, "param", "hygon")
-    repository = cache / ("models--" + namespace + "--" + checkpoint.name)
-    commit = "a" * 40
-    snapshot = repository / "snapshots" / commit
-    shutil.copytree(checkpoint, snapshot)
-    (repository / "refs").mkdir()
-    (repository / "refs" / "main").write_text(commit)
-    return cache, snapshot
 
 
 @pytest.mark.parametrize("parent_name", ["local-models", "MixedCaseParent"])
@@ -325,10 +280,32 @@ def test_bare_hub_id_is_not_treated_as_a_local_directory(checkpoint, hub_checkpo
     assert actual.encode("hello world\n中文 café") == reference.encode("hello world\n中文 café")
 
 
-def test_missing_relative_directory_is_not_a_local_alias(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    name = "unrelated-org/" + bridge._ALIASES[0]
-    assert not bridge._MATCHER.fnmatch(name, bridge._ALIASES[2])
+@pytest.mark.parametrize("hub_checkpoint", ["unrelated-org"], indirect=True)
+def test_missing_relative_directory_is_not_a_local_alias(
+    checkpoint, hub_checkpoint, tmp_path, monkeypatch,
+):
+    cache, _ = hub_checkpoint
+    cwd = tmp_path / "empty"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    name = "unrelated-org/" + checkpoint.name
+    assert not (cwd / name).exists()
+    options = {"cache_dir": cache, "local_files_only": True}
+    upstream = AutoTokenizer.from_pretrained(name, **options)
+    bytelevel = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
+    text = "hello world\n中文 café"
+    ids = bytelevel.encode(text, add_special_tokens=False)
+    assert upstream.decode(ids) != text
+
+    assert bridge.install()
+    remote = AutoTokenizer.from_pretrained(name, **options)
+    assert type(remote) is type(upstream)
+    assert remote.decode(ids) == upstream.decode(ids)
+
+    shutil.copytree(checkpoint, cwd / name)
+    local = AutoTokenizer.from_pretrained(name, **options)
+    assert local.encode(text, add_special_tokens=False) == ids
+    assert local.decode(ids) == text
 
 
 @pytest.mark.parametrize("selected_parent", ["local-models", "LOCAL-MODELS"])
@@ -394,45 +371,6 @@ def test_real_offline_hub_cache_preserves_bytelevel_routing(checkpoint, hub_chec
     assert str(resolved) == str(snapshot)
     bridge.install()
     actual = AutoTokenizer.from_pretrained(resolved, local_files_only=True)
-    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
-    text = "hello world\n中文 café"
-    expected_ids = reference.encode(text, add_special_tokens=False)
-    assert actual.encode(text, add_special_tokens=False) == expected_ids
-    assert actual.decode(expected_ids) == text
-
-
-def test_real_core_hub_resolution_preserves_bytelevel_routing(checkpoint, hub_checkpoint, monkeypatch):
-    from huggingface_hub import constants
-    from vllm.tokenizers.registry import resolve_tokenizer_args
-
-    cache, snapshot = hub_checkpoint
-    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
-    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "False")
-    bridge.install()
-    mode, resolved, args, kwargs = resolve_tokenizer_args(
-        "hygon/" + checkpoint.name, tokenizer_mode="hf", download_dir=str(cache),
-    )
-    assert mode == "hf"
-    assert str(resolved) == str(snapshot)
-    actual = AutoTokenizer.from_pretrained(resolved, *args, local_files_only=True, **kwargs)
-    text = "hello world\n中文 café"
-    reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
-    expected_ids = reference.encode(text, add_special_tokens=False)
-    assert actual.encode(text, add_special_tokens=False) == expected_ids
-    assert actual.decode(expected_ids) == text
-
-
-@pytest.mark.parametrize("source", ["hub", "local"])
-def test_real_core_hub_resolution_with_cached_tokenizer(
-    checkpoint, hub_checkpoint, monkeypatch, source,
-):
-    from vllm.tokenizers.registry import get_tokenizer
-
-    cache, _ = hub_checkpoint
-    name = "hygon/" + checkpoint.name if source == "hub" else str(checkpoint)
-    monkeypatch.setenv("VLLM_USE_MODELSCOPE", "False")
-    bridge.install()
-    actual = get_tokenizer(name, tokenizer_mode="hf", download_dir=str(cache))
     reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
     text = "hello world\n中文 café"
     expected_ids = reference.encode(text, add_special_tokens=False)

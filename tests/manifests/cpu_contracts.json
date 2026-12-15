@@ -177,6 +177,7 @@
  ],
  "gpu": {
   "tests/adapter/test_tokenizer_alias_bridge.py": "requires pinned Transformers/tokenizers absent from the minimal CPU suite; executed without GPUs in the dedicated adapter-cpu tokenizer-aliases job",
+  "tests/adapter/test_vllm_tokenizer_alias_bridge.py": "requires the real vLLM tokenizer registry and matching Transformers; executed by the vLLM host lane",
   "tests/adapter/test_pcp_compressor.py": "requires gfx938 and vLLM to compare PCP compressor outputs against an FP32 reference",
   "tests/kernels/test_mla_native_plan_dynamic.py": "needs gfx938 and installed FlashMLA; exercises device scheduling and attention",
   "tests/adapter/test_ct_w4a8_real_loader.py": "no card: every test skips without a device",
