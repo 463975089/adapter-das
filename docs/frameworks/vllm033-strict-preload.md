@@ -8,7 +8,11 @@ registers one importable spawn target and calls general plugin discovery in
 each child before creating the daemon. The CLI retains rank placement, seed
 configuration, rendezvous, supervision and readiness.
 
-The public UnquantizedFusedMoEMethod OOT is active only with this extension.
+Only the strict preload entry requires an explicit request. The paired
+Plugin registers the public UnquantizedFusedMoEMethod OOT independently
+via das_hcu_aiter_ep4, including for ordinary disk loading.
+The registry key stays UnquantizedFusedMoEMethod. The custom_ops switch
+and compilation statistics keep the public name unquantized_fused_moe.
 It reuses the HCU raw layout provider. For admitted EP4 shapes it builds a
 registered mask from Core's local placement during weight creation, including
 the final zero sentinel. Existing Core masks are preserved. The expert map

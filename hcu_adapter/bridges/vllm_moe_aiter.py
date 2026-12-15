@@ -200,6 +200,13 @@ class HcuUnquantizedAiterCompatibility:
         ep_supported = self.supports_pre_processed_weights_for_config(m)
         if (p.use_ep and not ep_supported) or p.enable_eplb or p.dp_size != 1 or p.pcp_size != 1:
             return False, "HCU AITER EP/EPLB/DP/PCP is not validated"
+        if p.use_ep:
+            # Core builds the mask for gated activations only when its global
+            # AITER gate is active. Explicit backend selection bypasses that gate.
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            if not rocm_aiter_ops.is_fused_moe_enabled() and not _has_ep4_method():
+                return False, "HCU AITER EP4 requires expert_mask from Core or das_hcu_aiter_ep4"
         if m.aiter_fmoe_shared_expert_enabled:
             return False, "HCU AITER shared expert fusion is not validated"
         if (
@@ -403,12 +410,19 @@ def _ipc_method(core):
     return HcuUnquantizedFusedMoEMethod
 
 
-def check_ipc_method():
+def _has_ep4_method():
+    if _IPC_METHOD is None:
+        return False
+    from vllm.model_executor.custom_op import maybe_get_oot_by_class
     from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
         UnquantizedFusedMoEMethod as original,
     )
 
-    if _IPC_METHOD is None or type(original.__new__(original)) is not _IPC_METHOD:
+    return maybe_get_oot_by_class(original) is _IPC_METHOD and _IPC_METHOD.name == original.name
+
+
+def check_ipc_method():
+    if not _has_ep4_method():
         raise RuntimeError("HCU unquantized MoE OOT owner changed")
 
 
@@ -436,6 +450,9 @@ def install_ipc_method():
     original = core.UnquantizedFusedMoEMethod
     replacement = _ipc_method(core)
     original.register_oot(replacement)
+    # The OOT registry indexes by class name, but CustomOp.enabled() and
+    # compilation statistics use the public operator name.
+    replacement.name = original.name
     _IPC_METHOD = replacement
     check_ipc_method()
     registry.register(

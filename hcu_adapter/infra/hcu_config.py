@@ -266,7 +266,7 @@ BACKEND_CATALOG = {
         "var": None,
         "summary": "vLLM 0.33 HCU AITER EP4 masks and raw IPC admission",
         "backends": {
-            "native": {"status": "candidate", "note": "Explicit strict preload only. gfx938 BF16 EP4 via the official unquantized OOT registry. Device requalification pending."},
+            "native": {"status": "candidate", "note": "gfx938 EP4 via das_hcu_aiter_ep4. Strict IPC is optional. Device requalification pending."},
         },
     },
     "vllm_sparse_indexer": {
