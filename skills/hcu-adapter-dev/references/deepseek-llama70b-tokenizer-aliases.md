@@ -1,5 +1,14 @@
 # DeepSeek 70B W8A8: tokenizer mirror identity
 
+## Repository boundaries — 2026-12-15
+
+Keep a Hub repository ID separate from its subfolder. The bare repository
+`hygon` with a child named after the checkpoint is not the audited two-part
+repository ID. Only a verified local path may derive its identity from a child
+directory. Use native path semantics for probing and forward slashes for
+matching snapshot components, including on Windows. Never rewrite the arguments
+sent to Transformers.
+
 ## Effective-directory review follow-up — 2026-12-11
 
 For an existing local tokenizer root, derive the identity from the absolute

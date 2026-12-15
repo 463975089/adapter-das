@@ -96,16 +96,14 @@ def install() -> bool:
         def read_config(pretrained_model_name_or_path, *args, **kwargs):
             _tokenizer_checkpoint.set(None)
             config = original(pretrained_model_name_or_path, *args, **kwargs)
-            name = str(pretrained_model_name_or_path)
             subfolder = kwargs.get("subfolder") or ""
-            if subfolder:
-                name = posixpath.join(name, subfolder)
+            name = str(pretrained_model_name_or_path) if posixpath.normpath(str(subfolder)) == "." else ""
             try:
                 directory = Path(pretrained_model_name_or_path)
                 local = directory.is_dir()
                 if local:
                     directory = directory / subfolder
-                    name = str(directory.absolute())
+                    name = directory.absolute().as_posix()
                     local = directory.is_dir()
             except OSError:
                 local = False

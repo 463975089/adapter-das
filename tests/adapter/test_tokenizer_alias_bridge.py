@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 import json
+from pathlib import PureWindowsPath
 import shutil
 import threading
 
@@ -188,6 +189,22 @@ def test_ordinary_hub_subfolder_does_not_inherit_target_identity(checkpoint, hub
     assert actual.encode(text, add_special_tokens=False) == expected_ids
     assert actual.decode(expected_ids) == reference.decode(expected_ids)
     assert actual.padding_side == reference.padding_side
+
+
+def test_bare_hub_repository_and_subfolder_cannot_form_target_id(checkpoint, hub_checkpoint):
+    cache, snapshot = hub_checkpoint
+    repository = cache / "models--hygon"
+    shutil.copytree(snapshot.parents[1] / "refs", repository / "refs")
+    child = repository / "snapshots" / snapshot.name / checkpoint.name
+    shutil.copytree(checkpoint, child)
+    options = dict(cache_dir=cache, local_files_only=True, config=LlamaConfig())
+    reference = AutoTokenizer.from_pretrained(child, **options)
+    bridge.install()
+    actual = AutoTokenizer.from_pretrained("hygon", subfolder=checkpoint.name, **options)
+    assert type(actual) is type(reference)
+    assert actual.backend_tokenizer.to_str() == reference.backend_tokenizer.to_str()
+    actual.pad_token = reference.pad_token = "!"
+    assert actual(["a", "two words"], padding=True) == reference(["a", "two words"], padding=True)
 
 
 def test_local_checkpoint_with_reused_config_preserves_bytelevel_routing(checkpoint):
@@ -459,6 +476,26 @@ def test_original_case_hygon_identity_matches_without_config_context(checkpoint,
     name = ("hygon/" + checkpoint.name if source == "hub" else
             "/cache/models--hygon--" + checkpoint.name + "/snapshots/" + "a" * 40)
     assert bridge._MATCHER.fnmatch(name, bridge._ALIASES[1])
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_windows_snapshot_preserves_repository_boundary(checkpoint, monkeypatch, nested):
+    class LocalWindowsPath(PureWindowsPath):
+        def is_dir(self):
+            return True
+
+        def absolute(self):
+            return self
+
+    snapshot = (LocalWindowsPath("C:/cache") / ("models--hygon--" + checkpoint.name)
+                / "snapshots" / ("a" * 40))
+    monkeypatch.setattr(bridge, "Path", lambda path: snapshot)
+    bridge.install()
+    tokenization_auto.get_tokenizer_config(
+        checkpoint, subfolder=checkpoint.name if nested else "", local_files_only=True,
+    )
+    matched = any(bridge._MATCHER.fnmatch("", pattern) for pattern in bridge._ALIASES)
+    assert matched == (not nested)
 
 
 def test_normalization_does_not_change_upstream_patterns_or_standard_matcher():
