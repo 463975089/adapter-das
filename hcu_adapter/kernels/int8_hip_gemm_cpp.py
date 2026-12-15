@@ -85,9 +85,15 @@ def _compile_or_load_library() -> Optional[ctypes.CDLL]:
         return None
 
     try:
+        cache_dir = _cache_dir()
+    except (OSError, RuntimeError):
+        # Path.home() can fail for a container UID with no passwd entry.
+        _BUILD_FAILED = True
+        return None
+
+    try:
         src_bytes = _HIP_SOURCE_PATH.read_bytes()
         src_hash = hashlib.sha256(src_bytes).hexdigest()[:16]
-        cache_dir = _cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
         so_path = cache_dir / f"int8_hip_gemm_{src_hash}.so"
         cached = so_path.is_file()

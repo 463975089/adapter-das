@@ -88,6 +88,10 @@ def install() -> bool:
             # The vendor handle and capture predicate both follow the tensor device.
             with torch.cuda.device(A.device):
                 if A.dtype == torch.int8 and architecture == 'gfx938':
+                    # Official Triton indexes scales at unit stride. Keep the
+                    # original shapes and the same values on cold and hot paths.
+                    As = As.resolve_neg().contiguous()
+                    Bs = Bs.resolve_neg().contiguous()
                     try_hip = 1 <= A.shape[0] <= 48
                     if out_dtype == torch.bfloat16 and (try_hip or bias is None):
                         # The HIP provider selects a kernel before loading its
