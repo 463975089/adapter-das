@@ -129,3 +129,41 @@ def test_private_operator_preserves_core_function_and_platform_flags():
     assert (core._ON_GFX942, core._ON_GFX950) == flags
     assert implementation.__code__ is inspect.unwrap(original).__code__
     assert implementation.__globals__ is not inspect.unwrap(original).__globals__
+    private = implementation.__globals__['rocm_fp8_mqa_logits']
+    assert private.__globals__['fp8_mqa_logits_torch'] is owner._bounded_prefill
+    assert core.rocm_fp8_mqa_logits.__globals__['fp8_mqa_logits_torch'] is core.fp8_mqa_logits_torch
+
+
+def test_64k_prefill_without_aiter_bounds_head_scores(monkeypatch):
+    import inspect
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+
+    monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, 'is_rdna_aiter_enabled', lambda: False)
+    scorer = inspect.unwrap(owner._native_operator()).__globals__['rocm_fp8_mqa_logits']
+    chunks = []
+
+    def record(queries, kv, weights, starts, ends):
+        chunks.append(len(queries))
+        assert len(queries) == len(weights) == len(starts) == len(ends)
+        return queries.new_empty((len(queries), len(kv[0])), dtype=torch.float32)
+
+    monkeypatch.setattr(core, 'fp8_mqa_logits_torch', record)
+    with torch.device('meta'):
+        logits = scorer(torch.empty(8192, 64, 128), (torch.empty(16384, 128), torch.empty(16384)),
+                        torch.empty(8192, 64), torch.empty(8192), torch.empty(8192))
+    assert logits.shape == (8192, 16384)
+    assert sum(chunks) == 8192 and max(chunks) * 64 * 16384 * 4 <= 32 * 1024**2
+
+
+def test_prefill_chunk_tail_matches_core_topk(monkeypatch):
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+
+    monkeypatch.setattr(owner, '_HEAD_SCORES_BYTES', 2 * 4 * 17 * 4)
+    args = (torch.randn(5, 4, 8), (torch.randn(17, 8), torch.rand(17, 1)),
+            torch.randn(5, 4), torch.arange(5), torch.arange(13, 18))
+    expected = core.fp8_mqa_logits_torch(*args)
+    actual = owner._bounded_prefill(*args)
+    torch.testing.assert_close(actual, expected)
+    assert torch.equal(actual.topk(4).indices, expected.topk(4).indices)
