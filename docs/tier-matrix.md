@@ -293,6 +293,16 @@ MiniMax PCP8 native-MSA prefill and static-selector fusion (Plugin provider)
 
 路由变量：（auto）
 
+## vllm_tokenizer_aliases
+
+Preserve upstream tokenizer selection for the Hygon DeepSeek 70B W8A8 mirror
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| upstream-checkpoint-aliases | candidate Transformers 5.16.1 to 5.20.x checkp |
+
+路由变量：（auto）
+
 ## vllm_minimax_m3_sparse_decode
 
 M3 HCU one-stage sparse decode launch

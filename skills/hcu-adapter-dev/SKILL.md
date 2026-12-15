@@ -5,6 +5,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
+[checkpoint 镜像别名](references/deepseek-llama70b-tokenizer-aliases.md)。
+优先扩展已有上游 checkpoint 选位，不全局替换 HF tokenizer 类，不改权重元数据。
+
+该模型的 gfx938 dense INT8 特性见
+[选择性迁移及 Graph/handle 边界](references/deepseek-llama70b-int8.md)。
+只带入已核对的 provider/调用链和回归。更新现有 PR 的主线基线时，保留上游
+已合入的 provider、生命周期和测试，不以旧模型验证结果替代合并后的运行时验收。
+
 DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
 契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
 非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
