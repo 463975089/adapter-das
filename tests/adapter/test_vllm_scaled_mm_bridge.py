@@ -357,7 +357,9 @@ def test_hip_cold_missing_home_is_a_cached_miss(monkeypatch):
     home.assert_called_once_with()
 
 
-@pytest.mark.parametrize('which', ['rows', 'columns', 'both', 'negative', 'single_row'])
+@pytest.mark.parametrize('which', [
+    'rows', 'columns', 'both', 'negative', 'single_row', 'single_column', 'single_k', 'scalar',
+])
 def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, which):
     from contextlib import nullcontext
     from hcu_adapter.kernels import int8_hip_gemm_cpp as hip, scaled_mm_lightop
@@ -375,13 +377,14 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
 
     def native(a, weight, sa, sb, bias):
         calls.append('hip')
-        if torch.cuda.is_current_stream_capturing():
+        if torch.cuda.is_current_stream_capturing() or min(weight.shape) < 512:
             return None
         return compute(a, weight.t(), sa, sb, torch.bfloat16, bias)
 
     def original(input, weight, scale_a, scale_b, out_dtype, bias=None):
         calls.append('triton')
-        assert input.stride(0) >= input.shape[1] and input.stride(1) == 1
+        assert input.stride() == (input.shape[1], 1)
+        assert weight.stride() == (1, weight.shape[0])
         # Triton reads physical elements at unit stride from each scale pointer.
         def dense(scale):
             assert not scale.is_neg()
@@ -404,6 +407,17 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
         a = a[0].as_strided((1, 512), (0, 1))
         assert a.is_contiguous() and a.stride(0) == 0
         sa = sa[:1]
+    elif which == 'single_column':
+        b[:, 1].fill_(2)
+        b = b[:, 1].as_strided((512, 1), (1, 0))
+        sb, bias = sb[:1], bias[:1]
+    elif which == 'single_k':
+        a = a[0, :2].as_strided((2, 1), (1, 0))
+        b = b[:, 0].as_strided((1, 512), (0, 1))
+    elif which == 'scalar':
+        a = a.as_strided((1, 1), (0, 0))
+        b = b.as_strided((1, 1), (0, 0))
+        sa, sb, bias = sa[:1], sb[:1], bias[:1]
     elif which == 'rows':
         sb = sb.contiguous()
     elif which == 'columns':
@@ -415,4 +429,7 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
     for capturing in (True, False):
         actual = module.triton_scaled_mm(a, b, sa, sb, torch.bfloat16, bias)
         assert torch.equal(actual, expected), (actual[:2, :2], expected[:2, :2])
-    assert calls == ['hip', 'triton', 'hip']
+    expected_calls = ['hip', 'triton', 'hip']
+    if min(b.shape) < 512:
+        expected_calls.append('triton')
+    assert calls == expected_calls

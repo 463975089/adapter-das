@@ -107,10 +107,13 @@ def install() -> bool:
                             optimized = try_int8_scaled_mm(A, weight, sa, sb)
                             if optimized is not None:
                                 return optimized
-                    # PyTorch ignores the leading stride of a singleton row.
-                    # Triton checks it even when is_contiguous() is true.
-                    if A.shape[0] == 1:
-                        A = A[0].unsqueeze(0)
+                    # PyTorch ignores singleton strides but Triton checks both
+                    # matrices. Admission guarantees dense A and B.t(), so the
+                    # canonical views preserve each address and storage offset.
+                    if 1 in A.shape:
+                        A = A.as_strided(A.shape, (A.shape[1], 1))
+                    if 1 in B.shape:
+                        B = B.as_strided(B.shape, (1, B.shape[0]))
                     # Never enter the installed legacy INT8 dispatch on a miss:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.
