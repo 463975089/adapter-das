@@ -4,6 +4,7 @@
   "tests/adapter/test_deepseek_v4_indexer_routing.py",
   "tests/adapter/test_sparse_indexer_abi.py",
   "tests/adapter/test_aiter_moe_bridge.py",
+  "tests/adapter/test_all2all_registry_cpu.py",
   "tests/adapter/test_ar_norm_install.py",
   "tests/adapter/test_bootstrap.py",
   "tests/adapter/test_bridge_activation_rebind.py",
