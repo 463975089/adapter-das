@@ -194,6 +194,11 @@ def _quantize_wo_a(x, quantize, pitch):
     return codes, scales
 
 
+def _logical_inputs(x, weight, scale):
+    # A contiguous negative view still exposes the unnegated data pointer.
+    return x.resolve_neg(), weight.resolve_neg(), scale.resolve_neg()
+
+
 def try_grouped_projection(x, weight, scale):
     if (not x.is_cuda or x.ndim != 3 or x.shape[1:] != (8, 4096)
             or not 128 <= x.shape[0] <= 16384 or not x.is_contiguous()
@@ -206,6 +211,7 @@ def try_grouped_projection(x, weight, scale):
     quantize = _quantizer()
     if quantize is None:
         return None
+    x, weight, scale = _logical_inputs(x, weight, scale)
     rows = x.shape[0]
     # The 64-byte pad breaks the 32 KiB row stride on full prefill batches.
     pitch = 4160 if rows >= 2048 else 4096
@@ -251,6 +257,7 @@ def grouped_projection_quantized(x, weight, scale):
     """
     if not _decode_wo_a_eligible(x, weight, scale):
         return None
+    x, weight, scale = _logical_inputs(x, weight, scale)
     rows = x.shape[0]
     bm = 16 if rows <= 16 else 32 if rows <= 32 else 64
     codes = torch.empty((rows * 8, 4096), dtype=torch.int8, device=x.device)
@@ -274,6 +281,7 @@ def grouped_projection_quantized(x, weight, scale):
 def grouped_projection(x, weight, scale):
     from lightop.quant import per_token_quant_int8
 
+    x, weight, scale = _logical_inputs(x, weight, scale)
     rows, groups, width = x.shape
     rank = weight.shape[0] // groups
     if _decode_wo_a_eligible(x, weight, scale):

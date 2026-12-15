@@ -17,9 +17,11 @@ def runtime(monkeypatch):
     device = torch.device('cuda:1')
 
     def tensor(shape, dtype):
-        return NS(is_cuda=True, device=device, dtype=dtype, ndim=len(shape),
-                  shape=shape, is_contiguous=lambda: True,
-                  numel=lambda: shape[0], data_ptr=lambda: 1234)
+        t = NS(is_cuda=True, device=device, dtype=dtype, ndim=len(shape),
+               shape=shape, is_contiguous=lambda: True,
+               numel=lambda: shape[0], data_ptr=lambda: 1234)
+        t.resolve_neg = lambda: t
+        return t
 
     output = tensor((7, 192), torch.bfloat16)
     library = NS(hcu_int8_lt_run=Mock(return_value=1), plan_root='unused')

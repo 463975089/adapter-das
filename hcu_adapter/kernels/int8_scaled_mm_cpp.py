@@ -124,6 +124,8 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False,capture_group=0):
         if lib is None:return None
         directory=b'' if capturing else _plan_directory(lib.plan_root,a.device)
         allow_tune=0 if capturing else (2 if tune else 1)
+        # The vendor ABI consumes raw pointers. Ordinary tensors reuse storage.
+        a,w,sa,sw=a.resolve_neg(),w.resolve_neg(),sa.resolve_neg(),sw.resolve_neg()
         out=torch.empty((m,n),device=a.device,dtype=torch.bfloat16)
         if capture_group:
             result=lib.hcu_int8_lt_run_grouped(m,n,k,a.data_ptr(),w.data_ptr(),sa.data_ptr(),sw.data_ptr(),

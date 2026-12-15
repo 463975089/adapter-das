@@ -715,3 +715,81 @@ def test_markov_noncontiguous_anchor_and_argmax_validation():
         fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s, base_logits=base_2d.t())
     with pytest.raises(ValueError):
         fused_int8_markov_argmax(q_embed.float(), w2_q, s_embed, w2_s)
+
+
+@torch.inference_mode()
+def test_markov_argmax_reads_logical_negative_views():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import fused_int8_markov_argmax
+
+    q = torch.zeros((1, 256), device="cuda", dtype=torch.int8)
+    w = torch.zeros((128, 256), device="cuda", dtype=torch.int8)
+    sq = torch.ones(1, device="cuda")
+    sw = torch.ones(128, device="cuda")
+    base = torch.ones((1, 128), device="cuda", dtype=torch.bfloat16)
+    base[0, :2] = torch.tensor([2., 0.], device="cuda")
+    neg = torch._neg_view(base)
+    assert fused_int8_markov_argmax(q, w, sq, sw, base_logits=neg).item() == 1
+
+    q[:, 0] = 1
+    w[0, 0], w[1, 0] = 2, -1
+    for i in range(4):
+        args = [q, w, sq, sw]
+        args[i] = torch._neg_view(args[i])
+        assert fused_int8_markov_argmax(*args).item() == 1
+
+
+@torch.inference_mode()
+def test_markov_greedy_reads_and_writes_logical_negative_views():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import fused_int8_markov_greedy
+
+    w1 = torch.zeros((128, 256), device="cuda", dtype=torch.bfloat16)
+    w1[:, 0] = 1
+    w2 = torch.zeros_like(w1, dtype=torch.int8)
+    w2[0, 0], w2[1, 0] = 2, -1
+    scales = torch.ones(128, device="cuda")
+    base = torch.zeros((2, 3, 128), device="cuda", dtype=torch.bfloat16)
+    base[:, :, 2] = -8
+    anchor = torch.zeros(2, device="cuda", dtype=torch.int64)
+    for i in range(4):
+        args = [w1, w2, scales, base, anchor]
+        args[i] = torch._neg_view(args[i])
+        raw = torch.full((2, 5), -9, device="cuda", dtype=torch.int64)
+        out = torch._neg_view(raw[:, :3])
+        assert fused_int8_markov_greedy(*args, out=out) is out
+        expected = 2 if i == 3 else 1
+        assert out.eq(expected).all() and raw[:, :3].eq(-expected).all()
+        assert raw[:, 3:].eq(-9).all()
+
+    # Logical ID 1 reads a different embedding than ID 0.
+    w1[1, 0] = -1
+    neg_ids = torch._neg_view(torch.full_like(anchor, -1))
+    assert fused_int8_markov_greedy(w1, w2, scales, base, neg_ids).eq(1).all()
+    with pytest.raises(ValueError, match="output"):
+        fused_int8_markov_greedy(w1, w2, scales, base, anchor, out=raw[:1, :3].expand(2, -1))
+
+
+@torch.inference_mode()
+def test_grouped_and_lt_read_logical_negative_views():
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, grouped_projection_quantized,
+    )
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+
+    x = torch.ones((2, 8, 4096), device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones((8192, 4096), device="cuda", dtype=torch.int8)
+    scale = torch.ones((8192, 1), device="cuda")
+    for i in range(3):
+        args = [x, weight, scale]
+        args[i] = torch._neg_view(args[i])
+        assert grouped_projection(*args).eq(-4096).all()
+        q, s = grouped_projection_quantized(*args)
+        assert q.eq(-127).all() and s.gt(0).all()
+
+    a = torch.ones((4, 512), device="cuda", dtype=torch.int8)
+    w = torch.ones((512, 512), device="cuda", dtype=torch.int8)
+    sa = torch.ones((4, 1), device="cuda")
+    sw = torch.ones((512, 1), device="cuda")
+    for i in range(4):
+        args = [a, w, sa, sw]
+        args[i] = torch._neg_view(args[i])
+        assert try_scaled_mm(*args).eq(-512).all()

@@ -97,10 +97,19 @@ def install() -> bool:
     import torch
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
-    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_scaled_mm
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_lt
 
     architecture = detection.architecture
     native_warmed_devices = set()
+
+    def try_int8_scaled_mm(a, weight, sa, sb):
+        # Capture groups belong to hipBLASLt. Resolve the group only when
+        # this provider is actually called, on the input device's stream.
+        if torch.cuda.is_current_stream_capturing():
+            group = _piecewise_capture_group()
+            if group:
+                return try_int8_lt(a, weight, sa, sb, capture_group=group)
+        return try_int8_lt(a, weight, sa, sb)
 
     # Opaque to Dynamo; actual dispatch uses concrete runtime dimensions. The
     # original Triton INT8 custom op remains intact and delegates here as well.
@@ -114,18 +123,7 @@ def install() -> bool:
                     if out_dtype == torch.bfloat16 and bias is None:
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        capture_group = (
-                            _piecewise_capture_group()
-                            if torch.cuda.is_current_stream_capturing()
-                            else 0
-                        )
-                        optimized = (
-                            try_int8_scaled_mm(
-                                A, B.t(), sa, sb, capture_group=capture_group
-                            )
-                            if capture_group
-                            else try_int8_scaled_mm(A, B.t(), sa, sb)
-                        )
+                        optimized = try_int8_scaled_mm(A, B.t(), sa, sb)
                         if optimized is not None:
                             return optimized
                     # Never enter the installed legacy INT8 dispatch on a miss:

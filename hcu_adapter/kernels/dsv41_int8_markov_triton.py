@@ -111,7 +111,7 @@ def _markov_merge_and_quant_next(
     vidx = tl.min(tl.where(valid & (clean == vmax), ids, 2147483647), axis=0)
     best = tl.where(nan_id != 2147483647, nan_id, vidx).to(tl.int64)
 
-    tl.store(out_tok_ptr + row * out_tok_stride, best)
+    tl.store(out_tok_ptr + row.to(tl.int64) * out_tok_stride, best)
     if GATHER_NEXT:
         k = tl.arange(0, R)
         x = tl.load(w1_ptr + best * R + k).to(tl.float32)
@@ -149,7 +149,9 @@ def fused_int8_markov_greedy(
         out: Optional [M, n_spec] INT64 destination buffer.
     """
     if (
-        base_logits.ndim != 3
+        not all(isinstance(t, torch.Tensor) for t in (w1, w2_q, w2_s, base_logits, anchor_ids))
+        or w2_q.ndim != 2
+        or base_logits.ndim != 3
         or base_logits.dtype != torch.bfloat16
         or not base_logits.is_cuda
         or base_logits.stride(2) != 1
@@ -178,12 +180,23 @@ def fused_int8_markov_greedy(
     if out is None:
         out = torch.empty((m, n_spec), device=base_logits.device, dtype=torch.int64)
     if (
-        out.shape != (m, n_spec)
+        not isinstance(out, torch.Tensor)
+        or out.shape != (m, n_spec)
         or out.dtype != torch.int64
         or out.device != base_logits.device
         or out.stride(1) != 1
+        or (m > 1 and out.stride(0) < n_spec)
     ):
         raise ValueError("Invalid output tensor for fused_int8_markov_greedy")
+
+    # Triton loads and stores physical values. resolve_neg() is a no-op for
+    # ordinary tensors, including non-contiguous anchors and padded logits.
+    w1 = w1.resolve_neg()
+    w2_q = w2_q.resolve_neg()
+    w2_s = w2_s.resolve_neg()
+    base_logits = base_logits.resolve_neg()
+    anchor_ids = anchor_ids.resolve_neg()
+    dest = torch.empty_like(out) if out.is_neg() else out
 
     bm = 16 if m <= 16 else 32
     bn, bk, num_stages = (128, 128, 1) if m == 1 else (128, 64, 2)
@@ -210,12 +223,14 @@ def fused_int8_markov_greedy(
         )
         _markov_merge_and_quant_next[(m,)](
             tile_max, tile_idx, w1,
-            out[:, step], out.stride(0),
+            dest[:, step], dest.stride(0),
             q_buf, s_buf,
             num_tiles=num_tiles, NT_POW2=nt_pow2, R=k,
             GATHER_NEXT=(step < n_spec - 1),
             num_warps=4, num_stages=1,
         )
+    if dest is not out:
+        out.copy_(dest)
     return out
 
 
@@ -272,6 +287,14 @@ def fused_int8_markov_argmax(
         or base_logits.stride(1) != 1
     ):
         raise ValueError("Invalid base_logits for fused_int8_markov_argmax")
+
+    q_embed = q_embed.resolve_neg()
+    w2_q = w2_q.resolve_neg()
+    s_embed = s_embed.resolve_neg()
+    w2_s = w2_s.resolve_neg()
+    if base_logits is not None:
+        base_logits = base_logits.resolve_neg()
+
     bm = 16 if m <= 16 else 32
     bn, bk, num_stages = (128, 128, 1) if m == 1 else (128, 64, 2)
     num_tiles = triton.cdiv(v, bn)
