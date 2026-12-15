@@ -10,6 +10,7 @@ _registration_lock = Lock()
 _FACTOR = 'VLLM_HCU_DSV4_C4_IMPLEMENTATION'
 _OPERATOR = 'hcu_dsv4_c4_sparse_indexer'
 _registered_impl = None
+_HEAD_SCORES_BYTES = 32 * 1024 * 1024
 
 
 class _C4Workspace:
@@ -41,19 +42,42 @@ def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
     return kernel(q_fp8, cache, weights, lengths, tables, max_model_len)
 
 
+def _bounded_prefill(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
+    """Bound each FP32 [heads, rows, keys] temporary, not just reduced logits."""
+    import torch
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import fp8_mqa_logits_torch
+
+    key_count = kv[0].shape[0]
+    row_bytes = max(1, q.shape[1] * key_count * 4)
+    chunk = max(1, _HEAD_SCORES_BYTES // row_bytes)
+    if q.shape[0] <= chunk:
+        return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
+    logits = torch.empty((q.shape[0], key_count), device=q.device, dtype=torch.float32)
+    for start in range(0, q.shape[0], chunk):
+        rows = slice(start, start + chunk)
+        logits[rows].copy_(fp8_mqa_logits_torch(
+            q[rows], kv, weights[rows], cu_seqlen_ks[rows], cu_seqlen_ke[rows],
+        ))
+    return logits
+
+
 def _native_operator():
     import inspect
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     original = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
-    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi
+    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
 
     require_indexer_abi(original)
+    require_prefill_abi(core.rocm_fp8_mqa_logits)
     required = {'rocm_fp8_paged_mqa_logits', 'current_workspace_manager'}
     if not isinstance(original, FunctionType) or not required <= set(original.__code__.co_names):
         raise RuntimeError('Core sparse indexer no longer exposes the inspected C4 call sites')
     implementation = bind_native(original, {
+        'rocm_fp8_mqa_logits': bind_native(core.rocm_fp8_mqa_logits, {
+            'fp8_mqa_logits_torch': _bounded_prefill,
+        }),
         'rocm_fp8_paged_mqa_logits': _c4_paged_logits,
         'current_workspace_manager': lambda: _C4Workspace(core.current_workspace_manager()),
     })

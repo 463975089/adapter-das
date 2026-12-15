@@ -55,7 +55,8 @@ def main():
 
 
     try:
-        assert os.environ['HIP_VISIBLE_DEVICES'] == os.environ['CUDA_VISIBLE_DEVICES'] == '7'
+        visible = os.environ['HIP_VISIBLE_DEVICES']
+        assert visible.isdecimal() and visible == os.environ['CUDA_VISIBLE_DEVICES']
         assert os.environ['HCU_ADAPTER_HOST'] == 'none'
         import torch
         from vllm.plugins import load_general_plugins
@@ -155,7 +156,7 @@ def main():
                 maxlen, 8192, topk, skip_k_cache_insert=True, compress_ratio=4)
             if args.deepseek_v4:
                 from hcu_adapter.features.dsa import deepseek_v4_indexer as bridge
-                assert getattr(op, '_hcu_v4_c4', False)
+                assert op._hcu_dsv4_c4 and not op._hcu_c4_dp
                 assert type(op).__module__ == 'hcu_vllm_das.v41_indexer'
             else:
                 from hcu_adapter.bridges import vllm_sparse_indexer as bridge
