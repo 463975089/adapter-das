@@ -270,3 +270,72 @@ def test_direct_hip_cold_capture_checks_the_input_device(monkeypatch):
     assert hip.try_hip_scaled_mm(*args) is None
     assert checked == [owner]
     assert current == torch.device('cuda:0')
+
+
+@pytest.fixture
+def cold_hip(monkeypatch, tmp_path):
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    monkeypatch.delenv('HCU_INT8_HIP_GEMM', raising=False)
+    monkeypatch.setattr(hip, '_LIB_CACHE', None)
+    monkeypatch.setattr(hip, '_BUILD_FAILED', False)
+    monkeypatch.setattr(hip, '_cache_dir', lambda: tmp_path)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    return hip
+
+
+@pytest.mark.parametrize('query_error', [False, True])
+def test_hip_cold_capture_precedes_source_access(cold_hip, monkeypatch, query_error):
+    from unittest.mock import Mock
+
+    def capturing():
+        if query_error:
+            raise RuntimeError('capture query failed')
+        return True
+
+    source = Mock()
+    source.is_file.return_value = True
+    source.read_bytes.return_value = b'source'
+    monkeypatch.setattr(cold_hip, '_HIP_SOURCE_PATH', source)
+    monkeypatch.setattr(cold_hip, '_find_hipcc', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', capturing)
+    if query_error:
+        with pytest.raises(RuntimeError, match='capture query failed'):
+            cold_hip.warmup()
+    else:
+        assert not cold_hip.warmup()
+    assert not source.mock_calls
+    assert not cold_hip._BUILD_FAILED
+
+
+@pytest.mark.parametrize('has_entry', [False, True])
+def test_hip_compiler_only_warmup_checks_cached_entry_point(
+        cold_hip, monkeypatch, tmp_path, has_entry):
+    import hashlib
+    from unittest.mock import Mock
+
+    digest = hashlib.sha256(cold_hip._HIP_SOURCE_PATH.read_bytes()).hexdigest()[:16]
+    (tmp_path / f'int8_hip_gemm_{digest}.so').touch()
+    library = SimpleNamespace(hcu_int8_hip_run=Mock()) if has_entry else object()
+    monkeypatch.setattr(cold_hip.ctypes, 'CDLL', lambda path: library)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing',
+                        Mock(side_effect=RuntimeError('no GPU')))
+    assert cold_hip.warmup() is has_entry
+    assert cold_hip._BUILD_FAILED is not has_entry
+    assert cold_hip._LIB_CACHE is (library if has_entry else None)
+
+
+def test_hip_cold_inaccessible_cache(cold_hip, monkeypatch, tmp_path):
+    # An unsearchable directory can deny both opening the lock and cleanup.
+    class InaccessiblePath(type(tmp_path)):
+        def open(self, *args, **kwargs):
+            raise PermissionError('cache inaccessible')
+
+        def unlink(self, **kwargs):
+            raise PermissionError('cache inaccessible')
+
+    monkeypatch.setattr(cold_hip, '_cache_dir', lambda: InaccessiblePath(tmp_path))
+    assert not cold_hip.warmup()
+    assert cold_hip._BUILD_FAILED and cold_hip._LIB_CACHE is None

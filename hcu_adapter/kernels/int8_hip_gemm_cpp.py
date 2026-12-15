@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import ctypes
 import fcntl
 from functools import lru_cache
@@ -35,6 +36,10 @@ def _is_capturing() -> bool:
     try:
         return bool(torch.cuda.is_current_stream_capturing())
     except RuntimeError:
+        # Allow compiler-only warmup on a host without a GPU. A device error
+        # must not be interpreted as permission to build during capture.
+        if torch.cuda.is_available():
+            raise
         return False
 
 
@@ -76,27 +81,21 @@ def _compile_or_load_library() -> Optional[ctypes.CDLL]:
     global _LIB_CACHE, _BUILD_FAILED
     if _LIB_CACHE is not None:
         return _LIB_CACHE
-    if _BUILD_FAILED or not _HIP_SOURCE_PATH.is_file():
-        return None
-    if _is_capturing():
+    if _BUILD_FAILED or _is_capturing():
         return None
 
     try:
         src_bytes = _HIP_SOURCE_PATH.read_bytes()
-    except OSError:
-        _BUILD_FAILED = True
-        return None
-
-    src_hash = hashlib.sha256(src_bytes).hexdigest()[:16]
-    cache_dir = _cache_dir()
-    try:
+        src_hash = hashlib.sha256(src_bytes).hexdigest()[:16]
+        cache_dir = _cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
+        so_path = cache_dir / f"int8_hip_gemm_{src_hash}.so"
+        cached = so_path.is_file()
     except OSError:
         _BUILD_FAILED = True
         return None
 
-    so_path = cache_dir / f"int8_hip_gemm_{src_hash}.so"
-    if not so_path.is_file():
+    if not cached:
         lock_path = cache_dir / f"int8_hip_gemm_{src_hash}.lock"
         tmp_path = cache_dir / f".int8_hip_gemm_{src_hash}.{os.getpid()}.so.tmp"
         try:
@@ -128,14 +127,15 @@ def _compile_or_load_library() -> Optional[ctypes.CDLL]:
                         return None
                     os.replace(tmp_path, so_path)
         except OSError:
-            tmp_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
             _BUILD_FAILED = True
             return None
 
     try:
         _LIB_CACHE = _bind_library(ctypes.CDLL(str(so_path)))
         return _LIB_CACHE
-    except OSError:
+    except (OSError, AttributeError):  # Unloadable library or missing entry point.
         _BUILD_FAILED = True
         return None
 
