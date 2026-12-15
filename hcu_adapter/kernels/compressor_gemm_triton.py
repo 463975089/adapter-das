@@ -4,13 +4,20 @@
 
 Replaces rocBLAS BSS MT128x128x32 (GSU1, ~81-95 us on gfx938) on
 (M, 5120) @ (N, 5120)^T -> FP32 (N in {512, 1024}, M <= 256) with a
-deterministic 2-stage Split-K Triton GEMM (~13.8-16.3 us at M=30, 5.0-5.9x).
+two-stage Split-K Triton GEMM (~13.8-16.3 us at M=30, 5.0-5.9x).
+The fixed reduction order is independent of the batch size within this
+contract. Floating-point results can still differ from native torch.mm.
 """
 import os
 
 import torch
 import triton
 import triton.language as tl
+
+
+# Also used by the Plugin to distinguish older, batch-dependent providers.
+# Changing the partition at M=65/129 could change the same token's Top-K.
+SPLIT_K = 8
 
 
 @triton.jit
@@ -93,16 +100,15 @@ def bf16_to_fp32_mm(x, weight):
     m, k = x.shape
     n = weight.shape[0]
     bm, bn, bk = 32, 64, 64
-    split_k = 8 if (m <= 64 or (n == 512 and m <= 128)) else 4
-    part = torch.empty((split_k, m, n), dtype=torch.float32, device=x.device)
+    part = torch.empty((SPLIT_K, m, n), dtype=torch.float32, device=x.device)
     out = torch.empty((m, n), dtype=torch.float32, device=x.device)
-    _bf16_fp32_splitk_kernel[(triton.cdiv(m, bm), n // bn, split_k)](
+    _bf16_fp32_splitk_kernel[(triton.cdiv(m, bm), n // bn, SPLIT_K)](
         x, weight, part, m, n, k,
         x.stride(0), 1, weight.stride(0),
-        BM=bm, BN=bn, BK=bk, SPLIT_K=split_k,
+        BM=bm, BN=bn, BK=bk, SPLIT_K=SPLIT_K,
         num_warps=4, matrix_instr_nonkdim=16,
     )
     _splitk_reduce_fp32_kernel[(m, n // 128)](
-        part, out, m, n, SPLIT_K=split_k, BN=128, num_warps=2,
+        part, out, m, n, SPLIT_K=SPLIT_K, BN=128, num_warps=2,
     )
     return out

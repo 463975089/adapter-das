@@ -80,7 +80,7 @@ def _cache_supported(cache, q):
     return (isinstance(cache, torch.Tensor) and cache.ndim == 3
             and cache.shape[0] > 0 and cache.shape[1] in (32, 64, 128)
             and cache.shape[2] == 584 and cache.dtype == torch.uint8
-            and cache.device == q.device and cache.stride(2) == 1
+            and not cache.is_neg() and cache.device == q.device and cache.stride(2) == 1
             and cache.stride(1) == 584
             and cache.stride(0) >= cache.shape[1] * 584)
 
@@ -183,7 +183,10 @@ def try_decode(*, q, kv_cache, swa_k_cache, swa_only, topk_indices, topk_lens,
                 or inv_rope_positions is None or inv_rope_cos_sin_cache is None):
             return None
         data, scales = output_mxfp8
-        if (data.shape != (rows, heads * 512) or scales.shape != (rows, heads * 16)
+        # The packed epilogue consumes raw storage and cannot apply view bits.
+        if (data.is_neg() or scales.is_neg() or inv_rope_positions.is_neg()
+                or inv_rope_cos_sin_cache.is_neg()
+                or data.shape != (rows, heads * 512) or scales.shape != (rows, heads * 16)
                 or data.dtype != torch.float8_e4m3fn or scales.dtype != torch.uint8
                 or data.device != q.device or scales.device != q.device
                 or data.stride(-1) != 1 or scales.stride(-1) != 1

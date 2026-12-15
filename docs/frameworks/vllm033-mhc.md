@@ -320,3 +320,37 @@ Compressor GEMM, Q/KV normalization and inverse RoPE decline unresolved
 negative views. Inverse RoPE preflight propagates allocation failures.
 The effect of regenerating metadata during Graph replay on model throughput
 has not been measured.
+
+## Logical views in sparse decode
+
+A contiguous negative view can expose storage with the opposite sign. Both
+inverse RoPE and plain mask/copy check the view bit before a raw write.
+For BF16 outputs the fallback masks empty rows with PyTorch and copies into
+the logical view. It returns zero rotated rows so the caller still owns RoPE.
+Packed KV or MXFP8 buffers with unresolved signs are declined before dispatch.
+
+Full-head Q and sink inputs use `resolve_neg()` before FlashMLA. Both single
+and paired selector launches resolve dense values and lengths or CSR values
+and pointers before reading strides. Ordinary tensors retain their storage.
+On gfx938, 64- and 128-head native decode with independently packed KV agrees
+with materialized inputs. The tests also update inputs between Graph replays
+and compare with the FP64 reference. A separate constant-provider regression
+isolates the sign of the writeback and checks SWA-only, extra-only and empty
+rows.
+
+## Compressor projection at batch boundaries
+
+For BF16 K=5120, N in {512, 1024} and 1 <= M <= 256, the gfx938 provider
+exports `SPLIT_K = 8`. Each partial reduces 640 K elements. The previous
+8-to-4 transition at 64/65 rows for N=1024 or 128/129 for N=512 changed the
+FP32 reduction order for tokens already in the batch. With nonzero products
+1, -1 and 2^-26 at offsets 0, 1280 and 1920, the larger batch lost the last
+term. The eager and Graph regression now preserves it at both boundaries.
+The partial buffer uses 8 × M × N FP32 elements, at most 8 MiB per call.
+Batch-invariant mode still declines the provider.
+
+On gfx938, identical input prefixes matched the fixed 256-row result at
+every admitted M for each width. Split-K can still round differently from
+native GEMM. The paired Plugin keeps `torch.mm` as the default. Its
+[compressor validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/661)
+reports the downstream index comparison and the independent opt-in.

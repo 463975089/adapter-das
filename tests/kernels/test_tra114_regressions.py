@@ -394,6 +394,52 @@ def test_f007_compressor_gemm_rejects_batch_invariant(monkeypatch):
             pass
 
 
+@pytest.mark.parametrize('width,rows', [(1024, 64), (512, 128)])
+@torch.inference_mode()
+def test_compressor_batch_boundary_keeps_reduction_order(monkeypatch, width, rows):
+    if not _is_gfx938():
+        pytest.skip('gfx938 ROCm GPU required')
+    monkeypatch.setenv('VLLM_BATCH_INVARIANT', '0')
+    if 'vllm.envs' in sys.modules:
+        monkeypatch.setattr(sys.modules['vllm.envs'], 'VLLM_BATCH_INVARIANT', False, raising=False)
+
+    # Small dyadic inputs make all ordinary dot products exactly representable.
+    # The first dot product isolates the previous split-count transition.
+    gen = torch.Generator(device='cuda').manual_seed(749)
+
+    def inputs(m):
+        return torch.randint(-8, 9, (m, 5120), generator=gen, device='cuda').bfloat16() / 128
+
+    x, w = inputs(rows + 1), inputs(width)
+    x[0].zero_()
+    w[0].zero_()
+    x[0, 0] = x[0, 1280] = w[0, 0] = 1
+    w[0, 1280] = -1
+    x[0, 1920] = w[0, 1920] = 2 ** -13
+
+    def project():
+        return (compressor_gemm_triton.bf16_to_fp32_mm(x[:rows], w),
+                compressor_gemm_triton.bf16_to_fp32_mm(x, w))
+
+    def check(pair):
+        low, high = pair
+        assert torch.equal(low, high[:rows])
+        assert low[0, 0].item() == 2 ** -26
+        for values, score in ((x[:rows], low), (x, high)):
+            native = torch.mm(values, w.T, out_dtype=torch.float32)
+            torch.testing.assert_close(score, native, atol=0, rtol=0)
+
+    check(project())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = project()
+    for factor in (-1, 2):
+        x[1:].mul_(factor)
+        w[1:].neg_()
+        graph.replay()
+        check(outputs)
+
+
 @pytest.fixture
 def lightop_stage2(monkeypatch):
     # Capability failures are a CPU dispatch contract. Importing the vendor
