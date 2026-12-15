@@ -12,9 +12,44 @@ from __future__ import annotations
 from importlib import import_module
 import inspect
 import logging
+import sys
 
 _LOG = logging.getLogger('hcu.adapter')
 _MARKER = '_hcu_lightop_scaled_mm'
+
+
+def _piecewise_capture_group() -> int:
+    """Share one hipBLASLt capture handle per stream across serial PIECEWISE segments.
+
+    Under FULL_AND_PIECEWISE, vLLM captures ~20 PIECEWISE sizes (~41 graph
+    segments each) before FULL graphs. Grouping those strictly serial segments
+    prevents PIECEWISE capture from exhausting the capture-handle budget before
+    Target FULL and Draft FULL graphs are recorded.
+    """
+    bcg = sys.modules.get('vllm.compilation.breakable_cudagraph')
+    if bcg is not None:
+        cls = getattr(bcg, 'BreakableCUDAGraphCapture', None)
+        if cls is not None and cls.is_active():
+            return 1
+    fc_mod = sys.modules.get('vllm.forward_context')
+    if fc_mod is not None:
+        is_avail = getattr(fc_mod, 'is_forward_context_available', None)
+        if callable(is_avail) and is_avail():
+            mode = getattr(fc_mod.get_forward_context(), 'cudagraph_runtime_mode', None)
+            if getattr(mode, 'name', None) == 'PIECEWISE':
+                return 1
+    return 0
+
+
+def _markov_uses_lt(rows, device):
+    # W2 has K=256, below the native HIP GEMM minimum. A warmed LT plan
+    # and official Triton use different FP32 scaling orders.
+    import torch
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import current_lt_route
+
+    with torch.cuda.device(device):
+        group = _piecewise_capture_group() if torch.cuda.is_current_stream_capturing() else 0
+        return current_lt_route(rows, 129280, 256, device, capture_group=group)
 
 
 def install() -> bool:
@@ -74,10 +109,19 @@ def install() -> bool:
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
     from hcu_adapter.kernels.int8_hip_gemm_cpp import try_hip_scaled_mm
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
-    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_scaled_mm
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_lt
 
     architecture = detection.architecture
     native_warmed_devices = set()
+
+    def try_int8_scaled_mm(a, weight, sa, sb):
+        # Capture groups belong to hipBLASLt. Resolve the group only when
+        # this provider is actually called, on the input device's stream.
+        if torch.cuda.is_current_stream_capturing():
+            group = _piecewise_capture_group()
+            if group:
+                return try_int8_lt(a, weight, sa, sb, capture_group=group)
+        return try_int8_lt(a, weight, sa, sb)
 
     # Opaque to Dynamo; actual dispatch uses concrete runtime dimensions. The
     # original Triton INT8 custom op remains intact and delegates here as well.
@@ -163,6 +207,8 @@ def install() -> bool:
         detail=f'{architecture}; native FP8/INT8 providers and loading preserved; '
                'token/channel LightOp with metadata fallback to official Triton',
     )
+    if architecture == 'gfx938':
+        routed._hcu_markov_uses_lt = _markov_uses_lt
     module.triton_scaled_mm = routed
     setattr(module, _MARKER, (routed, (choice, disabled)))
     _LOG.info('HCU scaled-MM: LightOp enabled on %s; unsupported contracts use official Triton', architecture)
