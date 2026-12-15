@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the pinned upstream C++ extension in an isolated HIP staging tree."""
+"""Build the DeepInfer C++ extension in an isolated HIP staging tree."""
 
 import argparse
 import json
@@ -13,7 +13,6 @@ import subprocess
 import tempfile
 
 
-UPSTREAM_PIN = "5393484725695547dbe5e84f28688ea5b11ea762"
 COMMON_SOURCES = (
     "engine/block_allocator.cpp", "pybind.cpp", "copy_streams.cpp",
     "engine/pybind.cpp", "engine/pybind_sequence.cpp",
@@ -84,25 +83,6 @@ def git(root, *arguments):
     ).strip()
 
 
-def _verify_upstream_pin(upstream: Path) -> None:
-    head = git(upstream, "rev-parse", "HEAD")
-    if head == UPSTREAM_PIN:
-        return
-    try:
-        second_parent = git(upstream, "rev-parse", "HEAD^2")
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError("Upstream pin differs; reconcile the build recipe first") from exc
-    if second_parent != UPSTREAM_PIN:
-        raise RuntimeError("Upstream pin differs; reconcile the build recipe first")
-    csrc_diff = subprocess.run(
-        ["git", "-c", f"safe.directory={upstream}", "-C", str(upstream),
-         "diff", "--quiet", "HEAD^2", "HEAD", "--", "csrc"],
-        timeout=30,
-    )
-    if csrc_diff.returncode != 0:
-        raise RuntimeError("Upstream merge modifies csrc/; reconcile the build recipe first")
-
-
 def _patch_stage_for_hip(stage: Path) -> None:
     shim_dir = stage / "shim_include"
     shim_dir.mkdir(parents=True, exist_ok=True)
@@ -140,10 +120,10 @@ def main():
     upstream = args.upstream.resolve()
     output = args.output.resolve()
     workdir = args.workdir.resolve()
-    _verify_upstream_pin(upstream)
-    initial_status = git(upstream, "status", "--porcelain")
-    if initial_status:
+    is_checkout = (upstream / ".git").exists()
+    if is_checkout and git(upstream, "status", "--porcelain"):
         raise RuntimeError("Upstream source tree must be clean before staging")
+    revision = git(upstream, "rev-parse", "HEAD") if is_checkout else None
     if output.is_relative_to(upstream) or workdir.is_relative_to(upstream):
         raise ValueError("Build and output directories must be outside upstream")
     if args.jobs < 1:
@@ -210,7 +190,7 @@ def main():
                          "--build-temp", str(stage / "objects")],
             ext_modules=[extension], cmdclass={"build_ext": BuildExtension},
         )
-        manifest = {"upstream_pin": UPSTREAM_PIN, "torch": torch.__version__,
+        manifest = {"upstream_pin": revision, "torch": torch.__version__,
                     "hip": torch.version.hip, "compiler": str(compiler),
                     "runtime_library_path": runtime_manifest, "stage": str(stage),
                     "extensions": [str(p) for p in (output / "deepinfer").glob("_C*.so")]}
@@ -218,7 +198,7 @@ def main():
         print(json.dumps(manifest), flush=True)
     finally:
         os.chdir(previous_cwd)
-        if git(upstream, "status", "--porcelain") != initial_status:
+        if is_checkout and git(upstream, "status", "--porcelain"):
             raise RuntimeError("Upstream source tree changed during the build")
     return 0
 
