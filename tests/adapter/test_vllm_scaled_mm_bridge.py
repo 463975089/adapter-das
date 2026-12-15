@@ -357,7 +357,7 @@ def test_hip_cold_missing_home_is_a_cached_miss(monkeypatch):
     home.assert_called_once_with()
 
 
-@pytest.mark.parametrize('which', ['rows', 'columns', 'both', 'negative'])
+@pytest.mark.parametrize('which', ['rows', 'columns', 'both', 'negative', 'single_row'])
 def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, which):
     from contextlib import nullcontext
     from hcu_adapter.kernels import int8_hip_gemm_cpp as hip, scaled_mm_lightop
@@ -381,6 +381,7 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
 
     def original(input, weight, scale_a, scale_b, out_dtype, bias=None):
         calls.append('triton')
+        assert input.stride(0) >= input.shape[1] and input.stride(1) == 1
         # Triton reads physical elements at unit stride from each scale pointer.
         def dense(scale):
             assert not scale.is_neg()
@@ -399,7 +400,11 @@ def test_int8_biased_cold_fallback_uses_logical_scales(startup, monkeypatch, whi
     bias = torch.zeros(512, dtype=torch.bfloat16)
     sa = torch.tensor([[1., 99.], [2., 99.]])[:, :1]
     sb = torch.tensor([[1., 99.], [3., 99.]]).repeat(256, 1)[:, :1]
-    if which == 'rows':
+    if which == 'single_row':
+        a = a[0].as_strided((1, 512), (0, 1))
+        assert a.is_contiguous() and a.stride(0) == 0
+        sa = sa[:1]
+    elif which == 'rows':
         sb = sb.contiguous()
     elif which == 'columns':
         sa = sa.contiguous()
