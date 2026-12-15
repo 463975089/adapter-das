@@ -101,11 +101,10 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
-# main 线不固定 sglang 版本，安装公网归档中的最新版本
-ARG SGLANG_EXTRA_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
-ARG SGLANG_TRUSTED_HOST=mirrors.cloud.tencent.com
+# main 线不固定 sglang 版本，安装 PyPI 官方源最新版本
+ARG SGLANG_INDEX_URL=https://pypi.org/simple/
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
-        --index-url "${SGLANG_EXTRA_INDEX_URL}" --trusted-host "${SGLANG_TRUSTED_HOST}" \
+        --index-url "${SGLANG_INDEX_URL}" \
         "sglang"
 
 # tvm-ffi dlpack 附加库一次性预热；必须带 none，否则 builder 自繁殖（docs/image-dtk2610.md §3）
