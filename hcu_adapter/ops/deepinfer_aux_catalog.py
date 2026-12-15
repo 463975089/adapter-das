@@ -70,32 +70,20 @@ BACKEND_CATALOG = {'deep_ep.BucketBuffer': {'rccl': {'status': 'candidate',
                                                              'and EPLB off intranode symm-mem shuffle'}},
  'tilelang_ops.fused_sample_tl': {'triton': {'status': 'candidate',
                                              'implementation': 'hcu_adapter.kernels.sampling_emu.fused_sample',
-                                             'limitations': 'Mirrors upstream '
-                                                            'fused_sample_ref/random_sampling_ref (torch '
-                                                            'sort/cumsum, SplitMix64); property-equivalent '
-                                                            'to the TileLang kernel, not bitwise; no '
-                                                            'performance qualification'},
+                                             'limitations': 'Torch filtering and logprobs, fixed-point sampling with Philox '
+                                                            'via Triton on device. Fused numerical and performance parity pending.'},
                                   'torch': {'status': 'candidate',
                                             'implementation': 'hcu_adapter.kernels.sampling_emu.fused_sample',
-                                            'limitations': 'Mirrors upstream '
-                                                           'fused_sample_ref/random_sampling_ref (torch '
-                                                           'sort/cumsum, SplitMix64); property-equivalent to '
-                                                           'the TileLang kernel, not bitwise; no performance '
-                                                           'qualification'}},
+                                            'limitations': 'Torch filtering and logprobs, fixed-point sampling with Philox '
+                                                           'via Triton on device. Fused numerical and performance parity pending.'}},
  'tilelang_ops.random_sampling_tl': {'triton': {'status': 'candidate',
                                                 'implementation': 'hcu_adapter.kernels.sampling_emu.random_sampling',
-                                                'limitations': 'Mirrors upstream '
-                                                               'fused_sample_ref/random_sampling_ref (torch '
-                                                               'sort/cumsum, SplitMix64); '
-                                                               'property-equivalent to the TileLang kernel, '
-                                                               'not bitwise; no performance qualification'},
+                                                'limitations': 'Fixed-point grouped sampling with Philox via Triton on device. '
+                                                               'Device parity and performance pending.'},
                                      'torch': {'status': 'candidate',
                                                'implementation': 'hcu_adapter.kernels.sampling_emu.random_sampling',
-                                               'limitations': 'Mirrors upstream '
-                                                              'fused_sample_ref/random_sampling_ref (torch '
-                                                              'sort/cumsum, SplitMix64); property-equivalent '
-                                                              'to the TileLang kernel, not bitwise; no '
-                                                              'performance qualification'}},
+                                               'limitations': 'Fixed-point grouped sampling with Philox via Triton on device. '
+                                                              'Device parity and performance pending.'}},
  'tilelang_ops.rejection_sampling_tl': {'triton': {'status': 'candidate',
                                                    'implementation': 'hcu_adapter.kernels.sampling_emu.rejection_sampling',
                                                    'limitations': 'Device-only fixed-point rejection sampling '

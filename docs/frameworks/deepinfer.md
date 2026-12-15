@@ -85,6 +85,8 @@ DEEPINFER_SOURCE="$OFFICIAL" bash examples/deepinfer/run.sh \
 
 配方使用两个各有四张 gfx938 HCU 设备 的节点，DP1。部署启动器负责提供全局 rank、本地 rank、进程组规模和主节点地址。每个 worker 在加载引擎前先调用 `install_runtime(physical_device_count=4)`，再调用 `install_distributed_workers()`。后者核对 DeepInfer 源码，接管 CP worker 启动，在原有 CPU CP 进程组上广播驱动命令。rank 0 负责请求和输出，其余 rank 执行原 Worker 循环。DeepInfer 使用启动器会合端口减 50 创建独立 TCP store。
 
+双机入口固定通过 Gloo 广播 CP 命令，按启动器的全局 rank 和每节点进程数识别 EP 节点。两个容器即使主机名相同，也不会跨节点打开共享内存或跳过 MNVL 检查。
+
 跨主机 EP 要求按节点连续排列的 4+4 rank，以及 DTK2610 / CPython 3.12 生效的 DeepEP `g0aee8c` MNVL 构建。每个 rank 校验实际加载的 C++ 扩展摘要和以下参数：
 
 | 参数 | 值 |

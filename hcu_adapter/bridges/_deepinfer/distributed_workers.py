@@ -25,15 +25,23 @@ def install():
     if not registry.get("deepinfer._C"):
         raise RuntimeError("Install the DeepInfer HCU runtime before installing external workers")
 
+    from deepinfer.distributed.shm_broadcast import MessageQueue
     from deepinfer.engine.llm_engine import LLMEngine
     from deepinfer.entrypoints import llm
+    from deepinfer.model_executor.parallel_utils import parallel_state
     from deepinfer.utils import get_distributed_init_method
     from deepinfer.worker.runtime_config import expose_all_gpus_to_cuda_driver
     from deepinfer.worker.worker import EngineCallbacks, Worker
-    from hcu_adapter.kernels.deepep_dtk import EngramBuffer
+    from hcu_adapter.kernels.deepep_dtk import EPBuffer, EngramBuffer
 
     # DeepInfer opens its own TCP store on MASTER_PORT - 50.
     os.environ.pop("TORCHELASTIC_USE_AGENT_STORE", None)
+
+    class DistributedMessageQueue(MessageQueue):
+        @staticmethod
+        def create_from_process_group(pg, buffer_size):
+            # CP8 spans both nodes even when their containers share a hostname.
+            return MessageQueue(None, pg.rank() == 0, remote_group=pg)
 
     class DistributedEngine(LLMEngine):
         @classmethod
@@ -59,7 +67,9 @@ def install():
                 get_distributed_init_method(self.parallel_config), True, engine_callbacks=callbacks,
             )
 
+    registry.replace(parallel_state, "MessageQueue", DistributedMessageQueue, namespace=__name__, expected=MessageQueue)
     registry.replace(llm, "LLMEngine", DistributedEngine, namespace=__name__, expected=LLMEngine)
+    EPBuffer.external_node_rank = rank // local_world
     # The pinned GPU Engram loader releases its own references after write().
     EngramBuffer.retain_gpu_storage = True
     _installed = True

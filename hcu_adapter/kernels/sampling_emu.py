@@ -3,9 +3,8 @@
 
 """Sampling kernels for the pinned tilelang_ops fused_sample / random_sampling contracts.
 
-Anchors: deepinfer tilelang_ops/fused_sample.py::fused_sample_ref and
-random_sampling.py::{random_sampling_ref, rejection_sampling_ref} @53934847.
-Device-only: no host reads.
+Matches the fixed-point grouping and Philox streams of tilelang_ops/cuda/
+random_sampling.py @53934847. Accelerator draws stay on device.
 """
 
 from dataclasses import dataclass
@@ -13,9 +12,6 @@ import torch
 
 DRAFT_PROB_PENALTY = 5e-5
 DRAFT_POS_HASH_MUL = 10000019
-_GOLDEN = -7046029254386353131  # i64(0x9E3779B97F4A7C15)
-_MUL1 = -4658895280553007687     # i64(0xBF58476D1CE4E5B9)
-_MUL2 = -7723592293110705685     # i64(0x94D049BB133111EB)
 
 
 @dataclass(frozen=True)
@@ -79,24 +75,48 @@ def sampling_config(vocab_size: int, debug_config: SamplingDebugConfig | None = 
     return SamplingConfig(vocab_size, max(32, min(128, bd)), bd)
 
 
-def _urshift(x, n):
-    return torch.bitwise_right_shift(x, n) & ((1 << (64 - n)) - 1)
+def _cpu_draw(seed, seq, mass, wide):
+    """Scalar Philox4x32-10 for CPU emulation, using unsigned Python arithmetic."""
+    mask = (1 << 32) - 1
+    maximum = (1 << (64 if wide else 32)) - 1
+    cutoff = maximum - maximum % mass
+    counter = 0
+    while True:
+        a, b, c, d = counter & mask, counter >> 32, seq & mask, (seq >> 32) & mask
+        k0, k1 = seed & mask, (seed >> 32) & mask
+        for _ in range(10):
+            x, y = a * 0xD2511F53, c * 0xCD9E8D57
+            a, b, c, d = (y >> 32) ^ b ^ k0, y & mask, (x >> 32) ^ d ^ k1, x & mask
+            k0, k1 = (k0 + 0x9E3779B9) & mask, (k1 + 0xBB67AE85) & mask
+        draws = ((a << 32) | b, (c << 32) | d) if wide else (a, b, c, d)
+        for draw in draws:
+            if draw < cutoff:
+                return draw % mass
+        counter += 1
 
 
-def hash_to_uniform(seed):
-    """SplitMix64(seed) -> uniform float64 in [0, 1); int64 arithmetic wraps like uint64."""
-    z = seed.to(torch.int64) + _GOLDEN
-    z = (z ^ _urshift(z, 30)) * _MUL1
-    z = (z ^ _urshift(z, 27)) * _MUL2
-    z = z ^ _urshift(z, 31)
-    return _urshift(z, 11).to(torch.float64) * (1.0 / (1 << 53))
+def _sample_target(seeds, positions, mass, stream, mode):
+    if mode == "rng":
+        return seeds.to(torch.int64)
+    if mode != "seed" or positions is None:
+        raise ValueError("Sampling requires seed mode with positions or rng mode with bounded draws")
+    seq = positions.to(torch.int64) * 3 + stream
+    wide = stream == 2
+    # Keep masked rows in range: a zero divisor or cutoff would stall the draw loop.
+    mass = mass.clamp_min(1) if wide else mass.clamp(1, (1 << 32) - 1)
+    if mass.is_cpu:
+        rows = zip(seeds.tolist(), seq.tolist(), mass.tolist(), strict=True)
+        return mass.new_tensor([_cpu_draw(seed, pos, total, wide) for seed, pos, total in rows])
+    from .sampling_triton import bounded_draw
+
+    return bounded_draw(seeds, seq, mass, wide)
 
 
 def float_to_fixed(probs, scale_bits=31):
     return torch.floor(probs * (1 << scale_bits)).to(torch.int64).clamp_max((1 << 31) - 1)
 
 
-_SAMPLE_CHUNK_ELEMENTS = 1 << 26  # bound the FP64 CDF per row chunk (also keeps HIP grids in range)
+_SAMPLE_CHUNK_ELEMENTS = 1 << 26  # bound the per-chunk fixed-point workspace
 
 
 def random_sampling(probs, seq_seeds, sample_positions=None, is_nextn_predict=False, *, mode="seed", debug_config=None):
@@ -104,26 +124,31 @@ def random_sampling(probs, seq_seeds, sample_positions=None, is_nextn_predict=Fa
     out = torch.empty(rows, dtype=torch.int32, device=probs.device)
     if not rows:
         return out
-    if mode == "rng":
-        scale_bits = 31 if debug_config is None else debug_config.scale_bits
-        target = seq_seeds.to(torch.int64).unsqueeze(-1)
-        step = max(1, _SAMPLE_CHUNK_ELEMENTS // max(1, vocab))
-        for r0 in range(0, rows, step):
-            r1 = min(rows, r0 + step)
-            cdf = float_to_fixed(probs[r0:r1], scale_bits).cumsum(dim=-1)
-            out[r0:r1] = (cdf > target[r0:r1]).to(torch.uint8).argmax(dim=-1).to(torch.int32)
-        return out
-    if mode != "seed":
-        raise ValueError(f"Unsupported random_sampling mode: {mode!r}")
-    sample_case = 1 if is_nextn_predict else 0
-    seq = (sample_positions.to(torch.int64) * 3 + sample_case) * _GOLDEN
-    combined = seq_seeds.to(torch.int64) + (seq ^ (seq * (1 << 13)))
-    u = hash_to_uniform(combined).unsqueeze(-1)
-    step = max(1, _SAMPLE_CHUNK_ELEMENTS // max(1, vocab))
-    for r0 in range(0, rows, step):
-        r1 = min(rows, r0 + step)
-        cdf = probs[r0:r1].double().cumsum(dim=-1)
-        out[r0:r1] = (cdf > u[r0:r1] * cdf[:, -1:]).to(torch.uint8).argmax(dim=-1).to(torch.int32)
+    cfg = sampling_config(vocab, debug_config)
+    step = max(1, _SAMPLE_CHUNK_ELEMENTS // vocab)
+    for start in range(0, rows, step):
+        chunk = slice(start, start + step)
+        weights = float_to_fixed(probs[chunk], cfg.scale_bits)
+        # Select a residue class first, then the column within that class.
+        if cfg.n_chunks > 1:
+            padding = cfg.n_chunks * cfg.acc_slots - vocab
+            if padding:
+                weights = torch.nn.functional.pad(weights, (0, padding))
+            weights = weights.view(-1, cfg.n_chunks, cfg.acc_slots)
+            group_mass = weights.sum(dim=1)
+        else:
+            group_mass = weights
+        cdf = group_mass.cumsum(dim=1)
+        positions = None if sample_positions is None else sample_positions[chunk]
+        target = _sample_target(seq_seeds[chunk], positions, cdf[:, -1], 1 if is_nextn_predict else 0, mode)
+        group = (cdf > target[:, None]).to(torch.uint8).argmax(dim=1, keepdim=True)
+        if cfg.n_chunks == 1:
+            out[chunk] = group.squeeze(1)
+            continue
+        before = cdf.gather(1, group) - group_mass.gather(1, group)
+        selected = weights.gather(2, group[:, None, :].expand(-1, cfg.n_chunks, 1)).squeeze(2)
+        slot = (selected.cumsum(dim=1) > target[:, None] - before).to(torch.uint8).argmax(dim=1)
+        out[chunk] = group.squeeze(1) + slot * cfg.acc_slots
     return out
 
 
@@ -145,15 +170,7 @@ def rejection_sampling(probs, draft_probs, draft_token_ids, seq_seeds, sample_po
     safe_x = x.clamp_min(0)
     p_star = zq * torch.where(x < 0, 0, p.gather(1, safe_x[:, None]).squeeze(1))
     q_star = zp * torch.where(x < 0, outside, q.gather(1, safe_x[:, None]).squeeze(1))
-    if mode == "seed":
-        verify_seq = sample_positions.to(torch.int64) * 3 + 2
-        u = hash_to_uniform(seq_seeds.to(torch.int64) ^ (verify_seq * _GOLDEN))
-        s = torch.floor(u * q_star.clamp_min(1).to(torch.float64)).to(torch.int64)
-        s = torch.where(q_star > 0, s.clamp(min=0) % q_star.clamp_min(1), 0)
-    elif mode == "rng":
-        s = seq_seeds.to(torch.int64)
-    else:
-        raise ValueError(f"Unsupported rejection_sampling mode: {mode!r}")
+    s = _sample_target(seq_seeds, sample_positions, q_star, 2, mode)
     accepted = (x >= 0) & (s < p_star)
 
     p_ordered = torch.nn.functional.pad(p, (0, size - vocab_size)).reshape(n, slots, groups).transpose(1, 2).reshape(n, size)

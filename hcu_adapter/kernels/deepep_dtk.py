@@ -174,6 +174,7 @@ class EPBuffer:
 
     vendor_type = None
     graph_capture_enabled = False
+    external_node_rank = None
 
     @staticmethod
     def get_buffer_size_hint(group, num_max_tokens_per_rank=0, hidden=0, num_topk=0,
@@ -196,7 +197,8 @@ class EPBuffer:
         if group.size() > 8:
             raise NotImplementedError("HCU EP bridge supports at most 8 ranks")
         hosts = [None] * group.size()
-        dist.all_gather_object(hosts, socket.gethostname(), group=group)
+        node = self.external_node_rank if self.external_node_rank is not None else socket.gethostname()
+        dist.all_gather_object(hosts, node, group=group)
         if len(set(hosts)) != 1:
             _require_mnvl(group, hosts)
         self.group = group
