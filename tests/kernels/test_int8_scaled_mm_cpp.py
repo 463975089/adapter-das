@@ -651,12 +651,18 @@ def _check_shared_capture_group_two_graphs():
     gc.collect()
     stream.synchronize()
 
-    args_b[0].random_(-8, 9)
-    args_b[2].mul_(0.5)
-    assert hip.hipGraphLaunch(exec_b, raw_stream) == 0
-    stream.synchronize()
-    _independent(out_b, *args_b)
-    assert hip.hipGraphExecDestroy(exec_b) == 0
+    # Enqueue both mutations on the replay stream. A preceding synchronize
+    # cannot order future writes on the default stream against hipGraphLaunch.
+    try:
+        for _ in range(3):
+            with torch.cuda.stream(stream):
+                args_b[0].random_(-8, 9)
+                args_b[2].mul_(0.5)
+                assert hip.hipGraphLaunch(exec_b, raw_stream) == 0
+            stream.synchronize()
+            _independent(out_b, *args_b)
+    finally:
+        assert hip.hipGraphExecDestroy(exec_b) == 0
 
     # Also verify standard PyTorch CUDAGraph A -> destroy A -> capture B -> replay B.
     g_a = torch.cuda.CUDAGraph()
@@ -670,10 +676,13 @@ def _check_shared_capture_group_two_graphs():
     g_a.reset()
     del g_a
     gc.collect()
-    args_b[0].random_(-8, 9)
-    g_b.replay()
-    stream.synchronize()
-    _independent(p_b, *args_b)
+    for _ in range(3):
+        with torch.cuda.stream(stream):
+            args_b[0].random_(-8, 9)
+            args_b[2].mul_(2)
+            g_b.replay()
+        stream.synchronize()
+        _independent(p_b, *args_b)
 
 
 @torch.inference_mode()
