@@ -102,3 +102,63 @@ def test_int8_hip_gemm_launch_error_raises_and_bounds_return_none(monkeypatch):
         if g.value:
             hip.hipGraphDestroy(g)
         hip.hipGetLastError()
+
+
+@pytest.mark.parametrize("m,n,k", [(4, 512, 256), (40, 8192, 5120)])
+def test_hip_shape_miss_does_not_load_library(monkeypatch, m, n, k):
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    monkeypatch.delenv("HCU_INT8_HIP_GEMM", raising=False)
+    monkeypatch.setattr(hip, "_compile_or_load_library", lambda: pytest.fail("loaded on miss"))
+    a = torch.empty((m, k), device="cuda", dtype=torch.int8)
+    w = torch.empty((n, k), device="cuda", dtype=torch.int8)
+    assert hip.select_kernel_id(m, n, k) is None
+    assert hip.try_hip_scaled_mm(a, w, torch.ones(m, device="cuda"),
+                                 torch.ones(n, device="cuda")) is None
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two devices")
+def test_hip_cross_device_cold_capture_and_warm_launch(monkeypatch):
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    monkeypatch.delenv("HCU_INT8_HIP_GEMM", raising=False)
+    monkeypatch.setattr(hip, "_LIB_CACHE", None)
+    monkeypatch.setattr(hip, "_BUILD_FAILED", False)
+    with torch.cuda.device(1):
+        a = torch.ones((4, 512), device="cuda", dtype=torch.int8)
+        w = torch.ones((512, 512), device="cuda", dtype=torch.int8)
+        args = (a, w, torch.ones(4, device="cuda"), torch.ones(512, device="cuda"))
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with monkeypatch.context() as mp:
+            mp.setattr(hip, "_cache_dir", lambda: pytest.fail("cold load during capture"))
+            with torch.cuda.graph(graph, stream=stream):
+                sentinel = a + 1
+                with torch.cuda.device(0):
+                    result = hip.try_hip_scaled_mm(*args)
+                    assert torch.cuda.current_device() == 0
+        assert result is None and hip._LIB_CACHE is None
+        graph.replay()
+        assert sentinel.eq(2).all()
+        assert hip.warmup()
+        with torch.cuda.device(0):
+            out = hip.try_hip_scaled_mm(*args)
+            assert torch.cuda.current_device() == 0
+        assert out is not None and out.device == a.device and out.eq(512).all()
+
+
+@torch.inference_mode()
+def test_hip_gemm_reads_logical_negative_views():
+    from hcu_adapter.kernels.int8_hip_gemm_cpp import try_hip_scaled_mm
+
+    a = torch.ones((4, 512), device="cuda", dtype=torch.int8)
+    w = torch.ones((512, 512), device="cuda", dtype=torch.int8)
+    sa = torch.ones(4, device="cuda")
+    sw = torch.ones(512, device="cuda")
+    bias = torch.full((512,), 128., device="cuda")
+    for i in range(5):
+        args = [a, w, sa, sw, bias]
+        args[i] = torch._neg_view(args[i])
+        expected = 512 - 128 if i == 4 else -512 + 128
+        assert try_hip_scaled_mm(*args).eq(expected).all()

@@ -72,12 +72,9 @@ def install() -> bool:
 
     import torch
     from hcu_adapter.kernels.scaled_mm_lightop import scaled_mm, supported
+    from hcu_adapter.kernels.int8_hip_gemm_cpp import try_hip_scaled_mm
     from hcu_adapter.kernels.fp8_scaled_mm_cpp import try_scaled_mm
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm as try_int8_scaled_mm
-    from hcu_adapter.kernels.int8_hip_gemm_cpp import (
-        try_hip_scaled_mm,
-        warmup as warmup_hip_scaled_mm,
-    )
 
     architecture = detection.architecture
     native_warmed_devices = set()
@@ -91,20 +88,21 @@ def install() -> bool:
             # The vendor handle and capture predicate both follow the tensor device.
             with torch.cuda.device(A.device):
                 if A.dtype == torch.int8 and architecture == 'gfx938':
-                    if out_dtype == torch.bfloat16 and 1 <= A.shape[0] <= 48:
-                        if isinstance(A, torch.Tensor) and not torch.cuda.is_current_stream_capturing():
-                            warmup_hip_scaled_mm()
+                    try_hip = 1 <= A.shape[0] <= 48
+                    if out_dtype == torch.bfloat16 and (try_hip or bias is None):
+                        # The HIP provider selects a kernel before loading its
+                        # library. Share the expanded scales with hipBLASLt on a miss.
                         sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
                         sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        optimized = try_hip_scaled_mm(A, B.t(), sa, sb, bias=bias)
-                        if optimized is not None:
-                            return optimized
-                    if out_dtype == torch.bfloat16 and bias is None:
-                        sa = As.reshape(-1, 1).expand(A.shape[0], 1).contiguous()
-                        sb = Bs.reshape(-1, 1).expand(B.shape[1], 1).contiguous()
-                        optimized = try_int8_scaled_mm(A, B.t(), sa, sb)
-                        if optimized is not None:
-                            return optimized
+                        weight = B.t()
+                        if try_hip:
+                            optimized = try_hip_scaled_mm(A, weight, sa, sb, bias=bias)
+                            if optimized is not None:
+                                return optimized
+                        if bias is None:
+                            optimized = try_int8_scaled_mm(A, weight, sa, sb)
+                            if optimized is not None:
+                                return optimized
                     # Never enter the installed legacy INT8 dispatch on a miss:
                     # it can report success with unwritten output. Qualification
                     # and official fallback cover all shapes without a blacklist.

@@ -215,12 +215,58 @@ def test_native_hip_gemm_admission_keeps_vendor_and_official_fallback(
     a = torch.zeros((rows, 256), dtype=torch.int8)
     b = torch.zeros((256, 512), dtype=torch.int8)
     bias = torch.zeros(512, dtype=torch.bfloat16) if has_bias else None
-    result = module.triton_scaled_mm(a, b, torch.ones(rows, 1), torch.ones(512, 1),
-                                    torch.bfloat16, bias)
+    result = module.triton_scaled_mm(a, b, torch.ones(1), torch.ones(1), torch.bfloat16, bias)
     assert result == expected
     admitted = 1 <= rows <= 48
     assert hip.call_count == int(admitted)
-    assert warmup.call_count == int(admitted and not capturing)
+    warmup.assert_not_called()
     assert lt.call_count == int(not has_bias and (not admitted or hip_result is None))
     if admitted:
         assert hip.call_args.kwargs['bias'] is bias
+        if lt.called:
+            assert lt.call_args.args[2] is hip.call_args.args[2]
+            assert lt.call_args.args[3] is hip.call_args.args[3]
+
+
+def test_direct_hip_cold_capture_checks_the_input_device(monkeypatch):
+    from contextlib import contextmanager
+    from hcu_adapter.kernels import int8_hip_gemm_cpp as hip
+
+    owner = torch.device('cuda:1')
+    current = torch.device('cuda:0')
+    checked = []
+
+    @contextmanager
+    def use_device(device):
+        nonlocal current
+        previous, current = current, device
+        try:
+            yield
+        finally:
+            current = previous
+
+    class DeviceTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+        @property
+        def device(self):
+            return owner
+
+    def tensor(shape, dtype):
+        return torch.empty(shape, dtype=dtype).as_subclass(DeviceTensor)
+
+    args = (tensor((4, 512), torch.int8), tensor((512, 512), torch.int8),
+            tensor(4, torch.float32), tensor(512, torch.float32))
+    monkeypatch.delenv('HCU_INT8_HIP_GEMM', raising=False)
+    monkeypatch.setattr(hip, '_device_supported', lambda _: True)
+    monkeypatch.setattr(hip, '_LIB_CACHE', None)
+    monkeypatch.setattr(hip, '_BUILD_FAILED', False)
+    monkeypatch.setattr(hip, '_cache_dir', lambda: pytest.fail('cold load during capture'))
+    monkeypatch.setattr(torch.cuda, 'device', use_device)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing',
+                        lambda: checked.append(current) or current == owner)
+    assert hip.try_hip_scaled_mm(*args) is None
+    assert checked == [owner]
+    assert current == torch.device('cuda:0')

@@ -254,7 +254,6 @@ def try_hip_scaled_mm(
     if sa.numel() != m or sw.numel() != n:
         return None
 
-    bias_ptr = 0
     bias_kind = 0
     if bias is not None:
         if not (bias.is_cuda and bias.device == a.device and bias.ndim == 1 and bias.shape[0] == n and bias.is_contiguous()):
@@ -265,32 +264,40 @@ def try_hip_scaled_mm(
             bias_kind = 2
         else:
             return None
-        bias_ptr = int(bias.data_ptr())
 
     kid = select_kernel_id(m, n, k) if kernel_id is None else int(kernel_id)
     if kid is None or kid < 0 or kid > 13:
         return None
 
-    lib = _compile_or_load_library()
-    if lib is None:
-        return None
+    # Capture is a property of the current device's stream. Direct callers
+    # need the same guard as the vLLM bridge, including during a cold load.
+    with torch.cuda.device(a.device):
+        lib = _compile_or_load_library()
+        if lib is None:
+            return None
 
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
-    stream_ptr = int(torch.cuda.current_stream(a.device).cuda_stream)
-    rc = lib.hcu_int8_hip_run(
-        ctypes.c_void_p(stream_ptr),
-        ctypes.c_int(kid),
-        ctypes.c_void_p(int(a.data_ptr())),
-        ctypes.c_void_p(int(w_nk.data_ptr())),
-        ctypes.c_void_p(int(sa.data_ptr())),
-        ctypes.c_void_p(int(sw.data_ptr())),
-        ctypes.c_void_p(bias_ptr),
-        ctypes.c_int(bias_kind),
-        ctypes.c_void_p(int(out.data_ptr())),
-        ctypes.c_int(m),
-        ctypes.c_int(n),
-        ctypes.c_int(k),
-    )
+        # HIP reads physical storage, including for contiguous negative views.
+        a, w_nk = a.resolve_neg(), w_nk.resolve_neg()
+        sa, sw = sa.resolve_neg(), sw.resolve_neg()
+        if bias is not None:
+            bias = bias.resolve_neg()
+        bias_ptr = 0 if bias is None else int(bias.data_ptr())
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+        stream_ptr = int(torch.cuda.current_stream(a.device).cuda_stream)
+        rc = lib.hcu_int8_hip_run(
+            ctypes.c_void_p(stream_ptr),
+            ctypes.c_int(kid),
+            ctypes.c_void_p(int(a.data_ptr())),
+            ctypes.c_void_p(int(w_nk.data_ptr())),
+            ctypes.c_void_p(int(sa.data_ptr())),
+            ctypes.c_void_p(int(sw.data_ptr())),
+            ctypes.c_void_p(bias_ptr),
+            ctypes.c_int(bias_kind),
+            ctypes.c_void_p(int(out.data_ptr())),
+            ctypes.c_int(m),
+            ctypes.c_int(n),
+            ctypes.c_int(k),
+        )
     if rc < 0:
         return None
     if rc > 0:
