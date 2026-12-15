@@ -883,7 +883,9 @@ def _check_markov_lt_route():
 
 @torch.inference_mode()
 def test_markov_greedy_matches_each_providers_bf16_tie_break():
-    from hcu_adapter.kernels.dsv41_int8_markov_triton import fused_int8_markov_greedy
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import (
+        fused_int8_markov_argmax, fused_int8_markov_greedy,
+    )
 
     w1 = torch.ones((128, 256), device='cuda', dtype=torch.bfloat16)
     w2 = torch.zeros_like(w1, dtype=torch.int8)
@@ -896,5 +898,10 @@ def test_markov_greedy_matches_each_providers_bf16_tie_break():
     # (127 * (1/127)) * sw rounds to 1.125 in BF16. Combining scales
     # first rounds to 1.1171875, tying channel zero on every step.
     args = (w1, w2, scales, base, anchor)
-    assert fused_int8_markov_greedy(*args).eq(1).all()
-    assert fused_int8_markov_greedy(*args, scales_first=True).eq(0).all()
+    q = torch.full((2, 256), 127, device='cuda', dtype=torch.int8)
+    sa = torch.full((2, 1), 1 / 127, device='cuda')
+    for kwargs, expected in (({}, 1), ({'scales_first': True}, 0)):
+        tokens = fused_int8_markov_greedy(*args, **kwargs)
+        one = fused_int8_markov_argmax(q, w2, sa, scales, base_logits=base[:, 0], **kwargs)
+        assert tokens.eq(expected).all()
+        assert torch.equal(one, tokens[:, 0])

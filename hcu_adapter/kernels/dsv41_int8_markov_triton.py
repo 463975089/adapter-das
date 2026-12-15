@@ -257,8 +257,13 @@ def fused_int8_markov_argmax(
     w2_s: torch.Tensor,
     *,
     base_logits: torch.Tensor | None = None,
+    scales_first: bool = False,
 ) -> torch.Tensor:
-    """Single-step fused INT8 Markov GEMM [+ base_logits add] + Online ArgMax."""
+    """Single-step INT8 Markov argmax with optional base logits.
+
+    Like fused_int8_markov_greedy, use Core Triton order by default and
+    scales_first=True for the gfx938 hipBLASLt channel epilogue.
+    """
     if (
         not (
             isinstance(q_embed, torch.Tensor)
@@ -304,10 +309,10 @@ def fused_int8_markov_argmax(
         raise ValueError("Invalid base_logits for fused_int8_markov_argmax")
 
     with torch.cuda.device(q_embed.device):
-        return _argmax(q_embed, w2_q, s_embed, w2_s, base_logits)
+        return _argmax(q_embed, w2_q, s_embed, w2_s, base_logits, scales_first)
 
 
-def _argmax(q_embed, w2_q, s_embed, w2_s, base_logits):
+def _argmax(q_embed, w2_q, s_embed, w2_s, base_logits, scales_first):
     m, k = q_embed.shape
     v = w2_q.shape[0]
     q_embed = q_embed.resolve_neg()
@@ -333,7 +338,7 @@ def _argmax(q_embed, w2_q, s_embed, w2_s, base_logits):
         q_embed, w2_q, s_embed, w2_s, base_ptr,
         tile_max, tile_idx,
         m, v, k, base_stride, num_tiles,
-        BM=bm, BN=bn, BK=bk, HAS_BASE=has_base, SCALES_FIRST=False,
+        BM=bm, BN=bn, BK=bk, HAS_BASE=has_base, SCALES_FIRST=scales_first,
         num_warps=4, num_stages=num_stages,
         matrix_instr_nonkdim=16,
     )
