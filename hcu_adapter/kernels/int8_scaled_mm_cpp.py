@@ -69,6 +69,8 @@ def _load_library():
     fn_grouped=lib.hcu_int8_lt_run_grouped
     fn_grouped.argtypes=[ctypes.c_int]*3+[ctypes.c_void_p]*6+[ctypes.c_char_p,ctypes.c_int,ctypes.c_ulonglong]
     fn_grouped.restype=ctypes.c_int
+    lib.hcu_int8_lt_route.argtypes=[ctypes.c_int]*3+[ctypes.c_void_p,ctypes.c_ulonglong]
+    lib.hcu_int8_lt_route.restype=ctypes.c_int
     lib.plan_root=directory/'plans'
     return lib
 
@@ -88,6 +90,22 @@ def _plan_directory(root, device):
 def _device_supported(device):
     properties=torch.cuda.get_device_properties(device)
     return str(getattr(properties,'gcnArchName','')).split(':')[0]=='gfx938'
+
+
+def current_lt_route(m, n, k, device, *, capture_group=0):
+    """Return True for a ready LT plan, False for Triton, None on a cold eager call."""
+    with torch.cuda.device(device):
+        if not _device_supported(device):
+            return False
+        if not _library.cache_info().currsize:
+            return False if torch.cuda.is_current_stream_capturing() else None
+        lib = _library()
+        if lib is None:
+            return False
+        route = lib.hcu_int8_lt_route(
+            m, n, k, torch.cuda.current_stream(device).cuda_stream, capture_group)
+        return None if route < 0 else bool(route)
+
 
 def try_scaled_mm(a,w,sa,sw,*,tune=False,capture_group=0):
     """a[M,K], w[N,K], FP32 token/channel scales; output BF16 or None.

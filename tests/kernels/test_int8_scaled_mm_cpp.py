@@ -399,7 +399,7 @@ def test_graph_handle_budget_and_release_without_intervening_eager():
 def _check_graph_handle_budget():
     import gc
     import time
-    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import current_lt_route, try_scaled_mm
     args = _inputs(29, 160, 240)
     stream = torch.cuda.Stream()
     # Leave a prewarmed donor reserve available even when all 128 live graph
@@ -412,6 +412,7 @@ def _check_graph_handle_budget():
     reserve.synchronize()
     graphs = [_capture_scaled_mm(stream, *args)[0] for _ in range(128)]
     with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert current_lt_route(29, 160, 240, args[0].device) is False
         assert try_scaled_mm(*args) is None
     for graph in graphs:
         graph.reset()
@@ -845,3 +846,55 @@ def test_markov_and_projections_capture_on_input_stream():
             assert proj.eq(sign * 4096).all() and q.eq(sign * 127).all()
             if prefill is not None:
                 assert prefill.eq(sign * 4096).all()
+
+
+def test_markov_lt_route_uses_warmed_plans_without_reserving_handles():
+    _run_with_fresh_stream_cache(_check_markov_lt_route)
+
+
+@torch.inference_mode()
+def _check_markov_lt_route():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import current_lt_route, try_scaled_mm
+
+    shape = (8, 129280, 256)
+    args = _inputs(*shape)
+    device = args[0].device
+    stream = torch.cuda.Stream()
+    assert current_lt_route(*shape, device) is None
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert current_lt_route(*shape, device) is False
+        assert try_scaled_mm(*args) is None
+    expected = try_scaled_mm(*args)
+    assert expected is not None and current_lt_route(*shape, device) is True
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert current_lt_route(*shape, device) is None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        # A fresh auxiliary stream can borrow a warmed plan during capture.
+        for group in range(129):
+            assert current_lt_route(*shape, device, capture_group=group) is True
+        actual = try_scaled_mm(*args, capture_group=7)
+        assert actual is not None
+        assert current_lt_route(*shape, device, capture_group=7) is True
+    graph.replay()
+    assert torch.equal(actual, expected)
+
+
+@torch.inference_mode()
+def test_markov_greedy_matches_each_providers_bf16_tie_break():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import fused_int8_markov_greedy
+
+    w1 = torch.ones((128, 256), device='cuda', dtype=torch.bfloat16)
+    w2 = torch.zeros_like(w1, dtype=torch.int8)
+    w2[1, 0] = 1
+    scales = torch.ones(128, device='cuda')
+    scales[1] = 1.12109375
+    base = torch.zeros((2, 3, 128), device='cuda', dtype=torch.bfloat16)
+    base[:, :, 1] = -1.1171875
+    anchor = torch.zeros(2, device='cuda', dtype=torch.int64)
+    # (127 * (1/127)) * sw rounds to 1.125 in BF16. Combining scales
+    # first rounds to 1.1171875, tying channel zero on every step.
+    args = (w1, w2, scales, base, anchor)
+    assert fused_int8_markov_greedy(*args).eq(1).all()
+    assert fused_int8_markov_greedy(*args, scales_first=True).eq(0).all()

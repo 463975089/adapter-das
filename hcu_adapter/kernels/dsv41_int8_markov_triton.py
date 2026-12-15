@@ -42,7 +42,7 @@ def _int8_markov_gemm_argmax_tile(
     tile_max_ptr, tile_idx_ptr,
     M, V, K, base_row_stride, num_tiles,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-    HAS_BASE: tl.constexpr,
+    HAS_BASE: tl.constexpr, SCALES_FIRST: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
@@ -64,7 +64,13 @@ def _int8_markov_gemm_argmax_tile(
 
     sa = tl.load(sq_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
     sw = tl.load(sw2_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
-    bias = (acc.to(tl.float32) * sa[:, None] * sw[None, :]).to(tl.bfloat16).to(tl.float32)
+    # The hipBLASLt channel epilogue combines FP32 scales first. Core
+    # Triton scales the accumulator twice. A BF16 tie can depend on this.
+    if SCALES_FIRST:
+        scaled = acc.to(tl.float32) * (sa[:, None] * sw[None, :])
+    else:
+        scaled = acc.to(tl.float32) * sa[:, None] * sw[None, :]
+    bias = scaled.to(tl.bfloat16).to(tl.float32)
     if HAS_BASE:
         base = tl.load(
             base_ptr + offs_m[:, None].to(tl.int64) * base_row_stride + offs_n[None, :].to(tl.int64),
@@ -137,6 +143,7 @@ def fused_int8_markov_greedy(
     anchor_ids: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
+    scales_first: bool = False,
 ) -> torch.Tensor:
     """Run sequential greedy INT8 Markov drafting with fused GEMM + BaseAdd + ArgMax.
 
@@ -147,6 +154,7 @@ def fused_int8_markov_greedy(
         base_logits: [M, n_spec, V] BF16 base draft logits (last dim contiguous).
         anchor_ids: [M] INT32/INT64 anchor token IDs.
         out: Optional [M, n_spec] INT64 destination buffer.
+        scales_first: Match the gfx938 hipBLASLt channel epilogue.
     """
     if (
         not all(isinstance(t, torch.Tensor) for t in (w1, w2_q, w2_s, base_logits, anchor_ids))
@@ -190,10 +198,10 @@ def fused_int8_markov_greedy(
         raise ValueError("Invalid output tensor for fused_int8_markov_greedy")
 
     with torch.cuda.device(base_logits.device):
-        return _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out)
+        return _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out, scales_first)
 
 
-def _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out):
+def _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out, scales_first):
     m, n_spec, v = base_logits.shape
     k = w2_q.shape[1]
     # Triton loads and stores physical values. resolve_neg() is a no-op for
@@ -224,7 +232,7 @@ def _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out):
             q_buf, w2_q, s_buf, w2_s, base_logits[:, step],
             tile_max, tile_idx,
             m, v, k, base_logits.stride(0), num_tiles,
-            BM=bm, BN=bn, BK=bk, HAS_BASE=True,
+            BM=bm, BN=bn, BK=bk, HAS_BASE=True, SCALES_FIRST=scales_first,
             num_warps=4, num_stages=num_stages,
             matrix_instr_nonkdim=16,
         )
@@ -325,7 +333,7 @@ def _argmax(q_embed, w2_q, s_embed, w2_s, base_logits):
         q_embed, w2_q, s_embed, w2_s, base_ptr,
         tile_max, tile_idx,
         m, v, k, base_stride, num_tiles,
-        BM=bm, BN=bn, BK=bk, HAS_BASE=has_base,
+        BM=bm, BN=bn, BK=bk, HAS_BASE=has_base, SCALES_FIRST=False,
         num_warps=4, num_stages=num_stages,
         matrix_instr_nonkdim=16,
     )

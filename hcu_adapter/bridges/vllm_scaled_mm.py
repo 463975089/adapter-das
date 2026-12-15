@@ -41,6 +41,17 @@ def _piecewise_capture_group() -> int:
     return 0
 
 
+def _markov_uses_lt(rows, device):
+    # W2 has K=256, below the native HIP GEMM minimum. A warmed LT plan
+    # and official Triton use different FP32 scaling orders.
+    import torch
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import current_lt_route
+
+    with torch.cuda.device(device):
+        group = _piecewise_capture_group() if torch.cuda.is_current_stream_capturing() else 0
+        return current_lt_route(rows, 129280, 256, device, capture_group=group)
+
+
 def install() -> bool:
     from hcu_adapter.infra import registry
     from hcu_adapter.infra import hcu_config
@@ -175,6 +186,8 @@ def install() -> bool:
         detail=f'{architecture}; native FP8/INT8 providers and loading preserved; '
                'token/channel LightOp with metadata fallback to official Triton',
     )
+    if architecture == 'gfx938':
+        routed._hcu_markov_uses_lt = _markov_uses_lt
     module.triton_scaled_mm = routed
     setattr(module, _MARKER, (routed, (choice, disabled)))
     _LOG.info('HCU scaled-MM: LightOp enabled on %s; unsupported contracts use official Triton', architecture)
