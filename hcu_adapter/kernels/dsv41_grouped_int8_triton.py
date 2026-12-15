@@ -211,6 +211,11 @@ def try_grouped_projection(x, weight, scale):
     quantize = _quantizer()
     if quantize is None:
         return None
+    with torch.cuda.device(x.device):
+        return _prefill_projection(x, weight, scale, quantize)
+
+
+def _prefill_projection(x, weight, scale, quantize):
     x, weight, scale = _logical_inputs(x, weight, scale)
     rows = x.shape[0]
     # The 64-byte pad breaks the 32 KiB row stride on full prefill batches.
@@ -257,6 +262,11 @@ def grouped_projection_quantized(x, weight, scale):
     """
     if not _decode_wo_a_eligible(x, weight, scale):
         return None
+    with torch.cuda.device(x.device):
+        return _quantized_projection(x, weight, scale)
+
+
+def _quantized_projection(x, weight, scale):
     x, weight, scale = _logical_inputs(x, weight, scale)
     rows = x.shape[0]
     bm = 16 if rows <= 16 else 32 if rows <= 32 else 64
@@ -279,6 +289,12 @@ def grouped_projection_quantized(x, weight, scale):
 
 
 def grouped_projection(x, weight, scale):
+    # Triton reads the active device and stream when it launches a kernel.
+    with torch.cuda.device(x.device):
+        return _grouped_projection(x, weight, scale)
+
+
+def _grouped_projection(x, weight, scale):
     from lightop.quant import per_token_quant_int8
 
     x, weight, scale = _logical_inputs(x, weight, scale)

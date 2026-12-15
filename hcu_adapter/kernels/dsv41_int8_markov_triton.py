@@ -189,6 +189,13 @@ def fused_int8_markov_greedy(
     ):
         raise ValueError("Invalid output tensor for fused_int8_markov_greedy")
 
+    with torch.cuda.device(base_logits.device):
+        return _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out)
+
+
+def _greedy(w1, w2_q, w2_s, base_logits, anchor_ids, out):
+    m, n_spec, v = base_logits.shape
+    k = w2_q.shape[1]
     # Triton loads and stores physical values. resolve_neg() is a no-op for
     # ordinary tensors, including non-contiguous anchors and padded logits.
     w1 = w1.resolve_neg()
@@ -288,6 +295,13 @@ def fused_int8_markov_argmax(
     ):
         raise ValueError("Invalid base_logits for fused_int8_markov_argmax")
 
+    with torch.cuda.device(q_embed.device):
+        return _argmax(q_embed, w2_q, s_embed, w2_s, base_logits)
+
+
+def _argmax(q_embed, w2_q, s_embed, w2_s, base_logits):
+    m, k = q_embed.shape
+    v = w2_q.shape[0]
     q_embed = q_embed.resolve_neg()
     w2_q = w2_q.resolve_neg()
     s_embed = s_embed.resolve_neg()

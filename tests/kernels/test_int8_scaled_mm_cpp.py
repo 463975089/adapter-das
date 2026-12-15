@@ -793,3 +793,46 @@ def test_grouped_and_lt_read_logical_negative_views():
         args = [a, w, sa, sw]
         args[i] = torch._neg_view(args[i])
         assert try_scaled_mm(*args).eq(-512).all()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two devices")
+@torch.inference_mode()
+def test_markov_and_projections_capture_on_input_stream():
+    from hcu_adapter.kernels import dsv41_grouped_int8_triton as grouped
+    from hcu_adapter.kernels import dsv41_int8_markov_triton as markov
+
+    stream = torch.cuda.Stream(device=1)
+    with torch.cuda.stream(stream):
+        x = torch.ones((128, 8, 4096), device="cuda", dtype=torch.bfloat16)
+        w = torch.ones((8192, 4096), device="cuda", dtype=torch.int8)
+        s = torch.ones((8192, 1), device="cuda")
+        emb = torch.zeros((128, 256), device="cuda", dtype=torch.bfloat16)
+        w2 = torch.zeros_like(emb, dtype=torch.int8)
+        scales = torch.ones(128, device="cuda")
+        base = torch.zeros((2, 3, 128), device="cuda", dtype=torch.bfloat16)
+        ids = torch.zeros(2, device="cuda", dtype=torch.int64)
+
+        def run():
+            with torch.cuda.device(0):
+                tokens = markov.fused_int8_markov_greedy(emb, w2, scales, base, ids)
+                first = markov.fused_int8_markov_argmax(
+                    w2[:2], w2, scales[:2], scales, base_logits=base[:, 0])
+                proj = grouped.grouped_projection(x[:2], w, s)
+                q, _ = grouped.grouped_projection_quantized(x[:2], w, s)
+                prefill = grouped.try_grouped_projection(x, w, s)
+                assert torch.cuda.current_device() == 0
+                return tokens, first, proj, q, prefill
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            tokens, first, proj, q, prefill = run()
+        for index, sign in [(5, -1), (9, 1)]:
+            base.zero_()
+            base[:, :, index] = 1
+            x.fill_(sign)
+            graph.replay()
+            assert tokens.eq(index).all() and first.eq(index).all()
+            assert proj.eq(sign * 4096).all() and q.eq(sign * 127).all()
+            if prefill is not None:
+                assert prefill.eq(sign * 4096).all()
