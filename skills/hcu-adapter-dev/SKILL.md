@@ -8,7 +8,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
 契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
 非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
-TP8 gfx938 prefill 仍需要显式 Core provider，DP8 保留独立 reduced workspace。
+TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx936 一样使用
+私有 TP 算子限制 Torch prefill 临时张量；DP8 独立使用 reduced workspace。
 不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
 CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
 配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。

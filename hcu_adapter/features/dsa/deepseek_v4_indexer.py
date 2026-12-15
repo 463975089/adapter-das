@@ -110,22 +110,26 @@ def prepare(layer, config):
         or not _matches_tp(config)
     ):
         raise ValueError('DeepSeek-V4 C4 indexer requires FP8 source-owned K, TP8/EP, PCP1/DCP1 and no candidates')
-    provider = prefill_provider_path(config)
-    if provider:
-        from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
-        from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi
+    import inspect
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_aiter_sparse_attn_indexer
+    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi
 
-        require_indexer_abi(rocm_aiter_sparse_attn_indexer, require_provider=True)
+    require_indexer_abi(rocm_aiter_sparse_attn_indexer)
+    parameters = inspect.signature(rocm_aiter_sparse_attn_indexer).parameters
+    provider = prefill_provider_path(config) if 'prefill_logits_provider' in parameters else None
+    if provider:
+        ensure_native_operator()
+    else:
+        deepseek_v4_dp_indexer.ensure_native_operator(tp=True)
     layer._hcu_c4_dp = False
     layer._hcu_prefill_logits_provider = provider or ''
-    ensure_native_operator()
     publish_compile_factor()
     from vllm.logger import init_logger
 
     init_logger('vllm.hcu.deepseek_v4_indexer').info_once(
-        'HCU DeepSeek-V4 C4 indexer: Core native FP8 operator on %s, '
+        'HCU DeepSeek-V4 C4 indexer: Core FP8 on %s, prefill=%s, '
         'original cache/gather/top-k/Graph ownership; no AITER architecture spoofing',
-        detected.architecture,
+        detected.architecture, provider or 'Core with bounded Torch fallback',
     )
 
 
@@ -151,7 +155,10 @@ def forward(layer, hidden_states, q_quant, k, weights):
     provider = getattr(layer, '_hcu_prefill_logits_provider', '')
     if provider:
         options['prefill_logits_provider'] = provider
-    return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
+        operator = torch.ops.vllm.rocm_aiter_sparse_attn_indexer
+    else:
+        operator = torch.ops.vllm.hcu_dsv4_c4_tp_sparse_indexer
+    return operator(
         hidden_states, _encode_layer_name(layer.k_cache.prefix),
         layer.k_cache.kv_cache, q_quant, None, weights,
         layer.quant_block_size, layer.scale_fmt, layer.topk_tokens, layer.head_dim,

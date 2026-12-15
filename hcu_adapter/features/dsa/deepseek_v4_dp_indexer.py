@@ -1,4 +1,4 @@
-"""Admit the DP8 HCU C4 layer to Core's native FP8 metadata and logits path."""
+"""Private C4 prefill bindings and DP8-only paged scoring and workspace."""
 
 from threading import Lock
 from types import FunctionType
@@ -9,7 +9,8 @@ from hcu_adapter.infra.native_namespace import bind_native
 _registration_lock = Lock()
 _FACTOR = 'VLLM_HCU_DSV4_C4_IMPLEMENTATION'
 _OPERATOR = 'hcu_dsv4_c4_sparse_indexer'
-_registered_impl = None
+_TP_OPERATOR = 'hcu_dsv4_c4_tp_sparse_indexer'
+_registered_impl = {}
 _HEAD_SCORES_BYTES = 32 * 1024 * 1024
 
 
@@ -61,7 +62,7 @@ def _bounded_prefill(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
     return logits
 
 
-def _native_operator():
+def _native_operator(*, tp=False):
     import inspect
     from vllm.compilation.breakable_cudagraph import eager_break_during_capture
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
@@ -71,16 +72,20 @@ def _native_operator():
 
     require_indexer_abi(original)
     require_prefill_abi(core.rocm_fp8_mqa_logits)
-    required = {'rocm_fp8_paged_mqa_logits', 'current_workspace_manager'}
+    required = {'rocm_fp8_mqa_logits'}
+    if not tp:
+        required.update(('rocm_fp8_paged_mqa_logits', 'current_workspace_manager'))
     if not isinstance(original, FunctionType) or not required <= set(original.__code__.co_names):
         raise RuntimeError('Core sparse indexer no longer exposes the inspected C4 call sites')
-    implementation = bind_native(original, {
+    bindings = {
         'rocm_fp8_mqa_logits': bind_native(core.rocm_fp8_mqa_logits, {
             'fp8_mqa_logits_torch': _bounded_prefill,
         }),
-        'rocm_fp8_paged_mqa_logits': _c4_paged_logits,
-        'current_workspace_manager': lambda: _C4Workspace(core.current_workspace_manager()),
-    })
+    }
+    if not tp:
+        bindings['rocm_fp8_paged_mqa_logits'] = _c4_paged_logits
+        bindings['current_workspace_manager'] = lambda: _C4Workspace(core.current_workspace_manager())
+    implementation = bind_native(original, bindings)
     return eager_break_during_capture(implementation)
 
 
@@ -93,6 +98,7 @@ def implementation_identity():
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(Path(__file__).with_name('deepseek_v4_indexer.py').read_bytes())
     digest.update(Path(__file__).with_name('sparse_indexer_abi.py').read_bytes())
+    digest.update((Path(__file__).parents[2] / 'kernels' / 'vllm_prefill_mqa_lightop.py').read_bytes())
     digest.update(Path(inspect.getfile(rocm_aiter_mla_sparse)).read_bytes())
     return digest.hexdigest()
 
@@ -106,13 +112,13 @@ def publish_compile_factor():
         envs.environment_variables[_FACTOR] = implementation_identity
 
 
-def ensure_native_operator():
-    global _registered_impl
+def ensure_native_operator(*, tp=False):
     import torch
 
+    operator = _TP_OPERATOR if tp else _OPERATOR
     with _registration_lock:
-        if hasattr(torch.ops.vllm, _OPERATOR):
-            if _registered_impl is None:
+        if hasattr(torch.ops.vllm, operator):
+            if operator not in _registered_impl:
                 raise RuntimeError('The HCU C4 operator has a foreign owner')
             return
         from vllm.platforms import current_platform
@@ -121,15 +127,15 @@ def ensure_native_operator():
             rocm_aiter_sparse_attn_indexer_fake,
         )
 
-        implementation = _native_operator()
+        implementation = _native_operator(tp=tp)
         direct_register_custom_op(
-            op_name=_OPERATOR,
+            op_name=operator,
             op_func=implementation,
             mutates_args=['topk_indices_buffer', 'candidate_blocks'],
             fake_impl=rocm_aiter_sparse_attn_indexer_fake,
             dispatch_key=current_platform.dispatch_key,
         )
-        _registered_impl = implementation
+        _registered_impl[operator] = implementation
 
 
 def matches(config):

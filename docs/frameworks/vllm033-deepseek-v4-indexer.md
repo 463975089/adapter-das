@@ -30,8 +30,10 @@ The source-overlay serving candidate has passed the scoped model gates below.
 This is not a rebuilt installed-stack qualification or old-version equivalence.
 
 The existing Plugin-published `HcuV41SparseAttnIndexer` delegates this additional
-profile to Adapter's `features/dsa/deepseek_v4_indexer.py`. That module calls
-Core's existing `vllm::rocm_aiter_sparse_attn_indexer` operator directly. Core
+profile to Adapter's `features/dsa/deepseek_v4_indexer.py`. With the gfx938
+provider ABI it calls `vllm::rocm_aiter_sparse_attn_indexer` directly. On gfx936
+or the original v0.33 ABI it uses a private TP binding of the same function,
+with a bounded Torch prefill fallback (see the [shared contract](vllm033-c4-shared-admission.md)). Core
 retains metadata, profiling reservations, packed-cache gathering, FP8 scoring,
 top-k selection and breakable Graph ownership. The original compressor remains
 the only K writer. No model, scheduler or indexer loop is copied, and no HCU
