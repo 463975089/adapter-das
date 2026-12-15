@@ -117,6 +117,12 @@ def _schema_string(name):
     """Registered torch schema text for an AITER op, or None when unreadable."""
     import torch
     try:
+        # Look up the current default schema on every check. Calling the
+        # namespace's __getattr__ directly rebuilds an OpOverloadPacket and
+        # rebinds it on every layer, even when no registration has changed.
+        find = getattr(torch._C, "_dispatch_find_schema_or_throw", None)
+        if find is not None:
+            return str(find(f"aiter::{name}", "").schema())
         return str(torch.ops.aiter.__getattr__(name).default._schema)
     except BaseException:
         return None
