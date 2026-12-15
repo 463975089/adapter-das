@@ -449,7 +449,7 @@ def lightop_stage2(monkeypatch):
     lightop_mhc.supports_mhc_stage2_dual = lambda _dev: False
     monkeypatch.setitem(sys.modules, lightop_mhc.__name__, lightop_mhc)
     monkeypatch.setattr(boundary_mod, '_LIGHTOP_STAGE2_STATE', None, raising=False)
-    monkeypatch.delenv('HCU_MHC_STAGE2_LIGHTOP', raising=False)
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
     return lightop_mhc
 
 
@@ -482,10 +482,10 @@ def test_lightop_stage2_owner_change_and_runtime_switch(monkeypatch, lightop_sta
     replacement.supports_mhc_stage2_dual = lambda dev: True
     monkeypatch.setitem(sys.modules, replacement.__name__, replacement)
     assert boundary_mod.stage2_lightop_available() is replacement.mhc_stage2_dual
-    monkeypatch.setenv('HCU_MHC_STAGE2_LIGHTOP', '0')
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_mhc_stage2')
     with patch.object(boundary_mod, 'import_module', side_effect=AssertionError('disabled')):
         assert boundary_mod.stage2_lightop_available() is None
-    monkeypatch.setenv('HCU_MHC_STAGE2_LIGHTOP', '1')
+    monkeypatch.setenv('HCU_DISABLE_OPS', 'vllm_compressor_gemm')
     assert boundary_mod.stage2_lightop_available() is replacement.mhc_stage2_dual
 
 

@@ -323,7 +323,7 @@ def test_inplace_selector_updates_within_one_forward(admitted, monkeypatch, vers
     ctx = SimpleNamespace()
     monkeypatch.setattr(context, 'is_forward_context_available', lambda: True)
     monkeypatch.setattr(context, 'get_forward_context', lambda: ctx)
-    monkeypatch.setenv('HCU_MLA_STEP_HOIST', '1' if hoist else '0')
+    monkeypatch.setenv('HCU_DISABLE_OPS', '' if hoist else 'vllm_mla_step_hoist')
     a = arguments(rows=1, heads=64, width=8, swa_only=swa_only)
     scope = torch.inference_mode if versionless else nullcontext
     with scope():
@@ -346,8 +346,8 @@ def test_inplace_selector_updates_within_one_forward(admitted, monkeypatch, vers
     assert record.calls[0]['topk_length'].tolist() == [2]
     assert record.calls[2]['indices'][0, 0, :2].tolist() == [7, -1]
     assert record.calls[2]['topk_length'].tolist() == [1]
-    if hoist and not versionless:
-        assert record.calls[0]['indices'] is record.calls[1]['indices']
+    reused = record.calls[0]['indices'] is record.calls[1]['indices']
+    assert reused == (hoist and not versionless)
     if not swa_only:
         assert record.calls[2]['extra_indices_in_kvcache'][0, 0, :2].tolist() == [9, -1]
         assert record.calls[2]['extra_topk_length'].tolist() == [1]
@@ -438,7 +438,7 @@ def test_graph_builds_selectors_after_eager_warmup_in_same_forward(
         native_provider, heads, monkeypatch):
     from vllm.forward_context import ForwardContext, override_forward_context
 
-    monkeypatch.setenv('HCU_MLA_STEP_HOIST', '1')
+    monkeypatch.delenv('HCU_DISABLE_OPS', raising=False)
     provider, meta = native_provider
     # Move the finite, independently packed fixture to HCU. This exercises
     # the native reader without depending on the installed KV writer.

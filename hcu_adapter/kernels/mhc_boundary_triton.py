@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hcu_adapter.infra.kill_switch import op_disabled
+
 _LOG = logging.getLogger('hcu.adapter')
 _PACKED_FN_CACHE = {}
 _LIGHTOP_STAGE2_MODULES = ('lightop', 'lightop.attention', 'lightop.attention.mhc')
@@ -172,7 +174,7 @@ def _warn_lightop_stage2(message, error):
 
 def stage2_lightop_available(device=None):
     """Probe capability per call; cache only missing modules/exports per process owner."""
-    if os.getenv('HCU_MHC_STAGE2_LIGHTOP', '1') == '0':
+    if op_disabled('vllm_mhc_stage2'):
         return None
     if _lightop_stage2_state()['unavailable']:
         return None
@@ -512,7 +514,7 @@ def boundary_with_norm(residual, fn, scale, base, previous, x=None, post_in=None
     the unnormalized BF16 collapse. When norm_weight is provided, Stage 2 runs
     LightOp mhc_stage2_dual (concurrent exact hipcub::BlockReduce RMSNorm/INT8
     and DPP4 Sinkhorn), or cleanly falls back to Triton _mix_reduce + rms_int8_cpp /
-    rms_norm when HCU_MHC_STAGE2_LIGHTOP=0, slices not in (80, 160), or LightOp
+    rms_norm when Stage-2 is disabled, slices are outside (80, 160), or LightOp
     is unavailable/unsupported.
     """
     m, hc, h = residual.shape

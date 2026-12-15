@@ -351,6 +351,13 @@ Batch-invariant mode still declines the provider.
 
 On gfx938, identical input prefixes matched the fixed 256-row result at
 every admitted M for each width. Split-K can still round differently from
-native GEMM. The paired Plugin keeps `torch.mm` as the default. Its
-[compressor validation](https://github.com/HYGON-AI/vllm-plugin-das/pull/661)
-reports the downstream index comparison and the independent opt-in.
+native GEMM. [Plugin #661](https://github.com/HYGON-AI/vllm-plugin-das/pull/661)
+uses this provider by default when the contract matches. Missing providers,
+incompatible versions and unsupported inputs keep the native path. To isolate
+rounding effects, use the existing `HCU_DISABLE_OPS=vllm_compressor_gemm` and
+restart workers before capturing graphs.
+
+No additional environment variable is required. The same existing disable
+list recognizes `vllm_mla_step_hoist` for eager MLA reuse, `vllm_mhc_stage2`
+for the optional LightOp reduction and `vllm_mhc_seam_norm` for seam fusion.
+Unqualified paths continue to fall back automatically.

@@ -8,14 +8,13 @@ BF16 gather and no numerical reference implementation are used in production.
 """
 from __future__ import annotations
 
-import os
 import torch
 
 from hcu_adapter.infra.hcu_env import enabled
+from hcu_adapter.infra.kill_switch import op_disabled
 
 
 SUPPORTED_ARCHES = frozenset({'gfx936', 'gfx938'})
-_STEP_HOIST_ENV = "HCU_MLA_STEP_HOIST"
 
 
 def _step_cache(q):
@@ -25,7 +24,7 @@ def _step_cache(q):
     static input addresses. Each capture must record its own selector and
     plan construction so that replay reads the current device values.
     """
-    if os.environ.get(_STEP_HOIST_ENV, '1') == '0':
+    if op_disabled('vllm_mla_step_hoist'):
         return None
     try:
         from vllm.forward_context import get_forward_context, is_forward_context_available
