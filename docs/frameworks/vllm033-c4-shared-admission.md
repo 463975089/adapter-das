@@ -4,13 +4,18 @@ Adapter #337 与 #338 使用相同的 C4 分发源码，避免同名模块互相
 
 | 配置 | 接管条件 | 执行路径 |
 | --- | --- | --- |
-| TP8 / DP1 / EP | gfx936 或 gfx938、PCP1/DCP1、fp8_ds_mla | 原生 Core operator；仅 gfx938 使用显式 prefill provider |
+| TP8 / DP1 / EP | gfx936 或 gfx938、PCP1/DCP1、fp8_ds_mla | gfx938 且 Core 支持显式 provider 时使用 LightOp；其他已知 ABI 走私有 TP operator |
 | TP1 / DP8 / EP | gfx938、PCP1/DCP1、fp8_ds_mla | 独立 DP operator，保留 reduced workspace 和原生 cache/metadata 所有权 |
 | 其他模型、拓扑、缓存或设备 | 不接管 | 原始路由 |
 
 非目标模型与关闭开关在读取 parallel_config 前返回。prepare 继续检查实际 layer
 契约；forward 根据该 layer 已准入的路径分发，不在运行中改写架构标志或 Core 函数。
-共同编译因子包含两个 C4 文件、ABI 契约文件及 Core indexer 源码。
+共同编译因子包含两个 C4 文件、ABI 契约文件、LightOp provider 及 Core indexer 源码。
+
+Core `3e7a4fe` 的原始签名不支持显式 provider。此时 TP8 与 gfx936 一样保留
+Core decode 和 workspace，仅在私有命名空间限制 Torch prefill 的逐头临时张量。
+每块按 32 MiB 的单个 FP32 逐头张量预算计算，最少一行；不限制最终二维输出。
+两种拓扑均保留 AITER 快速路径，DP8 的 paged scorer 和 workspace 替换不用于 TP8。
 
 GLM、稀疏 indexer bridge 和 C4 共用严格 ABI 检查，只接受已检查的旧签名，以及
 末尾增加 `prefill_logits_provider: str = ""` 的扩展签名；其他参数名、默认值和

@@ -73,16 +73,31 @@ def test_other_architectures_are_not_spoofed(monkeypatch, architecture):
 
 
 @pytest.mark.parametrize('architecture', ['gfx936', 'gfx938'])
-def test_qualified_architecture_preserves_native_operator_owner(monkeypatch, architecture):
+@pytest.mark.parametrize('extended', [False, True])
+def test_tp_prefill_uses_provider_only_when_supported(monkeypatch, architecture, extended):
+    import inspect
     from hcu_adapter.bridges import vllm
+    from hcu_adapter.features.dsa import deepseek_v4_dp_indexer as private
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
+    function = core.rocm_aiter_sparse_attn_indexer
+    signature = inspect.signature(function)
+    parameters = [param for param in signature.parameters.values()
+                  if param.name != 'prefill_logits_provider']
+    if extended:
+        parameters.append(inspect.Parameter('prefill_logits_provider',
+                                            inspect.Parameter.POSITIONAL_OR_KEYWORD, default=''))
+    monkeypatch.setattr(function, '__signature__', signature.replace(parameters=parameters), raising=False)
     calls = []
     monkeypatch.setattr(vllm, 'detect_hcu', lambda: NS(detected=True, architecture=architecture))
-    monkeypatch.setattr(owner, 'ensure_native_operator', lambda: calls.append('registered'))
+    monkeypatch.setattr(owner, 'ensure_native_operator', lambda: calls.append('provider'))
+    monkeypatch.setattr(private, 'ensure_native_operator', lambda *, tp: calls.append(('private', tp)))
     candidate = layer()
     owner.prepare(candidate, config())
-    assert calls == ['registered']
-    assert bool(candidate._hcu_prefill_logits_provider) == (architecture == 'gfx938')
+    use_provider = architecture == 'gfx938' and extended
+    assert calls == (['provider'] if use_provider else [('private', True)])
+    assert bool(candidate._hcu_prefill_logits_provider) == use_provider
+    assert candidate._hcu_c4_dp is False
 
 
 @pytest.mark.parametrize('field,value', [
@@ -121,7 +136,8 @@ def test_forward_preserves_native_cache_output_and_original_limits(monkeypatch, 
     query = torch.zeros((2, 64, 128), dtype=torch.float8_e4m3fn)
     weights = torch.ones((2, 64))
     hidden = torch.empty((2, 4096))
-    monkeypatch.setattr(torch.ops.vllm, 'rocm_aiter_sparse_attn_indexer',
+    operator = 'rocm_aiter_sparse_attn_indexer' if provider else 'hcu_dsv4_c4_tp_sparse_indexer'
+    monkeypatch.setattr(torch.ops.vllm, operator,
         lambda *args, **kwargs: calls.append((args, kwargs)) or candidate.topk_indices_buffer,
         raising=False)
     result = owner.forward(candidate, hidden, query, None, weights)
@@ -137,7 +153,7 @@ def test_forward_preserves_native_cache_output_and_original_limits(monkeypatch, 
     assert keywords == expected
 
 
-def test_native_prefill_refuses_a_core_without_the_provider_schema(monkeypatch):
+def test_native_prefill_refuses_unknown_core_schema(monkeypatch):
     from hcu_adapter.bridges import vllm
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as official
 
@@ -162,8 +178,8 @@ def test_existing_core_operator_is_not_replaced(monkeypatch):
     assert torch.ops.vllm.rocm_aiter_sparse_attn_indexer is existing
 
 
-def test_glm_and_c4_accept_the_same_provider_core(monkeypatch):
-    from hcu_adapter.features.dsa import glm_sparse_indexer
+def test_glm_and_c4_accept_the_same_core(monkeypatch):
+    from hcu_adapter.features.dsa import deepseek_v4_dp_indexer as private, glm_sparse_indexer
     from vllm.utils import torch_utils
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as official
 
@@ -183,9 +199,15 @@ def test_glm_and_c4_accept_the_same_provider_core(monkeypatch):
     monkeypatch.setattr(owner, 'ensure_native_operator', lambda: None)
     for name in ('top_k_per_row_prefill', 'top_k_per_row_decode'):
         monkeypatch.setattr(torch.ops._C, name, lambda *args: None, raising=False)
-    owner.prepare(layer(), config())
+    monkeypatch.setattr(private, '_registered_impl', {})
+    monkeypatch.delattr(torch.ops.vllm, private._TP_OPERATOR, raising=False)
+    candidate = layer()
+    owner.prepare(candidate, config())
+    expected = [] if candidate._hcu_prefill_logits_provider else [private._TP_OPERATOR]
+    assert [kwargs['op_name'] for _, kwargs in registrations] == expected
     assert callable(glm_sparse_indexer._register('CUDA'))
-    assert len(registrations) == 1
+    assert len(registrations) == len(expected) + 1
+    assert registrations[-1][0][0] == glm_sparse_indexer.OP_NAME
     assert official.rocm_aiter_sparse_attn_indexer is original
     monkeypatch.setattr(official, 'fp8_mqa_logits_torch', lambda *args: 'glm-prefill')
     query = NS(shape=(2, 32, 128))

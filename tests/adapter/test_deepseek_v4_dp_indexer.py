@@ -134,14 +134,34 @@ def test_private_operator_preserves_core_function_and_platform_flags():
     assert core.rocm_fp8_mqa_logits.__globals__['fp8_mqa_logits_torch'] is core.fp8_mqa_logits_torch
 
 
-def test_64k_prefill_without_aiter_bounds_head_scores(monkeypatch):
+def test_tp_preserves_core_decode_and_workspace():
+    import inspect
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+
+    private = inspect.unwrap(owner._native_operator(tp=True)).__globals__
+    assert private['rocm_fp8_paged_mqa_logits'] is core.rocm_fp8_paged_mqa_logits
+    assert private['current_workspace_manager'] is core.current_workspace_manager
+
+
+def test_compile_factor_tracks_lightop_source(monkeypatch):
+    from pathlib import Path
+
+    original = owner.implementation_identity()
+    read = Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda path: (
+        b'changed provider' if path.name == 'vllm_prefill_mqa_lightop.py' else read(path)))
+    assert owner.implementation_identity() != original
+
+
+@pytest.mark.parametrize('tp', [True, False])
+def test_64k_prefill_without_aiter_bounds_head_scores(monkeypatch, tp):
     import inspect
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
     monkeypatch.setattr(rocm_aiter_ops, 'is_enabled', lambda: False)
     monkeypatch.setattr(rocm_aiter_ops, 'is_rdna_aiter_enabled', lambda: False)
-    scorer = inspect.unwrap(owner._native_operator()).__globals__['rocm_fp8_mqa_logits']
+    scorer = inspect.unwrap(owner._native_operator(tp=tp)).__globals__['rocm_fp8_mqa_logits']
     chunks = []
 
     def record(queries, kv, weights, starts, ends):
