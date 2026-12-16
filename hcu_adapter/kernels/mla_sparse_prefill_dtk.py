@@ -90,6 +90,35 @@ def _can_fuse_prefill_mask(q, dense, lengths, provider):
             and not torch.cuda.is_current_stream_capturing())
 
 
+def _verified_output_provider(provider, q):
+    # Only this DTK build has been qualified for transferring the sparse
+    # output. Other implementations may recycle a private scratch tensor.
+    vendor = sys.modules.get('flash_mla.flash_mla_interface')
+    package = sys.modules.get('flash_mla')
+    if (provider is not getattr(vendor, 'flash_mla_sparse_fwd', None)
+            or provider is not getattr(package, 'flash_mla_sparse_fwd', None)):
+        return False
+    try:
+        from flash_mla import version
+    except ImportError:
+        return False
+    return (getattr(version, 'git_hash', None) == '07ceff1'
+            and getattr(version, 'dtk', None) == '2610'
+            and torch.cuda.get_device_properties(q.device).gcnArchName.split(':', 1)[0] == 'gfx938')
+
+
+def _has_private_storage(result):
+    # Inference tensors can hide views (_base is None). Reject both slices
+    # of larger allocations and same-size aliases. Count before asking for
+    # untyped_storage(): its Python wrapper can itself hold a reference.
+    address = getattr(torch._C, '_storage_address', None)
+    count = getattr(torch._C, '_storage_Use_Count', None)
+    return (result.storage_offset() == 0 and result._base is None
+            and address is not None and count is not None
+            and count(address(result)) == 1
+            and result.untyped_storage().nbytes() == result.numel() * result.element_size())
+
+
 def _prefill_tile_rows(q):
     if q.device.type == 'cuda' and torch.cuda.get_device_properties(q.device).total_memory <= 96 * 1024**3:
         row_bytes = q.shape[1] * q.shape[2] * q.element_size()
@@ -100,14 +129,13 @@ def _prefill_tile_rows(q):
 def _write_prefill_tile(q, kv, dense, lengths, columns, scale, sink, output, provider):
     if lengths is None:
         selectors = dense.clone()
-    elif _can_fuse_prefill_mask(q, dense, lengths, provider):
+    elif columns is None:
         rows, _, width = dense.shape
         selectors = torch.empty_like(dense, memory_format=torch.contiguous_format)
         _mask_prefill_selectors[(triton.cdiv(rows, 4),)](
             dense, lengths, selectors, rows, width, triton.next_power_of_2(width),
             num_warps=4)
     else:
-        columns = torch.arange(dense.shape[-1], device=q.device)
         selectors = torch.where(columns[None, None, :] < lengths[:, None, None], dense, -1)
     result, _, _ = provider(q, kv, selectors, scale, 512, sink, lengths)
     root = _ZERO_COPY_ROOT.get()
@@ -117,7 +145,8 @@ def _write_prefill_tile(q, kv, dense, lengths, columns, scale, sink, output, pro
             and output.data_ptr() == root.data_ptr()
             and result.shape == root.shape and result.stride() == root.stride()
             and result.dtype == root.dtype and result.device == root.device
-            and result.storage_offset() == 0 and result._base is None):
+            and _verified_output_provider(provider, q)
+            and _has_private_storage(result)):
         root.set_(result)
     else:
         output.copy_(result)
@@ -173,6 +202,7 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
             and root.device == output.device and root.stride() == output.stride()
             and root.data_ptr() == output.data_ptr()
             and topk_length is not None and can_swap_prefill_output(root)
+            and _verified_output_provider(provider, q)
             and _can_fuse_prefill_mask(q, dense, topk_length, provider)):
         tile_rows = q.shape[0]
     start = 0
@@ -185,6 +215,10 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
         # The vendor ABI allocates an output. Smaller independent Q tiles
         # allow a retry without changing the batch or writing any other row.
         try:
+            # Keep the fallback index across tiles, including provider OOM retries.
+            if (lengths is not None and columns is None
+                    and not _can_fuse_prefill_mask(q, dense[rows], lengths, provider)):
+                columns = torch.arange(dense.shape[-1], device=q.device)
             _write_prefill_tile(q[rows], kv, dense[rows], lengths, columns,
                                 scale, sink, output[rows], provider)
         except torch.OutOfMemoryError:

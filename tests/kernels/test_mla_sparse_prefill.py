@@ -340,7 +340,58 @@ def test_can_swap_prefill_output_guards(monkeypatch):
     assert not kernel.can_swap_prefill_output(fake_tensor())
 
 
+@pytest.mark.parametrize('case', ['oversized', 'same_size', 'unknown'])
+@torch.inference_mode()
+def test_inference_output_never_borrows_provider_scratch(monkeypatch, case):
+    monkeypatch.setattr(kernel, '_supported_device', lambda _: True)
+    if case != 'unknown':
+        monkeypatch.setattr(kernel, '_verified_output_provider', lambda *_: True)
+    a = inputs(rows=257, heads=64)
+    root = a['output']
+    before = root.data_ptr()
+    backing = torch.ones((259 if case == 'oversized' else 257, 64, 512), dtype=root.dtype)
+
+    def provider(*args):
+        result = backing if case == 'unknown' else backing[:257]
+        assert result._base is None and result.storage_offset() == 0
+        return result, None, None
+
+    with kernel.zero_copy_output_scope(root):
+        assert kernel.try_prefill(**a, provider=provider)
+    assert root.data_ptr() == before
+    root[..., -64:].neg_()
+    assert backing.eq(1).all()
+    backing.zero_()
+    assert root[..., :448].eq(1).all() and root[..., -64:].eq(-1).all()
+
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_fallback_columns_reused_across_tiles_and_oom(monkeypatch, retry):
+    monkeypatch.setattr(kernel, '_supported_device', lambda _: True)
+    monkeypatch.setattr(kernel, '_prefill_tile_rows', lambda _: 2048)
+    a = inputs(rows=4096, heads=4, width=256)
+    arange = torch.arange
+    calls, sizes = [], []
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return arange(*args, **kwargs)
+
+    def provider(q, *args):
+        sizes.append(len(q))
+        if retry and len(sizes) == 1:
+            raise torch.OutOfMemoryError('first tile')
+        return q, None, None
+
+    monkeypatch.setattr(torch, 'arange', counted)
+    assert kernel.try_prefill(**a, provider=provider)
+    assert sizes == ([2048] + [1024] * 4 if retry else [2048, 2048])
+    assert calls == [(256,)]
+    assert torch.equal(a['output'], a['q'])
+
+
 def test_zero_copy_output_scope_swaps_and_falls_back(monkeypatch):
+    monkeypatch.setattr(kernel, '_verified_output_provider', lambda *_: True)
     monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
 
     a = inputs(rows=4, heads=64)
@@ -549,6 +600,42 @@ def native_provider():
     return flash_mla_sparse_fwd
 
 
+@pytest.mark.parametrize('rows', [257, 4096])
+@torch.inference_mode()
+def test_native_prefill_output_lifetime_and_inverse_rope(native_provider, monkeypatch, rows):
+    from contextlib import nullcontext
+
+    a = inputs(rows=rows, heads=64, width=640, kv_rows=700, device='cuda')
+    angles = torch.randn(rows, 32, device='cuda')
+    cos, sin = angles.cos()[:, None], angles.sin()[:, None]
+
+    def run(enabled):
+        monkeypatch.setenv('HCU_MLA_PREFILL_ZERO_COPY', str(int(enabled)))
+        out = torch.empty_like(a['q'])
+        ptr = out.data_ptr()
+        swap = kernel.can_swap_prefill_output(out)
+        assert swap == enabled
+        with kernel.zero_copy_output_scope(out) if swap else nullcontext():
+            assert kernel.try_prefill(**dict(a, output=out), provider=native_provider)
+        assert (out.data_ptr() != ptr) == (enabled and kernel._verified_output_provider(native_provider, a['q']))
+        # Exercise the in-place consumer without importing a serving framework.
+        tail = out[..., -64:]
+        even, odd = tail[..., ::2].float(), tail[..., 1::2].float()
+        tail[..., ::2] = even * cos + odd * sin
+        tail[..., 1::2] = odd * cos - even * sin
+        return out
+
+    first = run(True)
+    saved = first.clone()
+    a['kv'].neg_()
+    second = run(True)
+    assert first.data_ptr() != second.data_ptr()
+    assert torch.equal(first, saved) and not torch.equal(first, second)
+    torch.testing.assert_close(second, run(False), rtol=0, atol=0)
+    a['kv'].neg_()
+    torch.testing.assert_close(first, run(False), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize('rows,heads,kv_rows', [(1,4,7), (17,8,129), (64,16,257), (129,4,1023), (3,64,129), (1,128,129)])
 @pytest.mark.parametrize('lengths', [False, True])
 def test_native_numerical_matrix(native_provider, rows, heads, kv_rows, lengths):
@@ -625,6 +712,7 @@ def test_full_tile_requires_owned_prefill_output(monkeypatch, case, expected):
     monkeypatch.setattr(kernel, "_prefill_tile_rows", lambda x: min(2048, len(x)))
     monkeypatch.setattr(kernel, "can_swap_prefill_output", lambda _: case != "guard_off")
     monkeypatch.setattr(kernel, "_can_fuse_prefill_mask", lambda *_: case != "other_provider")
+    monkeypatch.setattr(kernel, "_verified_output_provider", lambda *_: True)
     monkeypatch.setattr(kernel, "_write_prefill_tile", writer)
     with kernel.zero_copy_output_scope(None if case == "no_scope" else root):
         assert kernel.try_prefill(q, kv, selectors, lengths, 1., 512, 448, 64,
