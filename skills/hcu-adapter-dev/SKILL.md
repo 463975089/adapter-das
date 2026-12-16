@@ -5,6 +5,24 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
+[checkpoint 镜像别名](references/deepseek-llama70b-tokenizer-aliases.md)。
+优先扩展已有上游 checkpoint 选位，不全局替换 HF tokenizer 类，不改权重元数据。
+
+该模型的 gfx938 dense INT8 特性见
+[选择性迁移及 Graph/handle 边界](references/deepseek-llama70b-int8.md)。
+只带入已核对的 provider/调用链和回归。更新现有 PR 的主线基线时，保留上游
+已合入的 provider、生命周期和测试，不以旧模型验证结果替代合并后的运行时验收。
+
+DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
+契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
+非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
+TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx936 一样使用
+私有 TP 算子限制 Torch prefill 临时张量；DP8 独立使用 reduced workspace。
+不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
+CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
+配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。
+
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter
@@ -530,3 +548,7 @@ For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existi
 Regression: tests/adapter/test_glm_flashmla_cpu.py exercises real configure, private config ownership, foreign-draft rejection and real Core MRV1 function body. With VLLM_TARGET_ROOT it audits the actual registry/source chain and the 99/100-page layout counterexamples. Each PR branch: 6 CPU tests passed against source snapshots from pinned Core6d95a597b8; also passed against official4ba787ec. This is a source/config contract check, not full live ModelRegistry/backend construction, HCU attention execution, Graph or model accuracy qualification. Rerun target service/MTP3 and HumanEval after deployment; prior model scores do not validate this changed draft route.
 
 GLM4 BF16 NN uses the existing synchronous post-model-load seam, not a new platform bridge. See [paired Plugin layout/rollback validation](../../docs/frameworks/vllm033-glm4-nn.md). The Adapter addition only registers the existing HCU_DISABLE_OPS key glm4_linear_nn.
+
+vLLM 0.33 自有 all-to-all provider 经
+[平台注册桥](../../docs/frameworks/vllm033-all2all-providers.md)接入。
+保留未注册后端的官方 communicator；具体传输实现属于 Plugin，不修改 Core。
