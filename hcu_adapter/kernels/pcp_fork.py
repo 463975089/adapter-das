@@ -633,16 +633,32 @@ def build_classes():
 
                 swa = attn_metadata.get(self.swa_cache_layer.prefix)
                 cache = self.swa_cache_layer.kv_cache
-                if (swa is None or swa.num_prefill_tokens <= 0 or swa.num_decode_tokens
+                if (swa is None or swa.num_prefill_tokens < 0 or swa.num_decode_tokens
                         or swa.cache_slot_mapping is None or swa.cache_positions is None
                         or cache.dtype != torch.uint8 or cache.ndim != 3
                         or cache.shape[-1] != 584):
                     return native(q, kv, positions, attn_metadata)
 
                 cos_sin = self.rotary_emb.cos_sin_cache
-                rotate = self._prepare_q_rope(q, positions, cos_sin)
-                if rotate is None:
-                    return native(q, kv, positions, attn_metadata)
+                rotate = None
+                if swa.num_prefill_tokens:
+                    rotate = self._prepare_q_rope(q, positions, cos_sin)
+                    if rotate is None:
+                        return native(q, kv, positions, attn_metadata)
+                else:
+                    # Empty PCP8 replay ranks still receive and insert all KV.
+                    # forward_mqa zeros every output row without reading q.
+                    if (q.shape != (257, 64, 512) or not q.is_cuda
+                            or q.dtype != torch.bfloat16 or self.training
+                            or swa.cache_slot_mapping.numel() != 8 * q.shape[0]
+                            or torch.compiler.is_compiling()
+                            or torch.cuda.is_current_stream_capturing()):
+                        return native(q, kv, positions, attn_metadata)
+                    metadata = _forward_context().attn_metadata
+                    local = (metadata.get(self.swa_cache_layer.prefix)
+                             if isinstance(metadata, dict) else None)
+                    if local is None or local.num_prefill_tokens or local.num_decode_tokens:
+                        return native(q, kv, positions, attn_metadata)
 
                 from vllm.distributed import get_pcp_group
 
@@ -653,7 +669,8 @@ def build_classes():
                     gathered_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
                     cos_sin, swa.block_size, None, self.kv_mxfp8,
                 )
-                rotate()
+                if rotate is not None:
+                    rotate()
                 return q
 
             def forward_mqa(self, q, kv, positions, output):
@@ -671,6 +688,17 @@ def build_classes():
                 # Collectives already ran during preparation, including on empty ranks.
                 # AMD inverse RoPE sees only initialized, actual local query rows.
                 output[count:].zero_()
+                if (count and count == output.shape[0] and not swa.num_decodes
+                        and not swa.num_decode_tokens
+                        and getattr(self, "_hcu_flashmla_prefill_storage_swap", False)):
+                    from .mla_sparse_prefill_dtk import (
+                        can_swap_prefill_output, zero_copy_output_scope,
+                    )
+                    if can_swap_prefill_output(output):
+                        # Native inverse RoPE reads this Tensor after prefill.
+                        # Keep its identity so it sees the replacement storage.
+                        with zero_copy_output_scope(output):
+                            return forward_mqa_impl(self, q, kv, positions, output)
                 if count:
                     return forward_mqa_impl(
                         self, q[:count], kv[:count], positions[:count], output[:count]
