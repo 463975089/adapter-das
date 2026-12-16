@@ -238,7 +238,12 @@ Scratch uses LDS when it fits and a stream-owned allocator workspace otherwise;
 this does not reduce previously admitted hot-buffer capacities or change host
 registration and DMA lifetime rules. There is no new runtime flag or backend.
 
-The native lane includes model-sized TopK2048/2176,query6 Graph cases, changing
+The resolver scans 512 entries per tile. Its prefix scratch needs 2048 bytes;
+when this does not fit next to the LRU and hash, the existing stream-owned
+workspace keeps the same hot-buffer capacity. Compare random and sequential
+selections separately: contiguous input alone can hide scattered probe costs.
+
+The native lane includes the QSA 4 x 2051 / 8256-slot shape and model-sized TopK2048/2176,query6 Graph cases, changing
 inputs with duplicates/holes/resident pages, permuted state rows and a near64KiB
 LDS boundary. The CPU body model uses actual block threads and barriers; it is
 still not evidence for HIP memory coherence or Graph execution.

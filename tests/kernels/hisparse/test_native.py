@@ -254,6 +254,7 @@ def test_resolve_state_and_compact_reference(native, name, width):
 @pytest.mark.parametrize('topk,hot_size,queries,mixed', [
     (2048, 14336, 6, False), (2048, 14336, 6, True),
     (2176, 15232, 6, False), (2176, 15232, 6, True),
+    (2051, 8256, 4, False),  # Qwen4 QSA, MTP3, partial tiles in both scans
     (32, 32752, 2, False),
 ])
 def test_large_residency_changed_input_graph(native, topk, hot_size, queries, mixed):
