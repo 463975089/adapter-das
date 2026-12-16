@@ -115,6 +115,42 @@ def test_tiled_prefill_preserves_attention_and_selector_order(monkeypatch, lengt
 
 
 
+@pytest.mark.parametrize('exhausted', [False, True])
+def test_prefill_retries_length_clamp_oom(monkeypatch, exhausted):
+    monkeypatch.setattr(kernel, '_supported_device', lambda _: True)
+    a = inputs(rows=4096, heads=4, width=128)
+    lengths = a['topk_length']
+    lengths[::2], lengths[1::2] = -1, 129
+    original = lengths.clone()
+    clamp = torch.Tensor.clamp
+    attempts, writes = [], []
+
+    def inject_oom(tensor, *args, **kwargs):
+        if tensor.dtype == torch.int32 and tensor.ndim == 1:
+            attempts.append(len(tensor))
+            if exhausted or len(tensor) == 4096:
+                raise torch.OutOfMemoryError('length clamp')
+        return clamp(tensor, *args, **kwargs)
+
+    def provider(q, kv, selectors, scale, dim, sink, valid):
+        writes.append(len(q))
+        assert valid[::2].eq(0).all() and valid[1::2].eq(128).all()
+        return q, None, None
+
+    monkeypatch.setattr(torch.Tensor, 'clamp', inject_oom)
+    if exhausted:
+        with pytest.raises(torch.OutOfMemoryError, match='length clamp'):
+            kernel.try_prefill(**a, provider=provider)
+        assert attempts == [4096, 2048, 1024, 512, 256, 128]
+        assert not writes and a['output'].eq(9).all()
+    else:
+        assert kernel.try_prefill(**a, provider=provider)
+        assert attempts == [4096, 2048, 2048]
+        assert writes == [2048, 2048]
+        assert torch.equal(a['output'], a['q'])
+    assert torch.equal(lengths, original)
+
+
 def test_prefill_retries_smaller_tiles_on_vendor_oom(monkeypatch):
     monkeypatch.setattr(kernel, '_supported_device', lambda q: True)
     monkeypatch.setattr(kernel, '_MIN_RETRY_TILE_ROWS', 2)
@@ -602,8 +638,20 @@ def native_provider():
 
 @pytest.mark.parametrize('rows', [257, 4096])
 @torch.inference_mode()
-def test_native_prefill_output_lifetime_and_inverse_rope(native_provider, monkeypatch, rows):
+def test_native_prefill_output_lifetime_and_inverse_rope(
+    native_provider, monkeypatch, rows, record_property,
+):
     from contextlib import nullcontext
+    from importlib.metadata import PackageNotFoundError, version
+
+    # Identify the acceptance image independently of the production check
+    # (module exports and flash_mla.version). A broken check must fail here.
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(':')[0]
+    try:
+        wheel = version('flash-mla')
+    except PackageNotFoundError:
+        wheel = None
+    target = arch == 'gfx938' and wheel == '1.2.0+dtk2610.torch2130.2611261254.g07ceff'
 
     a = inputs(rows=rows, heads=64, width=640, kv_rows=700, device='cuda')
     angles = torch.randn(rows, 32, device='cuda')
@@ -617,7 +665,12 @@ def test_native_prefill_output_lifetime_and_inverse_rope(native_provider, monkey
         assert swap == enabled
         with kernel.zero_copy_output_scope(out) if swap else nullcontext():
             assert kernel.try_prefill(**dict(a, output=out), provider=native_provider)
-        assert (out.data_ptr() != ptr) == (enabled and kernel._verified_output_provider(native_provider, a['q']))
+        changed = out.data_ptr() != ptr
+        record_property('zero_copy_on' if enabled else 'zero_copy_off', changed)
+        if not enabled:
+            assert not changed, 'disabled zero-copy replaced the output storage'
+        elif target:
+            assert changed, f'{arch} {wheel}: expected storage transfer for {rows} rows'
         # Exercise the in-place consumer without importing a serving framework.
         tail = out[..., -64:]
         even, odd = tail[..., ::2].float(), tail[..., 1::2].float()
@@ -634,6 +687,24 @@ def test_native_prefill_output_lifetime_and_inverse_rope(native_provider, monkey
     torch.testing.assert_close(second, run(False), rtol=0, atol=0)
     a['kv'].neg_()
     torch.testing.assert_close(first, run(False), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_native_unverified_build_keeps_output_storage(native_provider, monkeypatch):
+    from types import SimpleNamespace
+    import flash_mla
+
+    monkeypatch.setattr(flash_mla, 'version', SimpleNamespace(dtk='2610', git_hash='unverified'), raising=False)
+    monkeypatch.setenv('HCU_MLA_PREFILL_ZERO_COPY', '1')
+    a = inputs(rows=257, heads=64, width=640, kv_rows=700, device='cuda')
+    out = a['output']
+    ptr = out.data_ptr()
+    with kernel.zero_copy_output_scope(out):
+        assert kernel.try_prefill(**a, provider=native_provider)
+    assert out.data_ptr() == ptr
+    expected = torch.empty_like(out)
+    assert kernel.try_prefill(**dict(a, output=expected), provider=native_provider)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('rows,heads,kv_rows', [(1,4,7), (17,8,129), (64,16,257), (129,4,1023), (3,64,129), (1,128,129)])

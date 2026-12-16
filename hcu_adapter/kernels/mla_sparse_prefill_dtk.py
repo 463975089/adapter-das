@@ -209,12 +209,11 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
     while start < q.shape[0]:
         end = min(start + tile_rows, q.shape[0])
         rows = slice(start, end)
-        # A width-128 native selector can read past this row when given
-        # a larger length, even after the indices have been masked.
-        lengths = None if topk_length is None else topk_length[rows].clamp(0, dense.shape[-1])
-        # The vendor ABI allocates an output. Smaller independent Q tiles
-        # allow a retry without changing the batch or writing any other row.
+        # Retry all per-tile allocations without advancing past a failed row.
         try:
+            # A width-128 native selector can read past this row when given
+            # a larger length, even after the indices have been masked.
+            lengths = None if topk_length is None else topk_length[rows].clamp(0, dense.shape[-1])
             # Keep the fallback index across tiles, including provider OOM retries.
             if (lengths is not None and columns is None
                     and not _can_fuse_prefill_mask(q, dense[rows], lengths, provider)):
