@@ -39,7 +39,8 @@ def mock_streams(monkeypatch, calls):
 
 @pytest.mark.parametrize("use_q_rope", [False, True])
 @pytest.mark.parametrize("use_pynccl", [False, True])
-def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl):
+@pytest.mark.parametrize("case", ["live", "empty", "decode", "training", "short_slots"])
+def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl, case):
     calls = []
     comm = mock_streams(monkeypatch, calls)
     # Platform discovery reads the arch even though this test uses CPU doubles.
@@ -51,6 +52,10 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
     layer = cls.__new__(cls)
     torch.nn.Module.__init__(layer)
     layer.use_pcp = True
+    layer.train(case == "training")
+    rows = 2 if case == "live" else 257
+    slots = rows * 8 - int(case == "short_slots")
+    q = SimpleNamespace(is_cuda=True, shape=(rows, 64, 512), dtype=torch.bfloat16)
     layer._initialize_q_rope = None
     layer._prepare_q_rope = (
         (lambda *args: lambda: calls.append("q_rope")) if use_q_rope else None
@@ -58,12 +63,13 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
     layer._pcp_kv_allgather_stream = lambda: comm
     layer.kv_mxfp8 = False
     layer.kv_cache_torch_dtype = torch.uint8
-    layer.n_local_heads = layer.padded_heads = 2
+    layer.n_local_heads = layer.padded_heads = 64 if rows == 257 else 2
     layer.rope_head_dim, layer.eps = 64, 1e-6
     layer.rotary_emb = SimpleNamespace(cos_sin_cache=object(), is_neox_style=False)
     swa = SimpleNamespace(
-        cache_slot_mapping=object(), cache_positions=object(), block_size=32,
-        slot_mapping=torch.arange(2), num_prefill_tokens=2, num_decode_tokens=0,
+        cache_slot_mapping=torch.arange(slots), cache_positions=torch.arange(slots), block_size=32,
+        slot_mapping=torch.arange(rows), num_prefill_tokens=2 if case == "live" else 0,
+        num_decode_tokens=int(case == "decode"),
     )
     metadata = {"swa": swa}
     cache = torch.zeros((2, 32, 584), dtype=torch.uint8)
@@ -71,11 +77,11 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
     source = SimpleNamespace(is_cuda=True, device="cuda",
                              record_stream=lambda stream: None)
     source.contiguous = lambda: source
-    source.shape = (2, 512)
+    source.shape = (rows, 512)
     gathered = SimpleNamespace(record_stream=lambda stream: calls.append(("record", stream.name)))
 
     def allocate(shape):
-        assert shape == (16, 512)
+        assert shape == (rows * 8, 512)
         return gathered
 
     source.new_empty = allocate
@@ -91,7 +97,7 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
 
     def native_prepare(self, states, qr, kv, scale, score, weights, pos, out):
         calls.append("wq_b")
-        self._fused_qnorm_rope_kv_insert(object(), kv, pos, metadata)
+        self._fused_qnorm_rope_kv_insert(q, kv, pos, metadata)
 
     def insert(rows, destination, slots, positions, *args):
         assert rows is gathered and destination is cache
@@ -115,10 +121,16 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
     monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
                         prepare_query, raising=False)
     layer._prepare_and_attn(None, None, source, None, None, None, None, None)
-    assert calls == [
+    expected = [
         ("comm", "wait", "compute"), ("enter", "comm"),
         "pynccl_allgather" if use_pynccl else "allgather",
         "wq_b", ("compute", "wait", "comm"), ("record", "compute"), "insert",
-        "q_rope" if use_q_rope else "query",
     ]
+    if case != "empty" or not use_q_rope:
+        expected.append("q_rope" if case == "live" and use_q_rope else "query")
+    assert calls == expected
+    if case == "empty":
+        output = torch.ones(rows, 1, 1)
+        layer.forward_mqa(q, source, None, output)
+        assert torch.count_nonzero(output).item() == 0
     assert pcp_fork._pending_pcp_kv.get() is None
