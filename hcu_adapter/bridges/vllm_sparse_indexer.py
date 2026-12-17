@@ -48,7 +48,7 @@ class _Publication:
 
 
 def selected_mode() -> str:
-    if op_disabled('vllm_sparse_indexer'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_sparse_indexer'):
         return 'stock'
     value, _ = hcu_env.resolve(MODE_VARIABLE)
     if value not in ('stock', 'native'):

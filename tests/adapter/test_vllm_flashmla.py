@@ -510,6 +510,38 @@ def test_dense_flashmla_registration_is_arch_dtype_scoped(
     assert calls == ([cache_dtype] if registered else [])
 
 
+@pytest.mark.parametrize('arch,dtype,sparse,request_backend,expected', [
+    ('gfx936', 'auto', False, None, 'TRITON_MLA'),
+    ('gfx936', 'auto', False, 'FLASHMLA', 'TRITON_MLA'),
+    ('gfx938', 'fp8_e4m3', False, 'FLASHMLA', 'TRITON_MLA'),
+    ('gfx936', 'fp8_e5m2', False, 'FLASHMLA', 'FLASHMLA'),
+    ('gfx936', 'auto', True, None, None),
+    ('gfx936', 'auto', False, 'ROCM_AITER_MLA', 'ROCM_AITER_MLA'),
+])
+def test_master_off_dense_selection(monkeypatch, arch, dtype, sparse, request_backend, expected):
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    calls = []
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', '0')
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=arch))
+    monkeypatch.setattr(dense, 'register_backend', calls.append)
+    monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: False)
+    monkeypatch.setattr(RocmPlatform, 'get_attn_backend_cls', classmethod(lambda cls, backend, *_: backend))
+    config = SimpleNamespace(use_mla=True, use_sparse=sparse, kv_cache_dtype=dtype)
+    platform = host._hcu_platform_class()
+    selected = request_backend and AttentionBackendEnum[request_backend]
+    assert platform.get_attn_backend_cls(selected, config) is (expected and AttentionBackendEnum[expected])
+    assert calls == ([dtype] if dtype == 'fp8_e5m2' else [])
+    if request_backend == 'FLASHMLA' and dtype != 'fp8_e5m2':
+        monkeypatch.setattr(AttentionBackendEnum, 'is_overridden', lambda self: True)
+        assert platform.get_attn_backend_cls(selected, config) is selected
+        assert not calls
+
+
 def test_dense_e4m3_flashmla_native_query_and_cache_contract(
     monkeypatch, make_dense_flashmla_impl,
 ):
