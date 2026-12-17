@@ -256,6 +256,27 @@ def test_eager_y_scratch_resize_is_thread_safe_and_monotonic():
     assert runtime._eager_scratch[key].shape == (512, 16)
 
 
+def test_eager_growth_releases_idle_buffer_before_replacement(monkeypatch):
+    import weakref
+    from hcu_adapter.kernels import mhc_mega
+
+    runtime = MhcMegaRuntime(None, None)
+    stream = SimpleNamespace(cuda_stream=7)
+    # Model a tight allocator with room for either allocation, but not both.
+    monkeypatch.setattr(mhc_mega, '_EAGER_Y_BYTES_PER_DEVICE', 128)
+    old = weakref.ref(runtime._eager_y_scratch(torch.empty(7, 4, 4), stream))
+    assert old() is not None
+
+    def allocate(shape):
+        if old() is not None:
+            raise MemoryError('idle buffer still held during growth')
+        return torch.empty(shape)
+
+    residual = SimpleNamespace(device=torch.device('cpu'), dtype=torch.float32,
+                               shape=(8, 4, 4), new_empty=allocate)
+    assert runtime._eager_y_scratch(residual, stream).nbytes == 128
+
+
 def test_eager_retained_bytes_across_streams_and_oversized_request(monkeypatch):
     from hcu_adapter.kernels import mhc_mega
 

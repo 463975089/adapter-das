@@ -152,12 +152,14 @@ class MhcMegaRuntime:
             with self._eager_lock:
                 buffer = self._eager_scratch.get(key)
                 if buffer is None or buffer.shape[0] < tokens:
-                    buffer = residual.new_empty((tokens, hidden))
-                    self._scratch_allocations += 1
-                    # Only growth needs accounting. Drop older streams first;
-                    # in-flight users hold references and allocation is stream-local.
+                    # Drop both references before growing on this stream. An idle
+                    # allocation can then be reused without overlapping its replacement.
+                    # Concurrent users keep their own references; graph buffers live separately.
                     cache = self._eager_scratch
                     cache.pop(key, None)
+                    del buffer
+                    buffer = residual.new_empty((tokens, hidden))
+                    self._scratch_allocations += 1
                     if buffer.nbytes <= _EAGER_Y_BYTES_PER_DEVICE:
                         retained = sum(buf.nbytes for k, buf in cache.items()
                                        if k[0] == residual.device)
