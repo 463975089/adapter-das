@@ -8,7 +8,7 @@ from hcu_adapter.kernels.fp4_staging_triton import (
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and supports_staging_device('cuda')),
-    reason='FP4 staging requires HIP gfx938 with 64 CUs',
+    reason='FP4 staging requires HIP gfx938 with 64 or 72 CUs',
 )
 
 
