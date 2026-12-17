@@ -884,6 +884,19 @@ def vllm_custom_ops_allowed() -> bool:
     raise ValueError(f"{name} must be a boolean value, got {raw!r}")
 
 
+def vllm_sparse_indexer_mode() -> str:
+    """Effective C4 OOT selection shared by registration and FP4 admission."""
+    from .kill_switch import op_disabled
+
+    if not vllm_custom_ops_allowed() or op_disabled("vllm_sparse_indexer"):
+        return "stock"
+    name = "HCU_VLLM_SPARSE_INDEXER_IMPL"
+    value, _ = resolve(name, host="vllm")
+    if value not in ("stock", "native"):
+        raise ValueError(f"{name} must be stock or native")
+    return value
+
+
 def resolve(name, *, host=None, evaluate_auto=True):
     """-> (value, source) where source in {'explicit','auto','default'}.
 

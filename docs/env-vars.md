@@ -35,7 +35,11 @@ vLLM候选 API、availability/selection、required+kill 与 registration/pass �
 修改后必须重启全部进程；该变量与 DAS Plugin 共享，按进程环境读取，不写回配置。
 
 关闭时保留 Core 的 FP8/INT8 输入量化、Triton scaled-MM、mHC（含 mega、
-delayed fusion）、稀疏 indexer、PCP RoPE 及 V4.1 FlashMLA prefill/decode 原路径。
+delayed fusion）、可选的 C4 OOT indexer、PCP RoPE 及 V4.1 FlashMLA prefill/decode 原路径。
+此时即使设置 `HCU_VLLM_SPARSE_INDEXER_IMPL=native`，C4 OOT 也按 `stock` 处理，
+不占用 V4.1 MXFP4 的注册键。配套 Plugin 仍会检查 FP4 读写实现和实际注册方。
+DeepSeek V4 的 TP8/DP8 专用 C4 兼容路径单独判定，排查时可用
+`HCU_DISABLE_OPS=vllm_sparse_indexer` 一并禁用。
 支持的自动 dense MLA 和受管 dense FLASHMLA 回到 Triton MLA。不要用此开关
 替换 E5M2 缓存、稀疏 MLA 后端、第三方注册、显式 MoE 后端或必要的 FP8 兼容层。
 退出优化不保证 Core 对所有架构或模型都有可运行实现；仍需在目标卡验收。
