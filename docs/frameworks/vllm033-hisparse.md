@@ -243,9 +243,13 @@ when this does not fit next to the LRU and hash, the existing stream-owned
 workspace keeps the same hot-buffer capacity. Compare random and sequential
 selections separately: contiguous input alone can hide scattered probe costs.
 
-The native lane includes the QSA 4 x 2051 / 8256-slot shape and model-sized TopK2048/2176,query6 Graph cases, changing
-inputs with duplicates/holes/resident pages, permuted state rows and a near64KiB
-LDS boundary. The CPU body model uses actual block threads and barriers; it is
+The native lane replays changed inputs for QSA (4 × 2051, 8256 slots) and
+six-query TopK 2048/2176, including duplicates, holes, resident pages and
+permuted state rows. On 64 KiB LDS, the scan fits exactly at 7154 slots with
+a local hash (4 × 1536) or 31734 slots with a global hash (4 × 2051). Adding
+one slot in either case moves only the scan to global workspace. Both sides
+of each boundary are checked against the same CPU reference on every replay.
+The CPU body model uses actual block threads and barriers; it is
 still not evidence for HIP memory coherence or Graph execution.
 
 `tests/bench/bench_hisparse_residency.py` records warmed CUDA-event measurements.
