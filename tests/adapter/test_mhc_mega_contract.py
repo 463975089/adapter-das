@@ -295,3 +295,35 @@ def test_eager_retained_bytes_across_streams_and_oversized_request(monkeypatch):
     assert runtime._eager_y_scratch(residual, second).shape == (9, 8)
     assert not runtime._eager_scratch
     assert runtime._y_scratch(residual, first) is pinned
+
+
+def test_alternating_full_streams_measure_retention_and_reallocation_separately():
+    from hcu_adapter.kernels import mhc_mega
+
+    runtime = MhcMegaRuntime(None, None)
+    streams = [SimpleNamespace(cuda_stream=i) for i in range(2)]
+    # Meta tensors model logical bytes only, not the device allocator peak.
+    full = torch.empty((32768, 4, 5120), dtype=torch.bfloat16, device='meta')
+    budget = mhc_mega._EAGER_Y_BYTES_PER_DEVICE
+    overlap = []
+
+    def retained():
+        return sum(t.nbytes for t in runtime._eager_scratch.values())
+
+    def allocate(shape):
+        buf = full.new_empty(shape)
+        overlap.append(retained() + buf.nbytes)
+        return buf
+
+    residual = SimpleNamespace(device=full.device, dtype=full.dtype, shape=full.shape,
+                               new_empty=allocate)
+    pinned = runtime._y_scratch(full[:1], streams[0])
+    for stream in streams * 2:
+        runtime._eager_y_scratch(residual, stream)
+        assert retained() == budget
+        assert runtime._eager_y_scratch(full[:16], stream).shape == (16, 5120)
+        assert runtime._y_scratch(full[:1], streams[0]) is pinned
+    # At most two full buffers during replacement. The captured allocation
+    # remains separate from eager eviction, and small calls reuse the large one.
+    assert max(overlap) <= 2 * budget
+    assert runtime.cache_stats()['scratch_allocations'] == 1 + 4
