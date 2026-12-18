@@ -40,7 +40,8 @@ delayed fusion）、可选的 C4 OOT indexer、PCP RoPE 及 V4.1 FlashMLA prefil
 不占用 V4.1 MXFP4 的注册键。配套 Plugin 仍会检查 FP4 读写实现和实际注册方。
 DeepSeek V4 的 TP8/DP8 专用 C4 兼容路径单独判定，排查时可用
 `HCU_DISABLE_OPS=vllm_sparse_indexer` 一并禁用。
-支持的自动 dense MLA 和受管 dense FLASHMLA 回到 Triton MLA。不要用此开关
+支持的自动 dense MLA 和受管 dense FLASHMLA 回到 Triton MLA。
+此时 W8A8 的前缀投影仍保留浮点输入，由投影层按自身的缩放因子量化。不要用此开关
 替换 E5M2 缓存、稀疏 MLA 后端、第三方注册、显式 MoE 后端或必要的 FP8 兼容层。
 退出优化不保证 Core 对所有架构或模型都有可运行实现；仍需在目标卡验收。
 
