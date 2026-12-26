@@ -168,7 +168,9 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
                   empty_answers=empty, repeated_tail=repeated, results=items)
     if expected_generation is not None:
         result["generation"] = _generation(root, expected_generation)
-        budget = expected_generation.get("thinking_token_budget", -1)
+        # The expected settings can be a subset. Enforce the recorded request
+        # limit even when the caller only checks other generation settings.
+        budget = result["generation"].get("thinking_token_budget", -1)
         if budget >= 0:
             for item in items:
                 task = item["task_id"]

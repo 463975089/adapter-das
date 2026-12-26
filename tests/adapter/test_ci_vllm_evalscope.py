@@ -209,6 +209,15 @@ def test_reject_invalid_or_exceeded_thinking_budget(tmp_path, budget):
         inspect_run(tmp_path, "/models/model", expected_generation=expected)
 
 
+def test_partial_expected_settings_cannot_hide_budget_overrun(tmp_path):
+    make_run(tmp_path)
+    (tmp_path / "configs").mkdir()
+    config = {"max_tokens": 16, "extra_body": {"thinking_token_budget": 1}}
+    (tmp_path / "configs/task_config.yaml").write_text(json.dumps({"generation_config": config}))
+    with pytest.raises(ValueError, match="exceeds thinking_token_budget"):
+        inspect_run(tmp_path, "/models/model", expected_generation={"max_tokens": 16})
+
+
 def test_missing_usage_cannot_prove_zero_budget(tmp_path):
     make_run(tmp_path)
     path = next(tmp_path.glob("predictions/*/*.jsonl"))

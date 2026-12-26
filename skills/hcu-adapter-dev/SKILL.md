@@ -17,7 +17,8 @@ Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、�
 
 思考耗尽输出空间时保留原轮。在 EvalScope 的 `extra_body` 单独设置官方
 `thinking_token_budget`，在 `--expected-generation` 顶层核对同一整数。
-不能把它放入 `chat_template_kwargs`。按题分别检查思考内容、计量、正文、
+不能把它放入 `chat_template_kwargs`。即使只对照部分生成参数，也要按实际记录
+的预算检查每题的思考用量。按题分别检查思考内容、计量、正文、
 停止原因和执行正确性。限制思考后仍要验证输出格式，不以预算合规替代精度。
 
 数值回归先跑默认 `ci/vllm_extended.sh vllm-numerics`，保留退出码和原始
