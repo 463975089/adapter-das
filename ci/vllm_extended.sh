@@ -6,6 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${HCU_GPU_IDS:?explicit reservation required}" "${OUTPUT_DIR:?fresh run directory required}"
 case "$1" in
+  vllm-pp-mtp-bf16|vllm-pp-mtp-fp8) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]] ;;
   parallel|vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
   vllm-readiness|vllm-observe|vllm-numerics) [[ "$HCU_GPU_IDS" != *,* ]] ;;
   *) exit 2 ;;
@@ -33,6 +34,18 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1
 export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter
 rc=0
 case "$1" in
+  vllm-pp-mtp-bf16|vllm-pp-mtp-fp8)
+    unset VLLM_PLUGINS
+    export HCU_ADAPTER_HOST=none
+    options=()
+    if [[ -n "${HCU_VLLM_MODEL_ROOT:-}" ]]; then
+      options+=(--model-root "$HCU_VLLM_MODEL_ROOT")
+    fi
+    python3 -m tools.vllm_model_suite --manifest tests/manifests/vllm_pp_mtp_v036.json \
+      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs "${options[@]}" \
+      "q36-${1##*-}-pp2-tp2-ep-mtp3"
+    exit 0
+    ;;
   vllm-mooncake)
     unset HCU_ADAPTER_HOST VLLM_PLUGINS
     python3 -m tools.vllm_mooncake_ci --out "$OUTPUT_DIR" --devices "$HCU_GPU_IDS" \

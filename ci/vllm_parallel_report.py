@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared evidence contract for the two-device vLLM workflow and notification."""
+"""Validate the two-device L2 and manual four-device MTP reports."""
 
 import json
 from pathlib import Path
@@ -41,4 +41,58 @@ def validate(report):
         report["verdict"] = "FAIL"
         report["failed_checks"] = failed
         report["items"].update(dict.fromkeys(failed, "FAIL"))
+    return report
+
+
+def validate_pp_mtp(report, root, suite):
+    """Bind a paired L2 result to the requested weight format and both runs."""
+    precision = suite.rsplit("-", 1)[-1]
+    mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
+    checks = (*GATES, "MTP", "G5-graph")
+    problems = []
+    try:
+        if (report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
+                or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
+            problems.append("paired gates")
+        identities, services = set(), set()
+        for mode in ("eager", "default"):
+            run = json.loads((root / mid / mode / "result.json").read_text(encoding="utf-8"))
+            command = run["command"]
+            devices = tuple(run["devices"])
+            identity = (run["model_path"], run["model_config_sha256"], devices)
+            identities.add(identity)
+            services.add(run["served_model_name"])
+            if (not isinstance(command, list) or len(devices) != 4 or len(set(devices)) != 4
+                    or not all(identity) or not run["served_model_name"]
+                    or ("--enforce-eager" in command) != (mode == "eager")
+                    or (mode == "default" and "--cudagraph-metrics" not in command)):
+                problems.append(f"{mode} launch evidence")
+            if (run["id"] != mid or run["verdict"] != "PASS" or run["workers"] != 4
+                    or run["tp"] != 2 or run["enable_expert_parallel"] is not True
+                    or run["fp8_weights"] is not (precision == "fp8")
+                    or run["runtime"]["dtype"] != "bfloat16"
+                    or any(run["gates"][key] != "PASS" for key in (*GATES, "MTP"))):
+                problems.append(f"{mode} configuration or gates")
+            spec = run["speculation"]
+            positions = spec["accepted_by_position"]
+            counts = (spec["drafts"], spec["draft_tokens"], spec["accepted_tokens"], *positions)
+            if (any(type(x) is not int for x in counts)
+                    or spec["pp_ranks"] != [0, 1] or spec["draft_tokens"] != 3 * spec["drafts"]
+                    or not 0 < spec["accepted_tokens"] <= spec["draft_tokens"]
+                    or len(positions) != 3 or sum(positions) != spec["accepted_tokens"]
+                    or not all(0 <= n <= spec["drafts"] for n in positions)):
+                problems.append(f"{mode} MTP3")
+            if mode == "default":
+                dispatches = run["graphs"]["dispatches"]
+                if (run["gates"]["G5-graph"] != "PASS"
+                        or not all(type(dispatches[k]) is int and dispatches[k] > 0
+                                   for k in ("FULL", "PIECEWISE"))):
+                    problems.append("default graph dispatch")
+        if len(identities) != 1 or len(services) != 2:
+            problems.append("expected two launches with the same checkpoint and devices")
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        problems.append(f"incomplete evidence: {exc}")
+    if problems:
+        return {"verdict": "FAIL", "items": {mid: "FAIL"}, "failed_checks": {mid: problems},
+                "models": report.get("models", {}) if isinstance(report, dict) else {}}
     return report

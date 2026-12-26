@@ -259,14 +259,35 @@ CPU 回归验证控制器、HTTP 替身和进程生命周期。设备算子、�
 
 Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 router 预热仅凭 SM capability 和 CUTLASS 可导入就进入 CUDA-only JIT，而正常 GateLinear 前向已经要求 CUDA 后端。Adapter 在已核对的 v0.33 HCU 接口上修正该 kernel 的 `is_available()`，保留函数对象与已缓存别名；其他预热、通用 capability、共享 vendor cache 及 ROCm/Triton 前向不变。未知或已修复的 Core 接口保留原实现。这不是通过安装 quack 或关闭整个预热来跳过问题。
 
-## 可选的单卡与双卡验收
+## 可选的单卡、双卡和四卡验收
 
 在 `HCU MR CI (K8s)` 选择 workflow_dispatch 的对应 lane，可指定 PR 编号。
 由公共 build 生成配套 wheel，验证任务按 build 输出的提交和 Git 树检出，
 复用 vLLM 安装流程核验包来源及版本互锁。仅跑 vLLM 时无需解析 SGLang tag。
 双卡通信在四卡池显式使用 0,1，模型就绪、小模型观察和数值对照各申请单卡。
 PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
-这些 PR 扩展任务也纳入 Nightly，常规 PR 标签和 SGLang 保持原有测试范围。
+单卡与双卡扩展任务也纳入 Nightly。以下四卡任务仅在手动选择时运行，常规 PR 标签和 SGLang 保持原有测试范围。
+
+### 四卡 PP2 + TP2 + EP + MTP3
+
+在 Actions 的 `HCU MR CI (K8s)` 选择 `Run workflow`，选定包含此工作流的分支，
+按需填写 PR 编号，再将 `lane` 设为下表中的一项。一次只测一种权重。
+
+| lane | 模型根目录下的子目录 | 权重限制 |
+|---|---|---|
+| `vllm-pp-mtp-bf16` | `Qwen3.6-35B-A3B` | gfx936、gfx938 可用 |
+| `vllm-pp-mtp-fp8` | `Qwen3.6-35B-A3B-Channel-fp8` | 仅 gfx938。L2 检查权重元数据和分片头，发现 FP8 时逐卡检查实际架构，混合卡型或 gfx936 在启动前失败 |
+
+默认沿用 L2 的 `/public/opendas/DL_DATA/llm-models`。如果两个子目录实际挂载在
+`/models`，将 Actions 仓库变量 `HCU_VLLM_MODEL_ROOT` 设为 `/models` 即可。
+工作流在四卡池预留 0–3，复用 `tests/manifests/vllm_pp_mtp_v036.json`，
+用 `--compare-graphs` 顺序执行 eager 和默认图模式。两次启动均要求 G1–G4、两个 PP
+阶段和预热后 G2–G4 窗口内的 MTP3 草稿、接受总数与逐位置增量通过。
+G5 要求默认图模式实际分派 FULL 和 PIECEWISE，并核对两次短输入响应。
+在任务附件的 `workflow-summary.json` 和对应模型的 `eager/result.json`、
+`default/result.json` 查看结果。这是 L2 冒烟测试，HumanEval 32 题精度需独立验收。
+
+### 本机复测
 
 也可在已准备好 vLLM、DTK、Adapter 和 native wheel 的环境执行脚本。使用调度器
 实际预留的物理卡号，输出目录必须是新目录。执行前检查设备，禁止自动换卡。
@@ -287,6 +308,9 @@ HCU_GPU_IDS=0 OUTPUT_DIR=results/numeric-1 bash ci/vllm_extended.sh vllm-numeric
 HCU_GPU_IDS=0 OUTPUT_DIR=results/base bash ci/vllm_extended.sh vllm-observe
 HCU_GPU_IDS=0 HCU_VLLM_BASELINE=results/base OUTPUT_DIR=results/candidate \
   bash ci/vllm_extended.sh vllm-observe
+HCU_GPU_IDS=0,1,2,3 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/pp-bf16 bash ci/vllm_extended.sh vllm-pp-mtp-bf16
+# 仅在四卡均为 gfx938 时执行
+HCU_GPU_IDS=0,1,2,3 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/pp-fp8 bash ci/vllm_extended.sh vllm-pp-mtp-fp8
 ```
 
 ### 真实权重的精度与算子对照

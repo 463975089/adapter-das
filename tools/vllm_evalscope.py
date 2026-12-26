@@ -197,7 +197,7 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1)
 
 
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
-                     expected_decode_engines=None, expected_model=None):
+                     expected_decode_engines=None, expected_model=None, rdma_rx_counters=None):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -211,6 +211,8 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         type(expected_decode_engines) is not int or expected_decode_engines < 1
     ):
         raise ValueError("expected_decode_engines must be a positive integer")
+    if rdma_rx_counters is not None and expected_decode_engines is None:
+        raise ValueError("RDMA RX counters require expected_decode_engines")
     p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
     delta = probe.transfer_deltas(
         dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1),
@@ -226,6 +228,10 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         raise ValueError("Expected positive producer transfer bytes")
     if draft_width is not None:
         delta["speculative"] = probe.speculative_deltas(d0, d1, draft_width)
+    if rdma_rx_counters is not None:
+        start, end = map(probe.read_rdma_bytes, rdma_rx_counters)
+        delta["rdma"] = dict(side="decode", counter="port_rcv_data", scope="port-wide",
+                             counter_bytes=probe.rdma_delta_bytes(start, end, delta))
     return delta
 
 
@@ -253,6 +259,9 @@ def main():
     parser.add_argument("--expected-decode-engines", type=int,
                         help="Require idle, labeled snapshots for --model with exactly this "
                              "many decode engines (e.g. 8 for DP8)")
+    parser.add_argument("--rdma-rx-counters", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="Raw port_rcv_data snapshots from the same decode HCA port. "
+                             "Port-wide traffic includes unrelated requests.")
     parser.add_argument("--draft-width", type=int,
                         help="Verify the observed decode draft width from metrics")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
@@ -275,6 +284,8 @@ def main():
         not has_metrics or args.expected_decode_engines < 1
     ):
         parser.error("--expected-decode-engines requires a positive integer and a metrics window")
+    if args.rdma_rx_counters and (not args.mooncake_metrics or args.expected_decode_engines is None):
+        parser.error("--rdma-rx-counters requires --mooncake-metrics and --expected-decode-engines")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
@@ -284,6 +295,7 @@ def main():
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
             expected_model=args.model if args.expected_decode_engines is not None else None,
+            rdma_rx_counters=args.rdma_rx_counters,
         )
     elif args.speculative_metrics:
         result["speculative"] = inspect_speculative(

@@ -97,6 +97,39 @@ def test_pd_refuses_to_start_on_busy_endpoint(monkeypatch, counters):
         probe.main()
 
 
+@pytest.mark.parametrize("start, end, error, posts", [
+    (7, 7, "Expected 8 decode engines, observed 7", 0),
+    (8, 7, "engine set changed", 1),
+    (8, 8, None, 2),
+])
+def test_pd_cli_checks_decode_ranks_before_and_after(monkeypatch, counters, start, end, error, posts):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--direct-decode-reference",
+                        "--expected-decode-engines", "8", "--rdma-device", "shca_0"])
+    monkeypatch.setattr(probe.secrets, "randbelow", lambda _: 0)
+    raw = iter(["10\n", "266\n"])  # 256 units cover exactly 1024 bytes.
+    monkeypatch.setattr(probe.Path, "read_text", lambda _: next(raw))
+    snapshots = []
+    for pair, size in zip(counters, (start, end)):
+        snapshots.append(_scrape(pair["prefill"]))
+        snapshots.append("".join(_scrape(pair["decode"] if idx == 0 else counters[0]["decode"], idx)
+                                 for idx in range(size)))
+    calls = []
+
+    def request(url, data=None):
+        if data is None:
+            return snapshots.pop(0)
+        calls.append(url)
+        return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "10000"}}]})
+
+    monkeypatch.setattr(probe, "request", request)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            probe.main()
+    else:
+        probe.main()
+    assert len(calls) == posts
+
+
 @pytest.mark.parametrize("options, ports, limit", [
     (["--reference", "8003"], [8003, 8002], 32),
     (["--direct-decode-reference", "--max-tokens", "512"], [8002, 8001], 512),
@@ -125,13 +158,14 @@ def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options,
     assert calls == [(f"http://127.0.0.1:{port}/v1/chat/completions", limit) for port in ports]
 
 
+@pytest.mark.parametrize("option", ["--max-tokens", "--expected-decode-engines"])
 @pytest.mark.parametrize("limit", ["0", "-1", "1.5"])
-def test_probe_invalid_max_tokens(monkeypatch, capsys, limit):
-    monkeypatch.setattr(sys, "argv", PROBE + ["--reference", "8003", "--max-tokens", limit])
+def test_probe_invalid_limit(monkeypatch, capsys, option, limit):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--reference", "8003", option, limit])
     with pytest.raises(SystemExit) as exc:
         probe.main()
     assert exc.value.code == 2
-    assert "--max-tokens" in capsys.readouterr().err
+    assert option in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("content", [None, "", "  ", [], [{"type": "text", "text": " "}],
@@ -183,6 +217,14 @@ def test_hca_direction_and_units(monkeypatch):
     assert probe.rdma_bytes("mlx5_6", "prefill", 1) == 52
     with pytest.raises(ValueError):
         probe.rdma_bytes("../other", "decode", 1)
+
+
+def test_hca_must_cover_the_larger_transfer_counter(counters):
+    _, delta = counters
+    delta["decode"][probe.BYTES] = 1028
+    with pytest.raises(ValueError, match="no matching local RDMA traffic"):
+        probe.rdma_delta_bytes(20, 1044, delta)
+    assert probe.rdma_delta_bytes(20, 1048, delta) == 1028
 
 
 def test_direct_reference_never_reuses_proxy_or_prefill():

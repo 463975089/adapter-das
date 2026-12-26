@@ -686,13 +686,37 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
     from tools import vllm_mooncake_probe as probe
     from tools.vllm_evalscope import inspect_mooncake
 
+    paths = _dspark_window(tmp_path, fault)
+    options = dict(draft_width=5, transfers_per_task=8)
+    if fault == "unexposed":
+        # Both windows omit the same D engine while P still reports 256 transfers.
+        assert inspect_mooncake(paths, **options)["engines_checked"]["decode"] == 7
+        inspect_mooncake(paths, expected_decode_engines=7, **options)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            inspect_mooncake(paths, expected_decode_engines=8, **options)
+    else:
+        delta = inspect_mooncake(paths, expected_decode_engines=8, expected_model="ds,flash", **options)
+        with pytest.raises(ValueError, match="model_name"):
+            inspect_mooncake(paths, expected_decode_engines=8, expected_model="other", **options)
+        with pytest.raises(ValueError, match="Expected 7 decode engines, observed 8"):
+            inspect_mooncake(paths, expected_decode_engines=7, **options)
+        assert delta["engines_checked"] == {"prefill": 1, "decode": 8}
+        assert delta["prefill"][probe.TRANSFERS] == 256
+        assert delta["decode"][probe.EXTERNAL] == 100
+        assert delta["speculative"][probe.ACCEPTED] == 6
+
+
+def _dspark_window(tmp_path, fault=None, model_name="ds,flash"):
+    from tools import vllm_mooncake_probe as probe
+
     # One P engine with eight workers and eight D engines, six of them idle.
     def snapshot(side, after):
         rows = []
         for engine in range(8 if side == "d" else 1):
             if engine == 7 and (fault == "unexposed" or (after and fault == "engine_gone")):
                 continue
-            model = "other" if engine == 7 and after and fault == "model_changed" else "ds,flash"
+            model = "other" if engine == 7 and after and fault == "model_changed" else model_name
             idx = 8 if fault == "wrong_id" and engine == 7 else engine
             labels = [f'model_name="{model}"', f'engine="{idx}"']
             tags = ",".join(reversed(labels) if after else labels)
@@ -730,25 +754,63 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
         dest.write_text("\n".join(rows))
         return dest
 
-    paths = [snapshot(side, after) for side in ("p", "d") for after in (False, True)]
-    options = dict(draft_width=5, transfers_per_task=8)
-    if fault == "unexposed":
-        # Both windows omit the same D engine while P still reports 256 transfers.
-        assert inspect_mooncake(paths, **options)["engines_checked"]["decode"] == 7
-        inspect_mooncake(paths, expected_decode_engines=7, **options)
-    if error:
-        with pytest.raises(ValueError, match=error):
-            inspect_mooncake(paths, expected_decode_engines=8, **options)
-    else:
-        delta = inspect_mooncake(paths, expected_decode_engines=8, expected_model="ds,flash", **options)
-        with pytest.raises(ValueError, match="model_name"):
-            inspect_mooncake(paths, expected_decode_engines=8, expected_model="other", **options)
-        with pytest.raises(ValueError, match="Expected 7 decode engines, observed 8"):
-            inspect_mooncake(paths, expected_decode_engines=7, **options)
-        assert delta["engines_checked"] == {"prefill": 1, "decode": 8}
-        assert delta["prefill"][probe.TRANSFERS] == 256
-        assert delta["decode"][probe.EXTERNAL] == 100
-        assert delta["speculative"][probe.ACCEPTED] == 6
+    return [snapshot(side, after) for side in ("p", "d") for after in (False, True)]
+
+
+def test_mooncake_rdma_cli_checks_raw_port_delta(tmp_path, monkeypatch, capsys):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path)
+    paths = _dspark_window(tmp_path, model_name="/models/model")
+    start, end = tmp_path / "rx.before", tmp_path / "rx.after"
+    # The exact boundary must survive counter values above float precision.
+    baseline = 2**57 + 1
+    start.write_text(f"{baseline}\n")
+    end.write_text(f"{baseline + 12500}\n")
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model", "--mooncake-metrics", *map(str, paths),
+        "--transfers-per-task", "8", "--expected-decode-engines", "8",
+        "--rdma-rx-counters", str(start), str(end),
+    ])
+    # Correct transport evidence must not override a truncated answer.
+    with pytest.raises(SystemExit) as exc:
+        suite.main()
+    assert exc.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["truncated"] == ["HumanEval/0"]
+    assert result["mooncake"]["rdma"] == {
+        "counter": "port_rcv_data", "side": "decode", "scope": "port-wide", "counter_bytes": 50000,
+    }
+
+
+@pytest.mark.parametrize("start, end, error", [
+    ("10", "12509", "no matching"), ("10", "10", "no matching"), ("10", "9", "counter reset"),
+    ("-1", "12511", "integer"), ("0", "-1", "integer"), ("0", "12500.0", "integer"),
+    ("0", "12_500", "integer"), ("0", "12500\n1", "integer"), ("", "12500", "integer"),
+])
+def test_mooncake_rdma_rejects_bad_counters(tmp_path, start, end, error):
+    from tools.vllm_evalscope import inspect_mooncake
+
+    rx = [Mock(read_text=Mock(return_value=value)) for value in (start, end)]
+    with pytest.raises(ValueError, match=error):
+        inspect_mooncake(_dspark_window(tmp_path), transfers_per_task=8,
+                         expected_decode_engines=8, rdma_rx_counters=rx)
+
+
+@pytest.mark.parametrize("options", [
+    [], ["--mooncake-metrics", "p0", "p1", "d0", "d1"],
+    ["--speculative-metrics", "d0", "d1", "--draft-width", "3", "--expected-decode-engines", "8"],
+])
+def test_mooncake_rdma_requires_strict_pd_window(monkeypatch, capsys, options):
+    from tools.vllm_evalscope import main
+
+    monkeypatch.setattr("sys.argv", [
+        "check", "run", "--model", "model", *options, "--rdma-rx-counters", "r0", "r1",
+    ])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "--rdma-rx-counters" in capsys.readouterr().err
 
 
 def test_mooncake_expected_decode_engines_cli_requires_labels(tmp_path, monkeypatch):

@@ -22,6 +22,17 @@ Mooncake Store 的两引擎内存回读、双节点 RDMA KV 传输、SSD 卸载�
 模型套件中的 MTP 用例以实际 `--served-model-name` 取指标，预热结束后取基线，
 只统计 G2 至 G4 的差值，随后才运行采样和图探针。PP 与 TP 的多个 rank 共用
 一个引擎时，独立核对 PP rank 和每个草稿位置的接受数。
+在 HCU MR CI (K8s) 手动选择 `vllm-pp-mtp-bf16`，或仅在 gfx938 上选择
+`vllm-pp-mtp-fp8`。四卡清单为 `tests/manifests/vllm_pp_mtp_v036.json`，
+要求同权重、同设备的 eager 与默认图两次独立启动。默认图窗口中 FULL 和
+PIECEWISE 均要有实际调度。仅当挂载位置不同于 L2 默认值时设置 Actions
+变量 `HCU_VLLM_MODEL_ROOT`。不要为普通 PR 标签自动申请这两组机器。
+
+双机短探针和 EvalScope 都显式传 `--expected-decode-engines 8` 来检查 DP8。
+在 D 端窗口两头原样保存同一 HCA 端口的 `counters/port_rcv_data`，随
+`--mooncake-metrics` 传入 `--rdma-rx-counters RX_BEFORE RX_AFTER`。程序将每个
+计数单位换为 4 字节，核验增量至少覆盖传输量。端口总流量只能用来交叉
+核对，必须同时查本次服务的 Mooncake 成功次数、外部 KV 命中和错误计数。
 
 Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、没有调度表时，
 保留本轮缺证结论。在 Adapter 源码可导入的环境另开诊断服务，增加

@@ -157,10 +157,12 @@ def speculative_deltas(before, after, width):
     return change
 
 
-def validate(before, after, reference, answer, expected, *, require_idle=False, expected_model=None):
+def validate(before, after, reference, answer, expected, *, require_idle=False, expected_model=None,
+             expected_decode_engines=None):
     if reference != expected or answer != reference:
         raise ValueError(f"unexpected answer {reference=!r}, {answer=!r}")
-    return transfer_deltas(before, after, require_idle=require_idle, expected_model=expected_model)
+    return transfer_deltas(before, after, require_idle=require_idle, expected_model=expected_model,
+                           expected_decode_engines=expected_decode_engines)
 
 
 def transfer_deltas(before, after, *, expected_decode_engines=None, require_idle=False,
@@ -221,13 +223,29 @@ def endpoints(args):
     return urls
 
 
+def read_rdma_bytes(path):
+    """Read one sysfs port counter, live or saved. Each unit is four octets."""
+    raw = path.read_text().strip()
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError("expected one nonnegative integer RDMA counter")
+    return 4 * int(raw)
+
+
+def rdma_delta_bytes(start, end, deltas):
+    """Port-wide traffic must cover the transfer. It may include unrelated traffic."""
+    if end < start:
+        raise ValueError("RDMA counter reset")
+    if end - start < max(deltas[side][BYTES] for side in ("prefill", "decode")):
+        raise ValueError("no matching local RDMA traffic")
+    return end - start
+
+
 def rdma_bytes(device, side, port):
-    """Local HCA counters are in units of four octets, including other traffic."""
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", device) or port < 1:
         raise ValueError("invalid local RDMA device or port")
     counter = "port_rcv_data" if side == "decode" else "port_xmit_data"
     path = Path("/sys/class/infiniband", device, "ports", str(port), "counters", counter)
-    return 4 * int(path.read_text())
+    return read_rdma_bytes(path)
 
 
 def main():
@@ -243,6 +261,8 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=32,
                         help="generation limit for both reference and proxy (default: 32)")
     parser.add_argument("--draft-width", type=int, help="require this many proposed tokens per draft")
+    parser.add_argument("--expected-decode-engines", type=int,
+                        help="require exactly this many managed D engines in both snapshots")
     for name in ("prefill", "decode", "proxy", "reference"):
         if name != "reference":
             parser.add_argument("--" + name, type=int, required=True)
@@ -253,6 +273,8 @@ def main():
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be a positive integer")
+    if args.expected_decode_engines is not None and args.expected_decode_engines < 1:
+        parser.error("--expected-decode-engines must be a positive integer")
     if not isinstance(args.chat_template_kwargs, dict):
         parser.error("--chat-template-kwargs must be a JSON object")
     try:
@@ -296,7 +318,8 @@ def main():
     reference = expected if args.direct_decode_reference else chat("reference")
     before = snapshot()
     for side, values in before.items():
-        check_engines(values, values, side=side, require_idle=True, expected_model=args.model)
+        check_engines(values, values, side=side, require_idle=True, expected_model=args.model,
+                      expected_engines=args.expected_decode_engines if side == "decode" else None)
     if args.rdma_device:
         start = rdma_bytes(args.rdma_device, args.rdma_side, args.rdma_port)
     answer = chat("proxy")
@@ -305,18 +328,16 @@ def main():
         try:
             after = snapshot()
             deltas = validate(before, after, reference, answer, expected,
-                              require_idle=True, expected_model=args.model)
+                              require_idle=True, expected_model=args.model,
+                              expected_decode_engines=args.expected_decode_engines)
             if args.draft_width is not None:
                 deltas["speculative"] = speculative_deltas(
                     before["decode"], after["decode"], args.draft_width)
             if args.rdma_device:
                 end = rdma_bytes(args.rdma_device, args.rdma_side, args.rdma_port)
-                if end < start:
-                    raise ValueError("RDMA counter reset")
-                if end - start < max(deltas[side][BYTES] for side in ("prefill", "decode")):
-                    raise ValueError("no matching local RDMA traffic")
                 deltas["rdma"] = dict(device=args.rdma_device, port=args.rdma_port,
-                                      side=args.rdma_side, counter_bytes=end - start)
+                                      side=args.rdma_side,
+                                      counter_bytes=rdma_delta_bytes(start, end, deltas))
         except ValueError as error:
             if attempt == 30 or not str(error).startswith("no "):
                 raise

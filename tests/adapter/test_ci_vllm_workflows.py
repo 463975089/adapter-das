@@ -68,6 +68,94 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("vllm_parallel_models.json", parallel["run"])
         self.assertTrue(any("--devices 0 --out results/vllm-l2" in s.get("run", "") for s in job["steps"]))
 
+    def test_pp_mtp_only_on_explicit_four_device_dispatch(self):
+        pr = (ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8")
+        validation = (ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")
+        nightly = (ROOT / ".github/workflows/hcu-nightly-test.yml").read_text(encoding="utf-8")
+        manual = pr.split("  vllm-extended:")[1]
+        self.assertIn("github.event_name == 'workflow_dispatch' &&", manual)
+        self.assertNotIn("pull_request_target", manual)
+        self.assertNotIn("vllm-pp-mtp", nightly)
+        self.assertNotIn("vllm-pp-mtp", pr.split("  workflow_dispatch:")[0])
+        for lane in ("vllm-pp-mtp-bf16", "vllm-pp-mtp-fp8"):
+            self.assertIn(lane, pr.split("  workflow_dispatch:")[1].split("permissions:")[0])
+            self.assertIn(lane, manual)
+            self.assertIn(lane, validation)
+        for key, expected in (("runs-on", "hygon-bw1100-4card"), ("HIP_VISIBLE_DEVICES", "0,1,2,3"),
+                              ("CUDA_VISIBLE_DEVICES", "0,1,2,3")):
+            row = next(line for line in validation.splitlines() if line.strip().startswith(key + ":"))
+            self.assertIn("startsWith(inputs.suite, 'vllm-pp-mtp-')", row)
+            self.assertIn(expected, row)
+        self.assertIn("validate_pp_mtp(value, path.parent, suite)", validation)
+        self.assertIn("suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS'", validation)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_pp_mtp_controller_runs_one_manifest_case_on_reserved_devices(self):
+        stub = '''
+        python3() {
+          if [[ $2 == tools.hcu_ci_preflight ]]; then
+            [[ $3 == --devices && $4 == "$HCU_GPU_IDS" ]]
+            return
+          fi
+          [[ $HIP_VISIBLE_DEVICES == "$HCU_GPU_IDS" && $CUDA_VISIBLE_DEVICES == "$HCU_GPU_IDS" ]]
+          printf '%s\n' "$@"
+        }
+        source "$0" "$@"
+        '''
+        manifest = "tests/manifests/vllm_pp_mtp_v036.json"
+        ids = [m["id"] for m in json.loads((ROOT / manifest).read_text())["models"]]
+        for precision, root in (("bf16", ""), ("fp8", "/mounted models")):
+            with self.subTest(weights=precision), tempfile.TemporaryDirectory() as temp:
+                lane = "vllm-pp-mtp-" + precision
+                args = ["bash", "-c", stub, "ci/vllm_extended.sh", lane]
+                env = {**os.environ, "OUTPUT_DIR": (Path(temp) / "report").as_posix(),
+                       "HCU_VLLM_MODEL_ROOT": root, "HCU_GPU_IDS": "0,1"}
+                self.assertNotEqual(subprocess.run(args, cwd=ROOT, env=env, timeout=10).returncode, 0)
+                env["HCU_GPU_IDS"] = "2,3,6,7"
+                subprocess.run([*args, "--prepare"], cwd=ROOT, env=env, check=True, timeout=10)
+                run = subprocess.check_output([*args, "--run-prepared"], cwd=ROOT, env=env,
+                                              encoding="utf-8", timeout=10)
+                mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
+                self.assertIn(mid, ids)
+                self.assertEqual(run.splitlines(), [
+                    "-m", "tools.vllm_model_suite", "--manifest", manifest, "--devices", "2,3,6,7",
+                    "--out", env["OUTPUT_DIR"], "--compare-graphs", *(["--model-root", root] if root else []), mid,
+                ])
+
+    def test_pp_mtp_rejects_incomplete_and_mislabeled_evidence(self):
+        from ci.vllm_parallel_report import GATES, validate_pp_mtp
+
+        for precision in ("bf16", "fp8"):
+            with self.subTest(weights=precision), tempfile.TemporaryDirectory() as tmp:
+                root, lane = Path(tmp), "vllm-pp-mtp-" + precision
+                mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
+                gates = dict.fromkeys((*GATES, "MTP", "G5-graph"), "PASS")
+                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}}
+                case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=precision == "fp8",
+                            model_path="/models/q36", model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
+                            verdict="PASS", runtime={"dtype": "bfloat16"}, gates=gates,
+                            speculation=dict(pp_ranks=[0, 1], drafts=4, draft_tokens=12,
+                                             accepted_tokens=6, accepted_by_position=[3, 2, 1]),
+                            graphs={"dispatches": {"FULL": 4, "PIECEWISE": 2}})
+                for mode in ("eager", "default"):
+                    path = root / mid / mode / "result.json"
+                    path.parent.mkdir(parents=True)
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                    case["command"] = ["--enforce-eager" if mode == "eager" else "--cudagraph-metrics"]
+                    case["served_model_name"] = "ci-" + mode
+                    path.write_text(json.dumps(case))
+                self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
+                for faults in ({"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
+                               {"command": ["--enforce-eager"]}, {"served_model_name": "ci-eager"},
+                               {"model_config_sha256": "b" * 64}, {"devices": [1, 2, 3, 4]},
+                               {"speculation": dict(case["speculation"], accepted_by_position=[3, 2, True])},
+                               {"speculation": dict(case["speculation"], pp_ranks=[0])},
+                               {"speculation": dict(case["speculation"], draft_tokens=11)},
+                               {"graphs": {"dispatches": {"FULL": 0, "PIECEWISE": 2}}},
+                               {"gates": dict(gates, MTP="FAIL")}):
+                    path.write_text(json.dumps(dict(case, **faults)))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+
     @staticmethod
     def parallel_report():
         from ci import feishu_notify as notify

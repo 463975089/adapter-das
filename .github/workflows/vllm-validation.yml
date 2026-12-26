@@ -63,7 +63,7 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    runs-on: ${{ (inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    runs-on: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -72,8 +72,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ startsWith(inputs.suite, 'vllm-pp-mtp-') && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ startsWith(inputs.suite, 'vllm-pp-mtp-') && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -92,6 +92,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
+            vllm-pp-mtp-bf16|vllm-pp-mtp-fp8) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
             upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac
@@ -166,6 +167,7 @@ jobs:
         env:
           SUITE: ${{ inputs.suite }}
           HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
+          HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT }}
           HCU_MOONCAKE_MODEL: ${{ vars.HCU_MOONCAKE_MODEL }}
           HCU_MOONCAKE_DEVICE: ${{ vars.HCU_MOONCAKE_DEVICE }}
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
@@ -251,6 +253,9 @@ jobs:
           if suite == 'parallel':
               from ci.vllm_parallel_report import validate
               value = validate(value)
+          if suite.startswith('vllm-pp-mtp-'):
+              from ci.vllm_parallel_report import validate_pp_mtp
+              value = validate_pp_mtp(value, path.parent, suite)
           if suite == 'vllm-mooncake' and value.get('items') != {'pd': 'PASS', 'store': 'PASS'}:
               value['verdict'] = 'FAIL'
               value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
@@ -268,6 +273,8 @@ jobs:
               (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
           print('summary=' + json.dumps(value, separators=(',', ':')))
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
+          if suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed four-device PP/MTP evidence')
           PY
       - name: Upload validation evidence
         if: always() && (inputs.suite != 'upstream' || steps.upstream_results.outcome == 'success')
