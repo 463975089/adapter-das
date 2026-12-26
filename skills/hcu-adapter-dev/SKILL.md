@@ -222,6 +222,21 @@ Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再
 
 ### 复核 L1 和 L1.5
 
+- vLLM 0.36 的 `ci/vllm_host_lane.sh` 自动补两组原生契约。GLM 从安装包推导
+  `VLLM_TARGET_ROOT`（含 `vllm/` 的目录），也可显式指定对应的 Core 源码根目录。
+  它补跑 CPU 任务缺少上游源码时无法验证的 4 项。配置通过不能证明实际模型选择了该后端。
+  稀疏 MLA 在 gfx936 运行 6 项，gfx938 另测 2 项掩码写回。gfx928、gfx92a、gfx946
+  记录 MLA 不适用，不计通过。缺少包、原生写入不符、图回放失败、漏测或意外跳过均阻断。
+  每晚的 `observe` 仅观察原有宿主测试，两组新增契约失败仍返回非零。
+  每组在独立解释器运行，以下环境变量只用于原生测试隔离，不加入服务命令。
+
+```bash
+export VLLM_TARGET_ROOT="$(HCU_ADAPTER_HOST=none python3 -c 'import importlib.util,pathlib; print(pathlib.Path(importlib.util.find_spec("vllm").origin).resolve().parent.parent)')"
+env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS= python3 -m tools.vllm_lane --native tests/adapter/test_glm_flashmla_cpu.py
+env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS= python3 -m tools.vllm_lane --native tests/kernels/test_mla_sparse_decode.py
+```
+
+- 分片必须使用同一类卡。每片写入实际架构，`--summary` 直接读取分片记录，无需可见设备。
 - L1 安装 Adapter 后先检查 entry point，发现探针与带 Plugin 的服务环境隔离。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
 - L1 宿主测试使用独立环境，先安装 Core 和 Adapter，保留真实的 `hcu_adapter` 通用入口。运行 `test_vllm_commit_fatal_discovery.py` 前，`hcu_adapter.extensions` 应为空，测试会自己安装三个探针。已装 Plugin 的环境会额外发现业务入口，单独设置 `VLLM_PLUGINS` 无法移除包元数据。保留断言，在另一份装有 Plugin 的环境做集成和 L2 验证。
 - 单卡仍用 `bash ci/vllm_host_lane.sh 0`。分片时在同一提交、环境和卡型上给每片独占一张卡。以下示例使用两张 gfx938，卡号按实际分配调整。每轮新建共享目录，索引从 0 开始。全部结束后必须运行 `--summary` 核对当前完整清单。汇总拒绝空文件、缺片、重复或错位结果。检查 `incomplete` 的逐项原因，gfx936 专属测试另在对应机器补跑，保留每片日志。
