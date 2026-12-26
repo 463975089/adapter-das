@@ -223,6 +223,20 @@ Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再
 ### 复核 L1 和 L1.5
 
 - L1 安装 Adapter 后先检查 entry point，发现探针与带 Plugin 的服务环境隔离。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
+- L1 宿主测试使用独立环境，先安装 Core 和 Adapter，保留真实的 `hcu_adapter` 通用入口。运行 `test_vllm_commit_fatal_discovery.py` 前，`hcu_adapter.extensions` 应为空，测试会自己安装三个探针。已装 Plugin 的环境会额外发现业务入口，单独设置 `VLLM_PLUGINS` 无法移除包元数据。保留断言，在另一份装有 Plugin 的环境做集成和 L2 验证。
+- 单卡仍用 `bash ci/vllm_host_lane.sh 0`。分片时在同一提交、环境和卡型上给每片独占一张卡。以下示例使用两张 gfx938，卡号按实际分配调整。每轮新建共享目录，索引从 0 开始。全部结束后必须运行 `--summary` 核对当前完整清单。汇总拒绝空文件、缺片、重复或错位结果。检查 `incomplete` 的逐项原因，gfx936 专属测试另在对应机器补跑，保留每片日志。
+
+```bash
+export HCU_L1_SHARD_COUNT=2
+export HCU_L1_SHARD_DIR="$(mktemp -d)"
+HCU_L1_SHARD_INDEX=0 bash ci/vllm_host_lane.sh 0 >"$HCU_L1_SHARD_DIR/0.log" 2>&1 &
+first=$!
+HCU_L1_SHARD_INDEX=1 bash ci/vllm_host_lane.sh 1 >"$HCU_L1_SHARD_DIR/1.log" 2>&1 &
+second=$!
+wait "$first" || echo "第一片失败，请检查 0.log"
+wait "$second" || echo "第二片失败，请检查 1.log"
+bash ci/vllm_host_lane.sh --summary
+```
 - 在 gfx938 校验专家重放，先检查真实 ROCm 平台、Adapter DeepGEMM 桥和实际重放结果。不要伪造 NVIDIA capability，官方的 CUDA 工具链探针不能证明 HCU 后端可用。
 - L1.5 分别审查单卡、双卡报告中的 cases 和 results。0.36 当前单卡清单含 Step-5 CSA，共 22 组 233 次执行，双卡 preload 另有 3 条。单卡离线测试同时依赖 Qwen3.5-0.8B 和 opt-125m，双卡只依赖后者。分盘时按优先级重复传入 --model-root。核对 summary.json 中 local_models 的目录和来源序号，保留首轮失败和完整复跑结果。更新清单后重新统计，保留默认和强制回退两条路径。
 - 发布前分别记录构建用的 Git 提交、两仓 wheel、安装后的包位置、目标架构和真机结果。五个编译目标不等于五种卡都已实测。
