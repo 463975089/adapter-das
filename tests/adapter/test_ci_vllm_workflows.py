@@ -233,8 +233,57 @@ class WorkflowTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(output.exists())
 
-    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
+    @staticmethod
+    def numerics_report():
         from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, POSITIONS
+        from tools.checkpoint_accuracy import POLICY
+
+        items = {f"{k}-{m}": "PASS" for m in MODES for k in ("fp32", "provider")}
+        metrics = {
+            m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                "jsd": 0, "hits": int(m != "0"), "v1": "PASS",
+                "maxima": dict.fromkeys(POLICY.keys() | LIMITS.keys(), 0.0)}
+            for m in MODES
+        }
+        return {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": "PASS"}
+
+    def test_numerics_diagnostic_cannot_replace_default_ci(self):
+        from ci import feishu_notify as notify
+        from ci.vllm_numerics_report import complete, lines
+
+        report = self.numerics_report()
+        head = {"hf_overrides": {"head_dtype": "float32"}}
+        self.assertTrue(complete(report))
+        self.assertFalse(complete(report, requested=head))
+        effective = {"attention_backend": "TRITON_ATTN", "dtype": "bfloat16", "head_dtype": "bfloat16"}
+        report.update(diagnostic=False, requested={}, effective=effective)
+        self.assertTrue(complete(report))
+        for request in (head, {"attention_backend": "TRITON_ATTN"},
+                        {"hf_overrides": {"head_dtype": "model"}}):
+            with self.subTest(request=request):
+                effective["head_dtype"] = "float32" if request == head else "bfloat16"
+                report.update(diagnostic=True, requested=request)
+                self.assertTrue(complete(report, requested=request))
+                self.assertFalse(complete(report))
+                self.assertIn("独立诊断 PASS", lines(report)[0])
+                job = {"result": "success", "outputs": {"summary": json.dumps(report)}}
+                needs = {"vllm-numerics": job}
+                self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
+                report["diagnostic"] = False
+                self.assertFalse(complete(report))
+                self.assertFalse(complete(report, requested=request))
+        report.update(diagnostic=True, requested=head)
+        self.assertFalse(complete(report, requested=head))  # silently fell back to BF16
+        self.assertFalse(complete(report, requested={"attention_backend": "FLASH_ATTN"}))
+        effective["head_dtype"] = "float32"
+        report["items"]["provider-1"] = "FAIL"
+        self.assertFalse(complete(report, requested=head))
+        report["verdict"] = "FAIL"
+        self.assertIn("独立诊断 FAIL", lines(report)[0])
+        del report["requested"]
+        self.assertFalse(complete(report))
+
+    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
         from tools.checkpoint_accuracy import POLICY
 
         steps = self.validation_steps()
@@ -245,19 +294,13 @@ class WorkflowTests(unittest.TestCase):
             (0.1, "FAIL", "FAIL", "red"),
         ):
             with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
-                items = {f"{k}-{m}": "PASS" for m in MODES for k in ("fp32", "provider")}
-                items["fp32-1"] = decision
-                metrics = {
-                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
-                        "jsd": 0, "hits": int(m != "0"), "v1": "PASS",
-                        "maxima": dict.fromkeys(POLICY.keys() | LIMITS.keys(), 0.0)}
-                    for m in MODES
-                }
+                report = self.numerics_report()
+                report["verdict"] = report["items"]["fp32-1"] = decision
+                metrics = report["metrics"]
                 metrics["1"]["jsd"] = jsd
                 metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
                 if jsd > POLICY["max_top20_tail_jsd"]:
                     metrics["1"]["v1"] = "FAIL"
-                report = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": decision}
                 folder = Path(temp) / "results" / suite
                 folder.mkdir(parents=True)
                 (folder / "summary.json").write_text(json.dumps(report))

@@ -7,6 +7,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+数值回归先跑默认 `ci/vllm_extended.sh vllm-numerics`，保留退出码和原始
+`summary.json`。CPU FP32 参照每次只使用对应引擎已经生成的前缀。定位时比较
+总控关闭、开启和默认三组的最差输入、生成步（从 1 开始）、Top20 加尾部的
+总变差距离和开关间分数差异。复跑 `python -m tools.vllm_numerics` 时按原
+CPU 隔离规则指定 `--device` 与新的空 `--out` 目录。先只加
+`--hf-overrides '{"head_dtype":"float32"}'`，再单独对比
+`--attention-backend FLASH_ATTN`。核对实际注意力层和输出投影精度。
+任何显式覆盖都记为独立诊断，不能替换默认结果、调低阈值或推广到所有模型。
+
 双机 Mooncake 在隔离窗口内先用随机回执核对代理和独立缓存的直连结果。
 对总是先思考的模型，用 `tools/vllm_mooncake_probe.py --max-tokens 2048`
 同时给两条路径留出生成空间。只返回思考文本仍判失败。长上下文再用相同和
