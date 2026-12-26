@@ -34,6 +34,12 @@ PIECEWISE 均要有实际调度。仅当挂载位置不同于 L2 默认值时设
 计数单位换为 4 字节，核验增量至少覆盖传输量。端口总流量只能用来交叉
 核对，必须同时查本次服务的 Mooncake 成功次数、外部 KV 命中和错误计数。
 
+Adapter CPU 的制品包含原始 JUnit、跳过清单和检出版本。复测前核对 tree 和
+模型环境，按 `docs/frameworks/vllm-ci-gates.md` 使用
+`python -m tools.cpu_contracts skips` 对照补测 XML。每条记录保留参数化身份，
+跨架构和不同 Core 多次通过同一测试只计一次。CI 总数可能包含子测试，
+按主用例核对时单列计数。跳过、未选、失败和设备缺失分别记录。
+
 Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、没有调度表时，
 保留本轮缺证结论。在 Adapter 源码可导入的环境另开诊断服务，增加
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。每个 DP 引擎

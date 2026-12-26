@@ -13,6 +13,40 @@ GLM-5.3-Flash 的模板即使收到 `enable_thinking=false` 也会产生思考�
 python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp8_v036.json --devices 0,1,2,3 --model-root /llm-models --compare-frontends --out results/glm53
 ```
 
+### 追踪 CPU 作业跳过的用例
+
+从 Adapter CPU 的 `adapter-cpu-results` 制品中取出 `cpu-results.xml`、
+`cpu-skips.json` 和 `cpu-checkout.txt`。PR 的测试合并提交可能与分支提交
+不同。用下列命令确认补测仓库的 tree 与 `cpu-checkout.txt` 的 tree 一致。
+若不一致，先记录差异，分别保留两版结果。
+
+```bash
+git rev-parse 'HEAD^{tree}'
+cat cpu-checkout.txt
+python -m tools.cpu_contracts skips --junit cpu-results.xml --out baseline.json
+```
+
+在已安装本地 Triton、DTK 和 Plugin 的 HCU 容器内，先用单独的终端跑 CPU
+补测。清空可见卡只用于这些 CPU 进程。下列 GLM 用例需要完整的 0.36 Core
+仓库，示例路径为与 Adapter 同级的 `vllm` 目录。
+
+```bash
+export HIP_VISIBLE_DEVICES='' CUDA_VISIBLE_DEVICES='' ROCR_VISIBLE_DEVICES=''
+export HCU_ADAPTER_HOST=none
+TRITON_INTERPRET=1 python -m pytest -q tests/kernels/test_mla_selectors.py -k cpu --junitxml=mla.xml
+TRITON_INTERPRET=1 python -m pytest -q tests/kernels/test_mori_ep.py -k TestMoriPrefillRoutes --junitxml=mori.xml
+python -m pytest -q tests/adapter/test_int8_capture_token_lifetime.py tests/adapter/test_extension_public_api.py --junitxml=cross.xml
+VLLM_TARGET_ROOT="$PWD/../vllm" python -m pytest -q tests/adapter/test_glm_flashmla_cpu.py --junitxml=glm.xml
+```
+
+逐个确认退出码为零，保留原始 JUnit，执行以下命令。完整的测试类名、方法名
+和参数标识必须一致。多次通过同一个用例只计一次。解释器验证不能补齐
+HCU 数值或图回放证据，补测结果也不会改写初始的 CPU 统计。
+
+```bash
+python -m tools.cpu_contracts skips --junit cpu-results.xml --out rechecks.json --recheck mla=mla.xml --recheck mori=mori.xml --recheck dtk_plugin=cross.xml --recheck core=glm.xml
+```
+
 ### HumanEval 的完整性
 
 `python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking`
