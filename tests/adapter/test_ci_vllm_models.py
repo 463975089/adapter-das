@@ -224,6 +224,34 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 suite.completion_text(response)
         self.assertEqual(suite.completion_text(self.response()), "4")
 
+    def test_arithmetic_rejects_equations_explanations_and_truncation(self):
+        for text in ("4", "4.", "4!"):
+            self.assertTrue(suite.arithmetic_answer_ok(self.response(text)))
+        for text in ("2 + 2 = 4", "The answer is 4.", "14", "4 because 2 + 2 = 4"):
+            self.assertFalse(suite.arithmetic_answer_ok(self.response(text)))
+        with self.assertRaises(suite.SuiteError):
+            suite.arithmetic_answer_ok(self.response("4", "length"))
+
+    def test_chat_budget_is_a_request_setting(self):
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json"))
+        for case in cases:
+            if case["id"] not in {"pp2", "rust-triton"}:
+                continue
+            self.assertEqual(case["chat_max_tokens"], 2048)
+            cmd = suite.server_argv(case, "/model", 8000, "test")
+            self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "qwen3")
+            self.assertNotIn("--max-tokens", cmd)
+        with patch.object(suite, "http_json", return_value=self.response()) as http:
+            suite.chat("base", "test", "sum")
+            self.assertEqual(http.call_args.args[2]["max_tokens"], 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for n in (0, -1, 8192, True, 1.5, "2048"):
+                model = dict(id="probe", path="local", tp=1, chat_max_tokens=n)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(budget=n), self.assertRaisesRegex(suite.SuiteError, "chat_max_tokens"):
+                    suite.load_models(path)
+
     def test_long_gate_requires_real_prompt_token_count_and_needle(self):
         self.assertFalse(suite.long_answer_ok(self.response("BLUEBIRD42", tokens=12)))
         self.assertFalse(suite.long_answer_ok(self.response("wrong", tokens=3000)))
@@ -308,6 +336,20 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual(os.environ["HCU_ADAPTER_HOST"], "none")
             self.assertEqual(os.environ["VLLM_PLUGINS"], "none")
 
+    def test_pp_mtp_weight_pair_changes_only_the_checkpoint(self):
+        path = suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json")
+        bf16, fp8 = suite.load_models(path)
+        self.assertNotEqual(bf16["path"], fp8["path"])
+        self.assertEqual(suite.worker_count(bf16), 4)
+        commands = [suite.server_argv(c, "/model", 8000, "test") for c in (bf16, fp8)]
+        self.assertEqual(*commands)
+        for arg in ("--pipeline-parallel-size", "--tensor-parallel-size"):
+            self.assertEqual(commands[0][commands[0].index(arg) + 1], "2")
+        self.assertIn("--enable-expert-parallel", commands[0])
+        self.assertNotIn("--enforce-eager", commands[0])
+        self.assertEqual(bf16["chat_max_tokens"], fp8["chat_max_tokens"])
+        self.assertEqual(bf16["mtp"], 3)
+
     def test_pp_mtp_requires_live_ranks_and_verified_drafts(self):
         case = {"tp": 1, "pp": 2, "mtp": 3}
         log = ("Initializing a V1 LLM engine (v0.36.0) with config: "
@@ -322,6 +364,19 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         receipt = suite.mtp_evidence(case, log, metrics)
         self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
         self.assertEqual(receipt["pp_ranks"], [0, 1])
+        config = log.splitlines()[0] + "\n"
+        workers = "\n".join(f"(Worker_PP{pp}_TP{tp}_EP{tp} pid={100 + pp * 2 + tp}) INFO"
+                            for pp in range(2) for tp in range(2))
+        parallel = dict(case, tp=2, enable_expert_parallel=True)
+        for evidence in (workers, "DP rank 0, PP rank 0, PCP rank 0\nPP rank 1, TP rank 0",
+                         "(Worker_DP0_PP0_PCP0_TP1_DCP1_EP1 pid=1)\n(Worker_DP0_PP1_EP0 pid=2)"):
+            with self.subTest(evidence=evidence):
+                self.assertEqual(suite.mtp_evidence(parallel, config + evidence, metrics)["pp_ranks"], [0, 1])
+        for bad in (workers.replace("PP1", "PP0"), workers.replace("PP1", "PP2"),
+                    workers.replace("PP1", "PP1_BAD"), workers.replace("PP1_TP", "PP1_TPx"),
+                    workers.replace("PP1", "PP1_EP0"), workers.replace("PP1", "PP1_TP0")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "missing pipeline ranks"):
+                suite.mtp_evidence(parallel, config + bad, metrics)
         for bad in (log.replace("PP1", "PP0"), log.replace("tokens=3", "tokens=1"),
                     log.replace("size=2", "size=1"), log.replace("'mtp'", "'draft_model'")):
             with self.assertRaises(suite.SuiteError):
@@ -556,7 +611,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_real_http_process_four_gates_and_failure_artifacts(self):
         fake = Path(__file__).parent / "cases/ci_vllm_http_server.py"
-        for mode, expected in (("good", "PASS"), ("short-context", "FAIL"),
+        for mode, expected in (("good", "PASS"), ("thinking", "PASS"), ("short-context", "FAIL"),
                                ("truncated", "FAIL"), ("foreign", "FAIL")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -568,11 +623,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 def cpu_server(command, log_path, env):
                     return owned_server(command, log_path, {**env, "HCU_ADAPTER_HOST": "none"})
                 with patch.object(suite, "OwnedServer", cpu_server):
-                    result = suite.run_case({"id": "fake", "path": "weights", "tp": 1}, root, root/"out",
+                    case = {"id": "fake", "path": "weights", "tp": 1}
+                    if mode == "thinking":
+                        case.update(reasoning_parser="qwen3", chat_max_tokens=2048)
+                    result = suite.run_case(case, root, root/"out",
                                             devices=[0], startup_timeout=2, _command_builder=builder)
                 self.assertEqual(result["verdict"], expected, result)
                 saved = json.loads((root/"out/result.json").read_text())
                 self.assertEqual(saved, result)
+                if mode == "thinking":
+                    self.assertEqual(saved["chat_options"], {"thinking": True, "max_tokens": 2048})
+                    self.assertNotIn("private scratch", json.dumps(saved))
                 self.assertTrue((root/"out/server.log").exists())
                 if mode == "short-context":
                     self.assertEqual(result["gates"]["G4-long"], "FAIL")

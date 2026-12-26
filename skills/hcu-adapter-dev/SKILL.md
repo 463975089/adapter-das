@@ -48,6 +48,21 @@ CPU 隔离规则指定 `--device` 与新的空 `--out` 目录。先只加
 `reasoning_parser` 选择官方解析器，在 Python 和 Rust 核对独立的思考字段，
 只对最终答案做严格判定。GLM-5.3-Flash 使用 `glm47`。不要用字符串截断、
 包含正确数字或禁用思考来绕过 G3。保留原始失败状态，报告不保存思考文本。
+对需要思考的 L2 用例，从预热到 G4 使用同一组请求设置。先检查是否在正文前
+耗尽输出预算。必要时在清单指定 `chat_max_tokens`，仅改变请求的 `max_tokens`，
+不改变服务上下文和判分规则。Qwen3-0.6B 的 PP2 和 Rust TRITON_ATTN 使用
+`qwen3` 和 2048，原始 128 仅够部分请求。按 `result.json` 的 `chat_options`
+核对对照组。算式、含解释的文本和截断的正确数字都不能通过只允许数字的题目。
+
+组合并行优先对照同一权重的 eager 和默认图模式。核对 Core 的 PP 配置、
+每个流水线阶段的进程以及 MTP 各位置计数。多轴进程名如 `Worker_PP1_TP0_EP0`
+包含 TP 与 EP 后缀。只见一个阶段时不能用排布参数推断另一阶段存在。
+对 HumanEval 的前后快照做差，另存短输入探针窗口。探针测到两类图时，
+仍要单列评测窗口实际使用的图模式。
+在 gfx938 上用 `tests/manifests/vllm_pp_mtp_v036.json`，对 BF16 和 Channel FP8
+分别运行 `tools.vllm_model_suite` 的 `--compare-graphs`。每组预留四张卡，
+启动前核对分片头。gfx936 跳过 FP8 权重，不能由计算精度推断权重精度。
+
 GLM-5.3-Flash 的 Python 对照仅测文本，按上游要求将图片和视频上限设为零。
 Rust 不加该限制。两端文本通过不能推断多模态请求已通过。
 

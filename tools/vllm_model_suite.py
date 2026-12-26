@@ -25,6 +25,7 @@ from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_gro
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
+DEFAULT_CHAT_MAX_TOKENS = 128
 DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l2_models.json"
 
 
@@ -241,10 +242,14 @@ def wait_ready(server, base, model_name, timeout):
     raise SuiteError("server readiness timeout")
 
 
-def chat(base, name, prompt, *, thinking=False):
+def arithmetic_answer_ok(response):
+    return bool(re.fullmatch(r"4[.!]?", completion_text(response)))
+
+
+def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKENS):
     response = http_json(base, "/v1/chat/completions", {
         "model": name, "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0, "seed": 0, "max_tokens": 128,
+        "temperature": 0, "seed": 0, "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": thinking},
     })
     if thinking:
@@ -313,7 +318,11 @@ def mtp_evidence(case, log, metrics):
     if not lines or not all(re.search(config, line) and re.search(
             rf"\bpipeline_parallel_size={pp}\b", line) for line in lines):
         raise SuiteError("engine did not select the requested PP and MTP configuration")
-    ranks = sorted({int(rank) for rank in re.findall(r"(?:Worker_PP|PP rank )(\d+)\b", log)})
+    # MultiprocExecutor appends active axes in order. A word boundary
+    # immediately after the PP rank would drop workers such as PP1_TP0_EP0.
+    worker = (r"\bWorker(?:_DP\d+)?_PP(\d+)(?:_PCP\d+)?(?:_TP\d+)?"
+              r"(?:_DCP\d+)?(?:_EP\d+)?(?=\s|\)|$)")
+    ranks = sorted({int(rank) for rank in re.findall(worker, log) + re.findall(r"\bPP rank (\d+)\b", log)})
     if pp > 1 and ranks != list(range(pp)):
         raise SuiteError("missing pipeline ranks")
     counts = {}
@@ -601,12 +610,15 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
             result["gates"]["G1-launch"] = "PASS"
             # Warmup is not counted as validation.
-            thinking = bool(case.get("reasoning_parser"))
-            completion_text(chat(base, name, "Say hello in one short sentence.", thinking=thinking))
+            chat_options = {
+                "thinking": bool(case.get("reasoning_parser")),
+                "max_tokens": case.get("chat_max_tokens", DEFAULT_CHAT_MAX_TOKENS),
+            }
+            result["chat_options"] = chat_options
+            completion_text(chat(base, name, "Say hello in one short sentence.", **chat_options))
             requests = [
                 ("G2-generation", "Write one short sentence about the ocean.", lambda r: len(completion_text(r)) >= 4),
-                ("G3-precision", "What is 2 + 2? Answer with the number only.",
-                 lambda r: bool(re.fullmatch(r"4[.!]?", completion_text(r)))),
+                ("G3-precision", "What is 2 + 2? Answer with the number only.", arithmetic_answer_ok),
                 ("G4-long", "The secret passphrase is BLUEBIRD42.\n" +
                  ("Paris is the capital of France. The Seine divides the city into the Left Bank and the Right Bank.\n" * 180) +
                  "What is the secret passphrase? Reply with the passphrase only.", long_answer_ok),
@@ -614,7 +626,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             result["responses"] = {}
             for gate, prompt, judge in requests:
                 try:
-                    response = chat(base, name, prompt, thinking=thinking)
+                    response = chat(base, name, prompt, **chat_options)
                     result["responses"][gate] = response
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
@@ -638,7 +650,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 result["custom_ops"] = os.environ.get("VLLM_HCU_USE_CUSTOM_OPS")
 
                 def ask(prompt):
-                    response = chat(base, name, prompt, thinking=thinking)
+                    response = chat(base, name, prompt, **chat_options)
                     return completion_text(response), response["usage"]
 
                 try:
@@ -685,6 +697,10 @@ def load_models(path):
         length = model.get("max_model_len", 8192)
         if type(length) is not int or (length < 1 and length != -1):
             raise SuiteError(f"invalid context length: {mid}")
+        if "chat_max_tokens" in model:
+            limit = model["chat_max_tokens"]
+            if type(limit) is not int or limit < 1 or (length != -1 and limit >= length):
+                raise SuiteError(f"invalid chat_max_tokens: {mid}")
         if "kv_cache_memory_bytes" in model:
             budget = model["kv_cache_memory_bytes"]
             if type(budget) is not int or budget <= 0:
