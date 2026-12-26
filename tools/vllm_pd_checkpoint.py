@@ -79,8 +79,10 @@ def _header(path):
     return header, cursor
 
 
-def signature(model, *, full=False):
+def signature(model, *, full=False, workers=1):
     """Return a path-free signature. JSON objects are compared by value."""
+    if not full and workers != 1:
+        raise ValueError("parallel hashing requires --full")
     root = Path(model)
     try:
         files = checkpoint_files._files(root)
@@ -92,6 +94,7 @@ def signature(model, *, full=False):
                for name, path in files.items()):
         raise ValueError("missing tokenizer vocabulary")
     assets, headers, owners = {}, {}, {}
+    asset_bytes = {}
     index = None
     payload = 0
     for name, path in files.items():
@@ -104,7 +107,13 @@ def signature(model, *, full=False):
             headers[name] = _hash(header)
             payload += size
         elif name.endswith(".json"):
-            value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+            # Bind the exact buffer we parsed to both full hash passes on
+            # this node. Across nodes JSON still compares by value.
+            data = path.read_bytes()
+            if full:
+                asset_bytes[name] = hashlib.sha256(data).hexdigest()
+            value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+            del data
             if name == INDEX:
                 index = value
                 if not isinstance(index, dict) or not isinstance(index.get("metadata", {}), dict):
@@ -114,6 +123,8 @@ def signature(model, *, full=False):
             assets[name] = _hash(value)
         else:
             assets[name] = checkpoint_files._digest(path)
+            if full:
+                asset_bytes[name] = assets[name]
     if index is None:
         if len(headers) != 1 or re.search(r"-\d+-of-\d+\.safetensors$", next(iter(headers))):
             raise ValueError("sharded checkpoint requires model.safetensors.index.json")
@@ -126,7 +137,12 @@ def signature(model, *, full=False):
     result = dict(mode="full" if full else "headers", shards=len(headers), tensors=len(owners),
                   payload_bytes=payload, headers_sha256=_hash(headers), assets_sha256=_hash(assets))
     if full:
-        raw = checkpoint_files.fingerprint(root)
+        raw = checkpoint_files.fingerprint(root, workers=workers)
+        if raw.keys() != files.keys():
+            raise ValueError("checkpoint inventory changed during full scan")
+        for name, digest in asset_bytes.items():
+            if raw[name] != digest:
+                raise ValueError(f"checkpoint asset bytes changed during full scan: {name}")
         result["weights_sha256"] = _hash({name: raw[name] for name in headers})
     if stamps != {k: checkpoint_files._identity(p.stat())
                   for k, p in checkpoint_files._files(root).items()}:
@@ -157,12 +173,14 @@ def main():
     scan = commands.add_parser("scan")
     scan.add_argument("model", type=Path)
     scan.add_argument("--full", action="store_true", help="stream entire shard files twice")
+    scan.add_argument("--workers", type=int, default=1,
+                      help="concurrent files for --full, using 8 MiB reads per worker (default 1)")
     check = commands.add_parser("compare")
     check.add_argument("reports", type=Path, nargs=2)
     args = parser.parse_args()
     try:
         if args.action == "scan":
-            print(json.dumps(signature(args.model, full=args.full), sort_keys=True))
+            print(json.dumps(signature(args.model, full=args.full, workers=args.workers), sort_keys=True))
         else:
             p, d = (json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
                     for path in args.reports)

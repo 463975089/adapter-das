@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,93 @@ class CheckpointTest(unittest.TestCase):
             pd.compare(pd.signature(self.p, full=True), pd.signature(self.d, full=True))
         with self.assertRaisesRegex(ValueError, "mode"):
             pd.compare(pd.signature(self.p), pd.signature(self.p, full=True))
+
+    def test_parallel_hashes_match_serial_with_two_distinct_passes(self):
+        serial = pd.signature(self.p, full=True)
+        files = pd.checkpoint_files
+        digest = files._digest
+        # Synchronize only the two shards, so a serial implementation cannot
+        # silently accept --workers while leaving the first shard blocked.
+        barrier = threading.Barrier(2, timeout=10)
+        calls = []
+
+        def recorded(path):
+            if path.suffix == ".safetensors":
+                calls.append(path.name)
+                barrier.wait()
+            return digest(path)
+
+        with patch.object(files, "_digest", recorded):
+            self.assertEqual(serial, pd.signature(self.d, full=True, workers=2))
+        self.assertCountEqual(calls[:2], self.mapping.values())
+        self.assertCountEqual(calls[2:], self.mapping.values())
+
+    def test_parallel_confirmation_rejects_changed_bytes_even_with_same_stamp(self):
+        files = pd.checkpoint_files
+        digest = files._digest
+        seen = set()
+
+        def changed(path):
+            if path.name == "b.safetensors":
+                if path in seen:
+                    return "0" * 64
+                seen.add(path)
+            return digest(path)
+
+        with patch.object(files, "_digest", changed), self.assertRaisesRegex(ValueError, "bytes changed"):
+            pd.signature(self.p, full=True, workers=2)
+        for workers in (True, 0, -1, 1.25):
+            with self.subTest(workers=workers), self.assertRaisesRegex(ValueError, "workers"):
+                pd.signature(self.p, full=True, workers=workers)
+        with self.assertRaisesRegex(ValueError, "requires --full"):
+            pd.signature(self.p, workers=2)
+
+    def test_assets_cannot_change_between_parsing_and_both_hash_passes(self):
+        files = pd.checkpoint_files
+        fingerprint = files.fingerprint
+        for name, before, after in (
+            ("config.json", b'{"hidden_size":2}', b'{"hidden_size":4}'),
+            ("chat_template.jinja", b"prompt A", b"prompt B"),
+        ):
+            path = self.p / name
+
+            def changed(root, *, workers):
+                path.write_bytes(after)
+                return fingerprint(root, workers=workers)
+
+            for workers in (1, 2):
+                with self.subTest(name=name, workers=workers):
+                    path.write_bytes(before)
+                    with patch.object(files, "_identity", return_value="cached"), \
+                            patch.object(files, "fingerprint", changed), \
+                            self.assertRaisesRegex(ValueError, f"asset bytes changed.*{name}"):
+                        pd.signature(self.p, full=True, workers=workers)
+
+    def test_parallel_read_failure_aborts_either_pass(self):
+        files = pd.checkpoint_files
+        digest = files._digest
+        for fail_on in (1, 2):
+            reads = 0
+
+            def faulty(path):
+                nonlocal reads
+                if path.name == "b.safetensors":
+                    reads += 1
+                    if reads == fail_on:
+                        raise OSError("shard read failed")
+                return digest(path)
+
+            with self.subTest(fail_on=fail_on), patch.object(files, "_digest", faulty), \
+                    self.assertRaisesRegex(OSError, "shard read failed"):
+                pd.signature(self.p, full=True, workers=2)
+
+    def test_full_scan_rejects_transient_inventory_loss(self):
+        files = pd.checkpoint_files
+        report = files.fingerprint(self.p, workers=2)
+        del report["b.safetensors"]
+        with patch.object(files, "fingerprint", return_value=report), \
+                self.assertRaisesRegex(ValueError, "inventory changed"):
+            pd.signature(self.p, full=True, workers=2)
 
     def test_header_order_and_same_byte_count_mutations(self):
         target = self.d / "a.safetensors"
@@ -135,6 +223,10 @@ class CheckpointTest(unittest.TestCase):
             reports.append(report)
         output = subprocess.check_output([*cmd, "compare", *reports])
         self.assertIn(b"Weight contents were not checked", output)
+        for i, root in enumerate((self.p, self.d)):
+            reports[i].write_bytes(subprocess.check_output([*cmd, "scan", root, "--full", "--workers", str(i + 1)]))
+        self.assertIn(b"Full shard hashes", subprocess.check_output([*cmd, "compare", *reports]))
+        reports[0].write_bytes(subprocess.check_output([*cmd, "scan", self.p]))
         (self.d / "tokenizer_config.json").write_text('{"chat_template":"changed"}')
         reports[1].write_bytes(subprocess.check_output([*cmd, "scan", self.d]))
         bad = subprocess.run([*cmd, "compare", *reports], capture_output=True)

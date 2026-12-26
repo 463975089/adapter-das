@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import unittest
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -534,6 +536,95 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
     assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']
 
 
+class SpeculativeWindowTests(unittest.TestCase):
+    model = "/llm-models/ZhipuAI/GLM-4.7-Flash"
+
+    def scrape(self, engine=0, drafts=4, accepted=5, *, tokens=None, waiting=0, running=0):
+        from tools import vllm_mooncake_probe as probe
+
+        tags = f'model_name="{self.model}",engine="{engine}"'
+        counters = {probe.DRAFTS: drafts, probe.DRAFT_TOKENS: drafts * 3 if tokens is None else tokens,
+                    probe.ACCEPTED: accepted, "num_requests_running": running, "num_requests_waiting": waiting}
+        return "".join(f"vllm:{key}{{{tags}}} {value}\n" for key, value in counters.items() if value is not None)
+
+    def inspect(self, before, after, n=1):
+        from tools.vllm_evalscope import inspect_speculative
+
+        paths = [Mock(read_text=Mock(return_value=text)) for text in (before, after)]
+        return inspect_speculative(paths, model=self.model, draft_width=3, expected_decode_engines=n)
+
+    def test_two_engines_one_idle(self):
+        from tools import vllm_mooncake_probe as probe
+
+        start = self.scrape() + self.scrape(1)
+        end = self.scrape(1) + self.scrape(0, 8, 13)
+        self.assertEqual(self.inspect(start, end, 2), {
+            "engines_checked": 2, "draft_width": 3, probe.DRAFTS: 4,
+            probe.DRAFT_TOKENS: 12, probe.ACCEPTED: 8,
+        })
+        with self.assertRaisesRegex(ValueError, "Expected 1 decode engines"):
+            self.inspect(start, end)
+
+    def test_per_engine_faults_cannot_cancel(self):
+        start = self.scrape() + self.scrape(1)
+        for end, error in (
+            (self.scrape(0, 3, 4) + self.scrape(1, 9, 14), "counter reset"),
+            (self.scrape(0, 6, 8, tokens=17) + self.scrape(1, 6, 8, tokens=19), "draft width"),
+            (self.scrape(0, 5, 9) + self.scrape(1, 7, 6), "acceptance counters"),
+            (self.scrape(0, 8, 13) + self.scrape(1, accepted=None), "missing metric"),
+            (self.scrape(0, 8, 13) + self.scrape(1, waiting=1), "no idle"),
+            (self.scrape(0, 8, 13), "engine set changed"),
+            (start, "no speculative decoding"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self.inspect(start, end, 2)
+
+    def test_rejects_incomplete_or_foreign_evidence(self):
+        start, end = self.scrape(), self.scrape(0, 8, 13)
+        for before, after, n, error in (
+            (start, end, 2, "Expected 2 decode engines"),
+            (self.scrape(1), self.scrape(1, 8, 13), 1, "engine IDs"),
+            (start, end.replace(self.model, "other"), 1, "engine set changed"),
+            (start.replace(self.model, "other"), end.replace(self.model, "other"), 1, "model_name"),
+            (start.replace(',engine="0"', ""), end.replace(',engine="0"', ""), 1, "engine labels"),
+            (self.scrape(running=1), end, 1, "no idle"),
+            (self.scrape(waiting=None), end, 1, "missing metric"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                self.inspect(before, after, n)
+
+    def test_cli_keeps_accuracy_failure(self):
+        import io
+        from tools import vllm_evalscope as suite
+
+        args = ["check", "run", "--model", self.model, "--speculative-metrics", "before", "after",
+                "--draft-width", "3"]
+        report = dict(passed=31, truncated=[], empty_answers=["HumanEval/14"])
+        with patch("sys.argv", args), patch.object(suite, "inspect_run", return_value=report), \
+                patch.object(suite.Path, "read_text", side_effect=[self.scrape(), self.scrape(0, 8, 13)]), \
+                patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(SystemExit) as exc:
+            suite.main()
+        self.assertEqual(exc.exception.code, 1)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["empty_answers"], ["HumanEval/14"])
+        self.assertEqual(result["speculative"]["engines_checked"], 1)
+        self.assertNotIn("mooncake", result)
+
+    def test_invalid_cli_combinations(self):
+        from tools.vllm_evalscope import main
+
+        pair = ["--speculative-metrics", "before", "after"]
+        width = ["--draft-width", "3"]
+        for options in (pair, width, pair + ["--draft-width", "0"],
+                        pair + width + ["--expected-decode-engines", "-1"],
+                        pair + width + ["--transfers-per-task", "2"],
+                        pair + width + ["--mooncake-metrics", "p0", "p1", "d0", "d1"]):
+            with self.subTest(options=options), patch("sys.argv", ["check", "run", "--model", "m", *options]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                main()
+            self.assertEqual(exc.exception.code, 2)
+
+
 def _mooncake_window(tmp_path, transfers, fault=None):
     from tools import vllm_mooncake_probe as probe
 
@@ -581,6 +672,10 @@ def test_mooncake_window_excludes_probe_and_retries(tmp_path, fault):
     ("engine_gone", "engine set changed"),
     ("unexposed", "Expected 8 decode engines, observed 7"),
     ("model_changed", "engine set changed"),
+    ("wrong_id", "engine IDs"),
+    ("busy_p", "no idle prefill"),
+    ("busy_d", "no idle decode"),
+    ("missing_waiting", "missing metric"),
     ("gauge_only", "missing metric"),
     ("missing_error", "missing metric"),
     ("missing_spec", "missing metric"),
@@ -598,9 +693,14 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
             if engine == 7 and (fault == "unexposed" or (after and fault == "engine_gone")):
                 continue
             model = "other" if engine == 7 and after and fault == "model_changed" else "ds,flash"
-            labels = [f'model_name="{model}"', f'engine="{engine}"']
+            idx = 8 if fault == "wrong_id" and engine == 7 else engine
+            labels = [f'model_name="{model}"', f'engine="{idx}"']
             tags = ",".join(reversed(labels) if after else labels)
-            rows.append(f"vllm:num_requests_running{{{tags}}} 0")
+            busy = side == "p" and not after and fault == "busy_p"
+            rows.append(f"vllm:num_requests_running{{{tags}}} {int(busy)}")
+            if engine != 7 or fault != "missing_waiting":
+                waiting = engine == 7 and after and fault == "busy_d"
+                rows.append(f"vllm:num_requests_waiting{{{tags}}} {int(waiting)}")
             if engine == 7 and fault == "gauge_only":
                 continue
             counts = dict.fromkeys(probe.TRANSFER_COUNTERS, 0)
@@ -640,7 +740,9 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
         with pytest.raises(ValueError, match=error):
             inspect_mooncake(paths, expected_decode_engines=8, **options)
     else:
-        delta = inspect_mooncake(paths, expected_decode_engines=8, **options)
+        delta = inspect_mooncake(paths, expected_decode_engines=8, expected_model="ds,flash", **options)
+        with pytest.raises(ValueError, match="model_name"):
+            inspect_mooncake(paths, expected_decode_engines=8, expected_model="other", **options)
         with pytest.raises(ValueError, match="Expected 7 decode engines, observed 8"):
             inspect_mooncake(paths, expected_decode_engines=7, **options)
         assert delta["engines_checked"] == {"prefill": 1, "decode": 8}

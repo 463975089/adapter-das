@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from tools import vllm_mooncake_probe as probe
+from tools import vllm_mooncake_store_probe as store
 
 PROBE = ["probe", "--model", "fixture", "--prefill", "8000", "--decode", "8001",
          "--proxy", "8002"]
@@ -37,6 +38,65 @@ def test_success(counters):
     assert probe.validate(*counters, "42", "42", "42")["decode"][probe.EXTERNAL] == 128
 
 
+def _scrape(counters, engine=0, model="fixture", running=0, waiting=0):
+    tags = f'model_name="{model}",engine="{engine}"'
+    lines = [f'vllm:num_requests_running{{{tags}}} {running}',
+             f'vllm:num_requests_waiting{{{tags}}} {waiting}']
+    for key, value in counters.items():
+        source = ',source="external_kv_transfer"' if key == probe.EXTERNAL else ""
+        lines.append(f'vllm:{key}{{{tags}{source}}} {value}')
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("fault, error", [
+    (None, None), ("split", "model_name"), ("other", "model_name"),
+    ("gap", "engine IDs"), ("no_model", "model_name"),
+    ("running", "no idle prefill before"), ("waiting", "no idle decode after"),
+    ("missing", "missing metric decode"), ("wrong_alias", "model_name"),
+])
+def test_pd_checks_the_full_engine_set_and_idle_window(counters, fault, error):
+    windows = []
+    for after, pair in enumerate(counters):
+        p = _scrape(pair["prefill"], running=int(fault == "running" and not after))
+        rows = []
+        for idx in range(8):
+            model = "other" if fault == "other" else "fixture"
+            engine = idx
+            if idx >= 4 and fault == "split":
+                model, engine = "other", idx - 4
+            if idx == 7 and fault == "gap":
+                engine = 9
+            values = pair["decode"] if idx == 0 else counters[0]["decode"]
+            row = _scrape(values, engine, model, waiting=int(idx == 7 and fault == "waiting" and after))
+            if fault == "missing" and idx == 7:
+                row = "\n".join(row.splitlines()[1:]) + "\n"
+            if fault == "no_model":
+                row = row.replace('model_name="fixture",', '')
+            rows.append(row)
+        windows.append(dict(prefill=probe.metrics(p), decode=probe.metrics("".join(rows))))
+    options = dict(expected_decode_engines=8, require_idle=True,
+                   expected_model="other" if fault == "wrong_alias" else None)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            probe.transfer_deltas(*windows, **options)
+    else:
+        result = probe.transfer_deltas(*windows, **options)
+        assert result["engines_checked"] == {"prefill": 1, "decode": 8}
+        assert result["model_name"] == "fixture"
+
+
+def test_pd_refuses_to_start_on_busy_endpoint(monkeypatch, counters):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--direct-decode-reference"])
+
+    def request(url, data=None):
+        assert data is None and url.endswith("/metrics")
+        return _scrape(counters[0]["decode"], waiting=1)
+
+    monkeypatch.setattr(probe, "request", request)
+    with pytest.raises(ValueError, match="no idle prefill before"):
+        probe.main()
+
+
 @pytest.mark.parametrize("options, ports, limit", [
     (["--reference", "8003"], [8003, 8002], 32),
     (["--direct-decode-reference", "--max-tokens", "512"], [8002, 8001], 512),
@@ -44,12 +104,15 @@ def test_success(counters):
 def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options, ports, limit):
     monkeypatch.setattr(sys, "argv", PROBE + options)
     monkeypatch.setattr(probe.secrets, "randbelow", lambda _: 0)
-    snapshots = iter(side for pair in counters for side in pair.values())
+    before, after = counters
+    snapshots = iter([_scrape(before["prefill"]), _scrape(before["decode"]),
+                      _scrape(after["prefill"]), _scrape(after["decode"], running=1),
+                      _scrape(after["prefill"]), _scrape(after["decode"])])
     calls = []
 
     def request(url, data=None):
         if url.endswith("/metrics"):
-            return json.dumps(next(snapshots))
+            return next(snapshots)
         calls.append((url, data["max_tokens"]))
         parts = [{"type": "reasoning", "text": "ignored"},
                  {"type": "text", "text": "10"}, {"type": "text", "text": "000"}]
@@ -57,7 +120,7 @@ def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options,
         return json.dumps({"choices": [{"finish_reason": "stop", "message": message}]})
 
     monkeypatch.setattr(probe, "request", request)
-    monkeypatch.setattr(probe, "metrics", json.loads)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
     probe.main()
     assert calls == [(f"http://127.0.0.1:{port}/v1/chat/completions", limit) for port in ports]
 
@@ -184,20 +247,29 @@ def test_speculative_reject_missing_reset_or_inconsistent_evidence(values):
                                  dict(zip(probe.SPEC_COUNTERS, values)), 3)
 
 
+def _operation(op, status="ok", *, engine=0, model="fixture", calls=1, keys=2,
+               size=1024, failures=0):
+    tags = f'operation="{op}",status="{status}",engine="{engine}",model_name="{model}"'
+    return "".join(f"vllm:mooncake_store_operation_{field}{{{tags}}} {value}\n"
+                   for field, value in (("total", calls), ("bytes_total", size),
+                                        ("keys_total", keys), ("failed_keys_total", failures)))
+
+
+def _external(value=0, engine=0):
+    return _scrape({probe.EXTERNAL: value}, engine=engine)
+
+
 def test_mooncake_store_metrics_do_not_count_cached_queries():
     from tools.vllm_mooncake_store_probe import snapshot, changes, verify
 
-    def report(op, status="ok"):
-        labels = f'{{engine="0",operation="{op}",status="{status}"}}'
-        return (f"vllm:mooncake_store_operation_bytes_total{labels} 1024\n"
-                f"vllm:mooncake_store_operation_total{labels} 1\n")
-
-    zero = snapshot("")
-    write = changes(zero, snapshot(report("save_put")))
-    read = changes(zero, snapshot(report("load_get") +
-        'vllm:prompt_tokens_by_source_total{source="external_kv_transfer"} 64\n'))
+    zero = snapshot(_external())
+    write = changes(zero, snapshot(_external() + _operation("save_put")))
+    read = changes(zero, snapshot(_external(64) + _operation("load_get")))
+    assert write["save_put_calls"] == 1
+    assert read["load_get_keys"] == 2
     assert verify(write, read, "42", "42", "42")["verdict"] == "PASS"
-    for invalid in (dict(read, external=0), dict(read, load_get=0), dict(read, errors=1)):
+    for invalid in (dict(read, external=0), dict(read, load_get=0), dict(read, errors=1),
+                    dict(read, model_name="other")):
         with pytest.raises(ValueError):
             verify(write, invalid, "42", "42", "42")
     with pytest.raises(ValueError):
@@ -205,9 +277,37 @@ def test_mooncake_store_metrics_do_not_count_cached_queries():
     with pytest.raises(ValueError):
         verify(write, read, "42", "42", "24")
     with pytest.raises(ValueError):
-        changes(write, zero)
+        changes(snapshot(_external() + _operation("save_put")), zero)
     with pytest.raises(ValueError):
-        changes(zero, snapshot(report("save_put", "partial_failure")))
+        changes(zero, snapshot(_external() + _operation("save_put", "partial_failure")))
+
+
+@pytest.mark.parametrize("fault", ["missing_calls", "missing_keys", "missing_failed_keys",
+                                  "duplicate", "mismatched_owner", "wrong_model", "wrong_engine",
+                                  "zero_calls", "zero_keys", "failed_key", "hidden_reset"])
+def test_mooncake_store_rejects_incomplete_or_unrelated_evidence(fault):
+    before = _external() + _external(0, 1)
+    after = _external(64) + _external(0, 1)
+    op = _operation("load_get", engine=int(fault == "wrong_engine"),
+                    model="other" if fault == "mismatched_owner" else "fixture",
+                    calls=int(fault != "zero_calls"), keys=int(fault != "zero_keys"),
+                    failures=int(fault == "failed_key"))
+    if fault.startswith("missing_"):
+        field = {"missing_calls": "total", "missing_keys": "keys_total",
+                 "missing_failed_keys": "failed_keys_total"}[fault]
+        op = "\n".join(line for line in op.splitlines()
+                       if not line.startswith(store.PREFIX + field + "{")) + "\n"
+    elif fault == "duplicate":
+        op += op
+    elif fault == "hidden_reset":
+        # Total errors stay constant while an engine loses a series and
+        # another records a new failure on an unrelated operation.
+        before += _operation("save_put", "error")
+        after += _operation("save_put", "error", calls=0, keys=0, size=0)
+        after += _operation("save_put", "error", engine=1)
+    with pytest.raises(ValueError):
+        start = store.snapshot(before, expected_model="other" if fault == "wrong_model" else "fixture")
+        store.changes(start, store.snapshot(after + op))
 
 
 def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch):

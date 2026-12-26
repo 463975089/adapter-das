@@ -181,8 +181,23 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
     return result
 
 
+def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1):
+    """Count only drafts in a single service's isolated evaluation window."""
+    from tools import vllm_mooncake_probe as probe
+
+    if type(draft_width) is not int or draft_width < 1:
+        raise ValueError("draft_width must be a positive integer")
+    if type(expected_decode_engines) is not int or expected_decode_engines < 1:
+        raise ValueError("expected_decode_engines must be a positive integer")
+    before, after = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
+    probe.check_engines(before, after, expected_engines=expected_decode_engines,
+                        require_idle=True, expected_model=model)
+    delta = probe.speculative_deltas(before, after, draft_width)
+    return {**delta, "engines_checked": len(before.engines), "draft_width": draft_width}
+
+
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
-                     expected_decode_engines=None):
+                     expected_decode_engines=None, expected_model=None):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -197,13 +212,11 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
     ):
         raise ValueError("expected_decode_engines must be a positive integer")
     p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
-    delta = probe.transfer_deltas(dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1))
-    if expected_decode_engines is not None:
-        checked = delta.get("engines_checked", {}).get("decode")
-        if checked is None:
-            raise ValueError("Expected per-engine decode metrics with engine labels")
-        if checked != expected_decode_engines:
-            raise ValueError(f"Expected {expected_decode_engines} decode engines, observed {checked}")
+    delta = probe.transfer_deltas(
+        dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1),
+        expected_decode_engines=expected_decode_engines,
+        require_idle=expected_decode_engines is not None, expected_model=expected_model,
+    )
     expected = len(TASKS) * transfers_per_task
     observed = delta["prefill"][probe.TRANSFERS]
     if observed != expected:
@@ -227,15 +240,19 @@ def main():
     parser.add_argument("--minimum-passed", type=int, choices=range(33))
     parser.add_argument("--expected-generation", type=json.loads,
                         help="JSON subset to check against EvalScope task_config.yaml")
-    parser.add_argument("--mooncake-metrics", nargs=4, type=Path,
-                        metavar=("P_BEFORE", "P_AFTER", "D_BEFORE", "D_AFTER"),
-                        help="Check prefill and decode counters per exposed engine, "
-                             "or totals for legacy unlabeled snapshots")
+    metrics = parser.add_mutually_exclusive_group()
+    metrics.add_argument("--mooncake-metrics", nargs=4, type=Path,
+                         metavar=("P_BEFORE", "P_AFTER", "D_BEFORE", "D_AFTER"),
+                         help="Check prefill and decode counters per exposed engine, "
+                              "or totals for legacy unlabeled snapshots")
+    metrics.add_argument("--speculative-metrics", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                         help="Check idle snapshots of one service with --draft-width. "
+                              "Require one labeled engine unless --expected-decode-engines is set.")
     parser.add_argument("--transfers-per-task", type=int,
                         help="Expected successful producer transfers per task (default 1)")
     parser.add_argument("--expected-decode-engines", type=int,
-                        help="Require complete labeled metrics for exactly this many decode "
-                             "engines in both snapshots (e.g. 8 for DP8)")
+                        help="Require idle, labeled snapshots for --model with exactly this "
+                             "many decode engines (e.g. 8 for DP8)")
     parser.add_argument("--draft-width", type=int,
                         help="Verify the observed decode draft width from metrics")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
@@ -245,16 +262,19 @@ def main():
     args = parser.parse_args()
     if bool(args.graph_logs) != bool(args.expected_graph_mode):
         parser.error("--graph-logs and --expected-graph-mode must be supplied together")
-    if args.draft_width is not None and (not args.mooncake_metrics or args.draft_width < 1):
-        parser.error("--draft-width requires positive width and --mooncake-metrics")
+    has_metrics = args.mooncake_metrics or args.speculative_metrics
+    if args.speculative_metrics and args.draft_width is None:
+        parser.error("--speculative-metrics requires --draft-width")
+    if args.draft_width is not None and (not has_metrics or args.draft_width < 1):
+        parser.error("--draft-width requires positive width and --mooncake-metrics or --speculative-metrics")
     if args.transfers_per_task is not None and (
         not args.mooncake_metrics or args.transfers_per_task < 1
     ):
         parser.error("--transfers-per-task requires a positive integer and --mooncake-metrics")
     if args.expected_decode_engines is not None and (
-        not args.mooncake_metrics or args.expected_decode_engines < 1
+        not has_metrics or args.expected_decode_engines < 1
     ):
-        parser.error("--expected-decode-engines requires a positive integer and --mooncake-metrics")
+        parser.error("--expected-decode-engines requires a positive integer and a metrics window")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
@@ -263,6 +283,12 @@ def main():
             args.mooncake_metrics, draft_width=args.draft_width,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
+            expected_model=args.model if args.expected_decode_engines is not None else None,
+        )
+    elif args.speculative_metrics:
+        result["speculative"] = inspect_speculative(
+            args.speculative_metrics, model=args.model, draft_width=args.draft_width,
+            expected_decode_engines=args.expected_decode_engines or 1,
         )
     if args.graph_logs:
         from tools.vllm_model_suite import graph_evidence

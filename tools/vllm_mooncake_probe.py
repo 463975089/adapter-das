@@ -23,7 +23,7 @@ DRAFT_TOKENS = "spec_decode_num_draft_tokens_total"
 ACCEPTED = "spec_decode_num_accepted_tokens_total"
 SPEC_COUNTERS = (DRAFTS, DRAFT_TOKENS, ACCEPTED)
 TRANSFER_COUNTERS = (BYTES, TRANSFERS, EXTERNAL, *ERRORS)
-_RUNNING = "num_requests_running"
+_GAUGES = ("num_requests_running", "num_requests_waiting")
 _LABEL = re.compile(r'\s*([A-Za-z_]\w*)\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:,|$)')
 
 
@@ -55,7 +55,7 @@ def metrics(text):
             continue
         key, raw = line.rsplit(None, 1)
         name, sep, tags = key[5:].partition("{")
-        if name not in (*TRANSFER_COUNTERS, *SPEC_COUNTERS, _RUNNING):
+        if name not in (*TRANSFER_COUNTERS, *SPEC_COUNTERS, *_GAUGES):
             continue
         if sep and not tags.endswith("}"):
             raise ValueError(f"invalid metric labels {name}")
@@ -67,10 +67,6 @@ def metrics(text):
             if not engine:
                 raise ValueError("empty engine label")
             series = values.engines.setdefault((labels.get("model_name"), engine), {})
-        # Core initializes this gauge for every managed engine, even idle ones.
-        # Its value is not a counter. A filtered scrape can omit the gauge.
-        if name == _RUNNING:
-            continue
         value = float(raw)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"invalid counter {name}")
@@ -80,10 +76,49 @@ def metrics(text):
             if name in series:
                 raise ValueError(f"duplicate metric {name} for engine {engine}")
             series[name] = value
-        values[name] = values.get(name, 0) + value
+        # Scheduler gauges identify even idle engines. Never sum them into
+        # the counter totals or take differences between two gauge readings.
+        if name not in _GAUGES:
+            values[name] = values.get(name, 0) + value
     if aggregate and values.engines:
         raise ValueError("mixed aggregate and per-engine metrics")
     return values
+
+
+def check_engines(before, after, *, side="decode", expected_engines=None,
+                  require_idle=False, expected_model=None):
+    """Check the managed engines, not the number of physical worker ranks."""
+    start = getattr(before, "engines", {})
+    end = getattr(after, "engines", {})
+    if start.keys() != end.keys():
+        raise ValueError(f"{side} metric engine set changed")
+    strict = require_idle or expected_engines is not None or expected_model is not None
+    if not start:
+        if strict:
+            raise ValueError(f"Expected per-engine {side} metrics with engine labels")
+        return None  # Historical aggregate-only reports.
+    if expected_engines is not None:
+        if type(expected_engines) is not int or expected_engines < 1:
+            raise ValueError("expected_engines must be a positive integer")
+        if len(start) != expected_engines:
+            raise ValueError(f"Expected {expected_engines} {side} engines, observed {len(start)}")
+    models = {model for model, _ in start}
+    if len(models) != 1 or (strict and not all(models)):
+        raise ValueError(f"{side} model_name missing or ambiguous")
+    model = models.pop()
+    if expected_model is not None and model != expected_model:
+        raise ValueError(f"{side} model_name {model!r} differs from {expected_model!r}")
+    if side == "decode" and {idx for _, idx in start} != set(map(str, range(len(start)))):
+        raise ValueError(f"{side} engine IDs must be 0..{len(start) - 1}")
+    if require_idle:
+        for name, scrape in (("before", start), ("after", end)):
+            for identity, series in scrape.items():
+                for gauge in _GAUGES:
+                    if gauge not in series:
+                        raise ValueError(f"missing metric {side} {identity} {gauge} {name}")
+                    if series[gauge]:
+                        raise ValueError(f"no idle {side} {name}: {identity} {gauge}={series[gauge]}")
+    return model
 
 
 def _engine_deltas(before, after, counters, side):
@@ -122,19 +157,25 @@ def speculative_deltas(before, after, width):
     return change
 
 
-def validate(before, after, reference, answer, expected):
+def validate(before, after, reference, answer, expected, *, require_idle=False, expected_model=None):
     if reference != expected or answer != reference:
         raise ValueError(f"unexpected answer {reference=!r}, {answer=!r}")
-    return transfer_deltas(before, after)
+    return transfer_deltas(before, after, require_idle=require_idle, expected_model=expected_model)
 
 
-def transfer_deltas(before, after):
+def transfer_deltas(before, after, *, expected_decode_engines=None, require_idle=False,
+                    expected_model=None):
     """Validate both ends of a transfer window with no other traffic."""
     receipt = {}
     counts = {side: len(getattr(before[side], "engines", {}))
               for side in ("prefill", "decode")}
     if bool(counts["prefill"]) != bool(counts["decode"]):
         raise ValueError("mixed aggregate and per-engine snapshots")
+    model = check_engines(before["decode"], after["decode"],
+                          expected_engines=expected_decode_engines,
+                          require_idle=require_idle, expected_model=expected_model)
+    check_engines(before["prefill"], after["prefill"], side="prefill",
+                  require_idle=require_idle, expected_model=model)
     for side in ("prefill", "decode"):
         totals = dict.fromkeys(TRANSFER_COUNTERS, 0)
         for delta in _engine_deltas(before[side], after[side], TRANSFER_COUNTERS, side):
@@ -149,6 +190,8 @@ def transfer_deltas(before, after):
         raise ValueError("no external KV consumed on decode")
     if counts["prefill"]:
         receipt["engines_checked"] = counts
+        if model:
+            receipt["model_name"] = model
     return receipt
 
 
@@ -252,6 +295,8 @@ def main():
     # Take both transfer snapshots first in this mode.
     reference = expected if args.direct_decode_reference else chat("reference")
     before = snapshot()
+    for side, values in before.items():
+        check_engines(values, values, side=side, require_idle=True, expected_model=args.model)
     if args.rdma_device:
         start = rdma_bytes(args.rdma_device, args.rdma_side, args.rdma_port)
     answer = chat("proxy")
@@ -259,7 +304,8 @@ def main():
     for attempt in range(31):
         try:
             after = snapshot()
-            deltas = validate(before, after, reference, answer, expected)
+            deltas = validate(before, after, reference, answer, expected,
+                              require_idle=True, expected_model=args.model)
             if args.draft_width is not None:
                 deltas["speculative"] = speculative_deltas(
                     before["decode"], after["decode"], args.draft_width)

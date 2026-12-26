@@ -310,8 +310,38 @@ def runtime_evidence(case, log, model_config):
     return evidence
 
 
-def mtp_evidence(case, log, metrics):
-    """Check the engine configuration and counters of this suite's private server."""
+def _mtp_snapshot(text, name, width):
+    """The private server has one engine even when PP/TP span several cards."""
+    from tools import vllm_mooncake_probe as probe
+
+    counters = probe.metrics(text)
+    probe.check_engines(counters, counters, expected_engines=1, expected_model=name, require_idle=True)
+    if not all(key in counters and counters[key].is_integer() for key in probe.SPEC_COUNTERS):
+        raise SuiteError("missing or invalid speculation counter")
+    positions = {}
+    prefix = "vllm:spec_decode_num_accepted_tokens_per_pos_total"
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        metric, raw = line.rsplit(None, 1)
+        if not metric.startswith(prefix + "{") or not metric.endswith("}"):
+            raise SuiteError("missing speculation position")
+        labels = probe._labels(metric[len(prefix) + 1:-1])
+        pos = labels.get("position", "")
+        count = float(raw)
+        if (labels.get("model_name") != name or labels.get("engine") != "0"
+                or not pos.isdecimal() or int(pos) in positions or not count.is_integer() or count < 0):
+            raise SuiteError("invalid speculation position")
+        positions[int(pos)] = int(count)
+    if set(positions) != set(range(width)) or sum(positions.values()) != counters[probe.ACCEPTED]:
+        raise SuiteError("missing or inconsistent MTP counters")
+    return counters, [positions[i] for i in range(width)]
+
+
+def mtp_evidence(case, log, before, after):
+    """Check PP ranks and MTP activity during G2-G4, excluding warmup."""
+    from tools import vllm_mooncake_probe as probe
+
     pp, width = case.get("pp", 1), case["mtp"]
     lines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     config = rf"speculative_config=SpeculativeConfig\(method='mtp',[^)]*\bnum_spec_tokens={width}\b"
@@ -325,44 +355,33 @@ def mtp_evidence(case, log, metrics):
     ranks = sorted({int(rank) for rank in re.findall(worker, log) + re.findall(r"\bPP rank (\d+)\b", log)})
     if pp > 1 and ranks != list(range(pp)):
         raise SuiteError("missing pipeline ranks")
-    counts = {}
-    positions = {}
-    pattern = re.compile(
-        r"vllm:spec_decode_num_(drafts|draft_tokens|accepted_tokens|accepted_tokens_per_pos)"
-        r"_total(?:\{(.*)\})?\s+(\S+)"
-    )
-    for line in metrics.splitlines():
-        match = pattern.fullmatch(line)
-        if not match:
-            continue
-        key, labels, value = match.groups()
-        count = float(value)
-        if not count.is_integer() or count < 0:
-            raise SuiteError("invalid speculation counter")
-        if key == "accepted_tokens_per_pos":
-            pos = re.search(r'(?:^|,)\s*position="(\d+)"(?:,|$)', labels or "")
-            if not pos:
-                raise SuiteError("missing speculation position")
-            index = int(pos[1])
-            positions[index] = positions.get(index, 0) + int(count)
-        else:
-            counts[key] = counts.get(key, 0) + int(count)
-    if (not 0 < counts.get("accepted_tokens", 0) <= counts.get("draft_tokens", 0)
-            <= width * counts.get("drafts", 0)
-            or set(positions) != set(range(width))
-            or sum(positions.values()) != counts["accepted_tokens"]):
-        raise SuiteError("missing or inconsistent MTP counters")
-    return {**counts, "accepted_by_position": [positions[i] for i in range(width)], "pp_ranks": ranks}
+    delta = probe.speculative_deltas(before[0], after[0], width)
+    positions = [end - start for start, end in zip(before[1], after[1])]
+    if not delta[probe.ACCEPTED] or min(positions) < 0 or max(positions) > delta[probe.DRAFTS]:
+        raise SuiteError("missing acceptance or invalid MTP position deltas")
+    return {"drafts": int(delta[probe.DRAFTS]), "draft_tokens": int(delta[probe.DRAFT_TOKENS]),
+            "accepted_tokens": int(delta[probe.ACCEPTED]), "accepted_by_position": positions,
+            "pp_ranks": ranks}
 
 
-def check_mtp(case, server, output, base):
+def check_mtp(case, server, output, base, name, *, before=None):
+    from tools import vllm_mooncake_probe as probe
+
     deadline = time.monotonic() + 35
     while True:
         try:
             with urllib.request.urlopen(base + "/metrics", timeout=5) as response:
                 metrics = response.read().decode()
-            return mtp_evidence(case, (output / "server.log").read_text(errors="replace"), metrics)
-        except (ValueError, OSError):
+            snapshot = _mtp_snapshot(metrics, name, case["mtp"])
+            if before is None:
+                # Wait for the warmup counters to reach the metrics endpoint.
+                if not snapshot[0][probe.DRAFTS]:
+                    raise SuiteError("no warmup drafts observed")
+                return snapshot
+            return mtp_evidence(case, (output / "server.log").read_text(errors="replace"), before, snapshot)
+        except (ValueError, OSError) as exc:
+            if isinstance(exc, ValueError) and not str(exc).startswith("no "):
+                raise
             if server.process.poll() is not None or time.monotonic() >= deadline:
                 raise
         time.sleep(1)
@@ -616,6 +635,9 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             }
             result["chat_options"] = chat_options
             completion_text(chat(base, name, "Say hello in one short sentence.", **chat_options))
+            if case.get("mtp"):
+                result["gates"]["MTP"] = "FAIL"
+                before_mtp = check_mtp(case, server, output, base, name)
             requests = [
                 ("G2-generation", "Write one short sentence about the ocean.", lambda r: len(completion_text(r)) >= 4),
                 ("G3-precision", "What is 2 + 2? Answer with the number only.", arithmetic_answer_ok),
@@ -631,14 +653,13 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("errors", {})[gate] = str(exc)
+            if case.get("mtp"):
+                result["speculation"] = check_mtp(case, server, output, base, name, before=before_mtp)
+                result["gates"]["MTP"] = "PASS"
             if case.get("verify_sampling"):
                 result["gates"]["sampling"] = "FAIL"
                 result["sampling"] = exercise_sampling(base, name)
                 result["gates"]["sampling"] = "PASS"
-            if case.get("mtp"):
-                result["gates"]["MTP"] = "FAIL"
-                result["speculation"] = check_mtp(case, server, output, base)
-                result["gates"]["MTP"] = "PASS"
             if case.get("verify_graphs"):
                 result["graph_probes"] = exercise_graphs(base, name)
                 if not case.get("eager"):

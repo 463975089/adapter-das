@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tools import vllm_model_suite as suite
 
@@ -350,18 +350,26 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(bf16["chat_max_tokens"], fp8["chat_max_tokens"])
         self.assertEqual(bf16["mtp"], 3)
 
+    @staticmethod
+    def _mtp_metrics(drafts=6, positions=(5, 3, 1), name="ci-test"):
+        labels = f'engine="0",model_name="{name}"'
+        counts = {"drafts": drafts, "draft_tokens": drafts * 3, "accepted_tokens": sum(positions)}
+        rows = [f"vllm:spec_decode_num_{key}_total{{{labels}}} {n}" for key, n in counts.items()]
+        rows += [f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{{labels},position="{i}"}} {n}'
+                 for i, n in enumerate(positions)]
+        rows += [f"vllm:num_requests_{key}{{{labels}}} 0" for key in ("running", "waiting")]
+        return "\n".join(rows)
+
     def test_pp_mtp_requires_live_ranks_and_verified_drafts(self):
         case = {"tp": 1, "pp": 2, "mtp": 3}
         log = ("Initializing a V1 LLM engine (v0.36.0) with config: "
                "speculative_config=SpeculativeConfig(method='mtp', model='GLM', num_spec_tokens=3), "
                "pipeline_parallel_size=2, dtype=torch.bfloat16\n(Worker_PP0 pid=1) INFO\n(Worker_PP1 pid=2) INFO")
-        prefix = "vllm:spec_decode_num_"
-        rows = [prefix + key + '_total{engine="0"} ' + str(n)
-                for key, n in (("drafts", 4), ("draft_tokens", 11), ("accepted_tokens", 6))]
-        rows += [prefix + 'accepted_tokens_per_pos_total{engine="0",position="%d"} %d' % (i, 3 - i)
-                 for i in range(3)]
-        metrics = "\n".join(rows)
-        receipt = suite.mtp_evidence(case, log, metrics)
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        metrics = self._mtp_metrics()
+        after = suite._mtp_snapshot(metrics, "ci-test", 3)
+        receipt = suite.mtp_evidence(case, log, before, after)
+        self.assertEqual((receipt["drafts"], receipt["draft_tokens"], receipt["accepted_tokens"]), (4, 12, 6))
         self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
         self.assertEqual(receipt["pp_ranks"], [0, 1])
         config = log.splitlines()[0] + "\n"
@@ -371,20 +379,58 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for evidence in (workers, "DP rank 0, PP rank 0, PCP rank 0\nPP rank 1, TP rank 0",
                          "(Worker_DP0_PP0_PCP0_TP1_DCP1_EP1 pid=1)\n(Worker_DP0_PP1_EP0 pid=2)"):
             with self.subTest(evidence=evidence):
-                self.assertEqual(suite.mtp_evidence(parallel, config + evidence, metrics)["pp_ranks"], [0, 1])
+                self.assertEqual(suite.mtp_evidence(parallel, config + evidence, before, after)["pp_ranks"], [0, 1])
         for bad in (workers.replace("PP1", "PP0"), workers.replace("PP1", "PP2"),
                     workers.replace("PP1", "PP1_BAD"), workers.replace("PP1_TP", "PP1_TPx"),
                     workers.replace("PP1", "PP1_EP0"), workers.replace("PP1", "PP1_TP0")):
             with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "missing pipeline ranks"):
-                suite.mtp_evidence(parallel, config + bad, metrics)
+                suite.mtp_evidence(parallel, config + bad, before, after)
         for bad in (log.replace("PP1", "PP0"), log.replace("tokens=3", "tokens=1"),
                     log.replace("size=2", "size=1"), log.replace("'mtp'", "'draft_model'")):
             with self.assertRaises(suite.SuiteError):
-                suite.mtp_evidence(case, bad, metrics)
-        for bad in ("", "\n".join(rows[:-1]), metrics.replace("} 11", "} 0"),
-                    metrics.replace("} 6", "} 8"), metrics.replace("} 6", "} NaN")):
-            with self.assertRaises(suite.SuiteError):
-                suite.mtp_evidence(case, log, bad)
+                suite.mtp_evidence(case, bad, before, after)
+        for end, reason in (
+            (self._mtp_metrics(2, (2, 1, 0)), "no speculative decoding"),
+            (self._mtp_metrics(1, (1, 0, 0)), "counter reset"),
+            (metrics.replace("} 18", "} 17"), "draft width"),
+            (self._mtp_metrics(6, (2, 1, 0)), "missing acceptance"),
+            (self._mtp_metrics(6, (5, 0, 0)), "invalid MTP position"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                suite.mtp_evidence(case, log, before, suite._mtp_snapshot(end, "ci-test", 3))
+
+    def test_mtp_snapshot_requires_one_idle_served_engine_and_all_positions(self):
+        metrics = self._mtp_metrics()
+        for bad in ("", metrics.rsplit("\n", 1)[0], metrics.replace("} 0", "} 1"),
+                    metrics.replace("ci-test", "other"), metrics.replace('engine="0"', 'engine="1"'),
+                    metrics + "\n" + metrics.replace('engine="0"', 'engine="1"'),
+                    metrics.replace('position="2"', 'position="1"'),
+                    metrics.replace('ci-test",position', 'other",position'),
+                    self._mtp_metrics(6, (5, 3)), metrics.replace("} 9", "} 8"),
+                    metrics.replace("} 6", "} NaN"), metrics.replace("} 6", "} 6.5")):
+            with self.subTest(metrics=bad), self.assertRaises(ValueError):
+                suite._mtp_snapshot(bad, "ci-test", 3)
+
+    def test_mtp_waits_for_warmup_and_fresh_drafts_but_never_retries_resets(self):
+        case = {"mtp": 3}
+        server, output = MagicMock(), MagicMock()
+        server.process.poll.return_value = None
+        (output / "server.log").read_text.return_value = (
+            "Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+            "num_spec_tokens=3), pipeline_parallel_size=1")
+        empty = self._mtp_metrics(0, (0, 0, 0)).encode()
+        warm = self._mtp_metrics(2, (2, 1, 0)).encode()
+        with patch.object(suite.urllib.request, "urlopen") as request, patch.object(suite.time, "sleep") as wait:
+            request.return_value.__enter__.return_value.read.side_effect = [
+                empty, warm, warm, self._mtp_metrics().encode(), empty,
+            ]
+            args = (case, server, output, "http://localhost", "ci-test")
+            before = suite.check_mtp(*args)
+            result = suite.check_mtp(*args, before=before)
+            self.assertEqual(result["accepted_by_position"], [3, 2, 1])
+            with self.assertRaisesRegex(ValueError, "counter reset"):
+                suite.check_mtp(*args, before=before)
+            self.assertEqual(wait.call_count, 2)
 
     def test_fp8_weights_require_gfx938_before_serve(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "OwnedServer") as server, \

@@ -7,6 +7,22 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+双机先在 P、D 各运行 `python -S -m tools.vllm_pd_checkpoint scan "$MODEL" --full --workers 8`，
+分别保存 JSON，再运行 `python -S -m tools.vllm_pd_checkpoint compare p.json d.json`。
+共享盘带宽紧张时减小并发，默认单线程。两轮都要读完，保持逐文件摘要稳定，
+并核对首次解析配置的原始字节。只扫头部时不能宣称权重内容一致。
+
+HumanEval 按独占窗口采集。预热、直连和工具请求结束，等指标刷新并确认空闲后
+保存 before。32 题结束再等空闲保存 after。单服务用 `--speculative-metrics D0 D1`，
+双机用 `--mooncake-metrics P0 P1 D0 D1`，明确传 `--model` 的服务名和
+`--expected-decode-engines`（DP8 为 8），按配方填写 `--draft-width` 和双机的
+`--transfers-per-task`。拒绝缺失引擎、混合服务名、计数回退和非空闲窗口。
+推测计数增量仅证明该窗口执行了推测解码。独立记录每题精度和图调度结果。
+Mooncake Store 的两引擎内存回读、双节点 RDMA KV 传输、SSD 卸载分别举证。
+模型套件中的 MTP 用例以实际 `--served-model-name` 取指标，预热结束后取基线，
+只统计 G2 至 G4 的差值，随后才运行采样和图探针。PP 与 TP 的多个 rank 共用
+一个引擎时，独立核对 PP rank 和每个草稿位置的接受数。
+
 Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、没有调度表时，
 保留本轮缺证结论。在 Adapter 源码可导入的环境另开诊断服务，增加
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。每个 DP 引擎

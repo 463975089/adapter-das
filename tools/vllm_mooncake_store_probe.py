@@ -3,41 +3,95 @@
 import argparse
 import json
 import math
-import re
 import secrets
 import time
 
-from tools.vllm_mooncake_probe import EXTERNAL, metrics, request
+from tools.vllm_mooncake_probe import EXTERNAL, _labels, check_engines, metrics, request
 
 PREFIX = "vllm:mooncake_store_operation_"
+FIELDS = ("total", "keys_total", "bytes_total", "failed_keys_total")
+TRANSFERS = ("save_put", "load_get")
 
 
-def snapshot(text):
-    counters = {"save_put": 0, "load_get": 0, "errors": 0,
-                "external": metrics(text).get(EXTERNAL, 0)}
+class _StoreSnapshot(dict):
+    """Preserve the totals API and the labels needed to detect hidden errors."""
+
+    def __init__(self, core):
+        super().__init__(save_put=0, load_get=0, errors=0, external=core.get(EXTERNAL, 0))
+        self.engines = core.engines
+        self.operations = {}
+
+
+def snapshot(text, *, expected_model=None):
+    counters = _StoreSnapshot(metrics(text))
+    if expected_model is not None:
+        check_engines(counters, counters, side="store", expected_model=expected_model)
     for line in text.splitlines():
         if not line.startswith(PREFIX):
             continue
         metric, raw = line.rsplit(None, 1)
-        name = metric[len(PREFIX):].split("{", 1)[0]
-        if name not in ("bytes_total", "total", "failed_keys_total"):
+        name, _, raw_labels = metric[len(PREFIX):].partition("{")
+        if name not in FIELDS:
             continue
-        labels = dict(re.findall(r'(\w+)="([^"]*)"', metric))
-        operation = labels["operation"]
+        if not raw_labels.endswith("}"):
+            raise ValueError("invalid Mooncake Store labels")
+        labels = _labels(raw_labels[:-1])
+        owner = labels.get("model_name"), labels.get("engine")
+        operation, status = labels.get("operation"), labels.get("status")
+        if not all(owner) or owner not in counters.engines or not operation or not status:
+            raise ValueError("missing or mismatched Mooncake Store owner or operation labels")
+        series = counters.operations.setdefault((owner, operation, status), {})
+        if name in series:
+            raise ValueError(f"duplicate Mooncake Store metric {name}")
         value = float(raw)
-        if not math.isfinite(value) or value < 0:
+        if not math.isfinite(value) or value < 0 or not value.is_integer():
             raise ValueError("invalid Mooncake Store metric")
-        if name == "failed_keys_total" or (name == "total" and labels["status"] != "ok"):
+        series[name] = value
+        if name == "failed_keys_total" or (name == "total" and status != "ok"):
             counters["errors"] += value
-        if name == "bytes_total" and labels["status"] == "ok" and operation in ("save_put", "load_get"):
+        if name == "bytes_total" and status == "ok" and operation in TRANSFERS:
             counters[operation] += value
+    for key, series in counters.operations.items():
+        if len(series) != len(FIELDS):
+            raise ValueError(f"incomplete Mooncake Store operation metrics {key}")
     return counters
 
 
 def changes(before, after):
+    model = check_engines(before, after, side="store")
+    if not model or before.operations.keys() - after.operations.keys():
+        raise ValueError("missing Mooncake Store model or operation metrics")
+    external = set()
+    for owner, previous in before.engines.items():
+        current = after.engines[owner]
+        if EXTERNAL not in previous or EXTERNAL not in current:
+            raise ValueError(f"missing external KV metric {owner}")
+        if current[EXTERNAL] < previous[EXTERNAL]:
+            raise ValueError(f"external KV counter reset {owner}")
+        if current[EXTERNAL] > previous[EXTERNAL]:
+            external.add(owner)
     delta = {key: after[key] - before[key] for key in before}
-    if any(v < 0 for v in delta.values()) or delta["errors"]:
-        raise ValueError(f"store error or counter reset: {delta}")
+    delta["model_name"] = model
+    loads = set()
+    for key, series in after.operations.items():
+        owner, operation, status = key
+        # Core creates all four counters together on the first RPC.
+        previous = before.operations.get(key, {})
+        values = [series[name] - previous.get(name, 0) for name in FIELDS]
+        calls, keys, size, failures = values
+        if min(values) < 0 or failures or (status != "ok" and any(values)):
+            raise ValueError(f"store error or counter reset: {key} {values}")
+        if operation in TRANSFERS and any(values):
+            if not (calls and keys and size):
+                raise ValueError(f"inconsistent Mooncake Store calls, keys and bytes: {key}")
+            if operation == "load_get":
+                loads.add(owner)
+            for suffix, number in (("calls", calls), ("keys", keys)):
+                field = f"{operation}_{suffix}"
+                delta[field] = delta.get(field, 0) + number
+    # Either counter can arrive first. phase() waits for both before passing.
+    if loads and external and loads != external:
+        raise ValueError("load_get and external KV belong to different engines")
     return delta
 
 
@@ -46,6 +100,8 @@ def verify(writer, reader, expected, cold, warm):
         raise ValueError("writer or reader produced the wrong answer")
     if writer["external"] or writer["load_get"]:
         raise ValueError("cold request unexpectedly read cached KV")
+    if writer.get("model_name") != reader.get("model_name"):
+        raise ValueError("writer and reader model_name differ")
     if not (writer["save_put"] >= reader["load_get"] > 0 and reader["external"] > 0):
         raise ValueError("missing or inconsistent Mooncake Store transfer")
     if writer["errors"] or reader["errors"]:
@@ -65,7 +121,7 @@ def run(model, writer, reader, timeout=60):
 
     def phase(port, operation):
         base = f"http://127.0.0.1:{port}"
-        before = snapshot(request(base + "/metrics"))
+        before = snapshot(request(base + "/metrics"), expected_model=model)
         result = json.loads(request(base + "/v1/chat/completions", body))
         choice = result["choices"][0]
         if choice["finish_reason"] != "stop":
