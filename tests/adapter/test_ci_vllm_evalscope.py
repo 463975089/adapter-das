@@ -565,6 +565,22 @@ class SpeculativeWindowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected 1 decode engines"):
             self.inspect(start, end)
 
+    def test_require_every_engine_to_produce_new_drafts(self):
+        from tools import vllm_mooncake_probe as probe
+        from tools.vllm_evalscope import inspect_speculative
+
+        before = self.scrape() + self.scrape(1)
+        options = dict(model=self.model, draft_width=3, expected_decode_engines=2,
+                       require_active_decode_engines=True)
+        paths = [Mock(read_text=Mock(return_value=before)), Mock()]
+        paths[1].read_text.return_value = self.scrape(1) + self.scrape(0, 8, 13)
+        with self.assertRaisesRegex(ValueError, "decode engine 1"):
+            inspect_speculative(paths, **options)
+        paths[1].read_text.return_value = self.scrape(1, 6, 5) + self.scrape(0, 8, 13)
+        activity = inspect_speculative(paths, **options)["decode_activity"]
+        self.assertEqual(activity["0"][probe.DRAFTS], 4)
+        self.assertEqual(activity["1"][probe.ACCEPTED], 0)
+
     def test_per_engine_faults_cannot_cancel(self):
         start = self.scrape() + self.scrape(1)
         for end, error in (
@@ -707,7 +723,7 @@ def test_mooncake_dspark_per_engine_window(tmp_path, fault, error):
         assert delta["speculative"][probe.ACCEPTED] == 6
 
 
-def _dspark_window(tmp_path, fault=None, model_name="ds,flash"):
+def _dspark_window(tmp_path, fault=None, model_name="ds,flash", *, all_active=False):
     from tools import vllm_mooncake_probe as probe
 
     # One P engine with eight workers and eight D engines, six of them idle.
@@ -747,6 +763,12 @@ def _dspark_window(tmp_path, fault=None, model_name="ds,flash"):
                     del counts[probe.ERRORS[1]]
                 if engine == 7 and fault == "missing_spec":
                     del counts[probe.ACCEPTED]
+                if after and all_active:
+                    if engine != 7 or fault != "no_kv":
+                        counts[probe.EXTERNAL] += 1
+                    if engine != 7 or fault != "no_drafts":
+                        counts[probe.DRAFTS] += 1
+                        counts[probe.DRAFT_TOKENS] += 5
             for key, value in counts.items():
                 source = ',source="external_kv_transfer"' if key == probe.EXTERNAL else ""
                 rows.append(f"vllm:{key}{{{tags}{source}}} {value}")
@@ -755,6 +777,36 @@ def _dspark_window(tmp_path, fault=None, model_name="ds,flash"):
         return dest
 
     return [snapshot(side, after) for side in ("p", "d") for after in (False, True)]
+
+
+@pytest.mark.parametrize("fault", [None, "no_kv", "no_drafts"])
+def test_mooncake_engine_activity_uses_deltas(tmp_path, fault):
+    from tools import vllm_mooncake_probe as probe
+    from tools.vllm_evalscope import inspect_mooncake
+
+    paths = _dspark_window(tmp_path, fault, all_active=True)
+    opts = dict(expected_decode_engines=8, transfers_per_task=8, require_active_decode_engines=True)
+    if fault:
+        with pytest.raises(ValueError, match="decode engine 7"):
+            inspect_mooncake(paths, draft_width=5, **opts)
+    else:
+        activity = inspect_mooncake(paths, draft_width=5, **opts)["decode_activity"]
+        assert len(activity) == 8
+        assert activity["0"][probe.EXTERNAL] == 1
+        assert activity["7"][probe.DRAFT_TOKENS] == 5
+    if fault != "no_kv":
+        assert inspect_mooncake(paths, **opts)["decode_activity"]["7"] == {probe.EXTERNAL: 1}
+
+
+def test_activity_cli_requires_engine_count(tmp_path, monkeypatch, capsys):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.setattr("sys.argv", ["check", str(tmp_path), "--model", "test",
+                                    "--require-active-decode-engines"])
+    with pytest.raises(SystemExit) as error:
+        suite.main()
+    assert error.value.code == 2
+    assert "--require-active-decode-engines requires --expected-decode-engines" in capsys.readouterr().err
 
 
 def test_mooncake_rdma_cli_checks_raw_port_delta(tmp_path, monkeypatch, capsys):

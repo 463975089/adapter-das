@@ -27,6 +27,10 @@ HumanEval 按独占窗口采集。预热、直连和工具请求结束，等指�
 `--expected-decode-engines`（DP8 为 8），按配方填写 `--draft-width` 和双机的
 `--transfers-per-task`。拒绝缺失引擎、混合服务名、计数回退和非空闲窗口。
 推测计数增量仅证明该窗口执行了推测解码。独立记录每题精度和图调度结果。
+验收全部 DP 引擎时，同时传 `--expected-decode-engines N` 和
+`--require-active-decode-engines`。每个引擎在本窗口内都要有新增外部 KV
+（Mooncake）和新增草稿（指定草稿宽度时）。检查输出的 `decode_activity`。
+单请求探针仅检查引擎集合和端到端传输。全引擎覆盖留给并发评测。
 Mooncake Store 的两引擎内存回读、双节点 RDMA KV 传输、SSD 卸载分别举证。
 模型套件中的 MTP 用例以实际 `--served-model-name` 取指标，预热结束后取基线，
 只统计 G2 至 G4 的差值，随后才运行采样和图探针。PP 与 TP 的多个 rank 共用

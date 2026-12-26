@@ -181,7 +181,27 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
     return result
 
 
-def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1):
+def _decode_activity(before, after, *, mooncake, speculative):
+    """Report deltas only after identity, idle and reset checks on both snapshots."""
+    from tools import vllm_mooncake_probe as probe
+
+    counters = (probe.EXTERNAL,) if mooncake else ()
+    if speculative:
+        counters += probe.SPEC_COUNTERS
+    required = tuple(name for name in (probe.EXTERNAL, probe.DRAFTS) if name in counters)
+    activity = {}
+    for key, start in before.engines.items():
+        engine = key[1]
+        changes = {name: after.engines[key][name] - start[name] for name in counters}
+        for name in required:
+            if changes[name] <= 0:
+                raise ValueError(f"decode engine {engine} has no increase in {name}")
+        activity[engine] = changes
+    return activity
+
+
+def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
+                        require_active_decode_engines=False):
     """Count only drafts in a single service's isolated evaluation window."""
     from tools import vllm_mooncake_probe as probe
 
@@ -193,11 +213,14 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1)
     probe.check_engines(before, after, expected_engines=expected_decode_engines,
                         require_idle=True, expected_model=model)
     delta = probe.speculative_deltas(before, after, draft_width)
+    if require_active_decode_engines:
+        delta["decode_activity"] = _decode_activity(before, after, mooncake=False, speculative=True)
     return {**delta, "engines_checked": len(before.engines), "draft_width": draft_width}
 
 
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
-                     expected_decode_engines=None, expected_model=None, rdma_rx_counters=None):
+                     expected_decode_engines=None, expected_model=None, rdma_rx_counters=None,
+                     require_active_decode_engines=False):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -213,6 +236,8 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         raise ValueError("expected_decode_engines must be a positive integer")
     if rdma_rx_counters is not None and expected_decode_engines is None:
         raise ValueError("RDMA RX counters require expected_decode_engines")
+    if require_active_decode_engines and expected_decode_engines is None:
+        raise ValueError("decode activity requires expected_decode_engines")
     p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
     delta = probe.transfer_deltas(
         dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1),
@@ -228,6 +253,10 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         raise ValueError("Expected positive producer transfer bytes")
     if draft_width is not None:
         delta["speculative"] = probe.speculative_deltas(d0, d1, draft_width)
+    if require_active_decode_engines:
+        delta["decode_activity"] = _decode_activity(
+            d0, d1, mooncake=True, speculative=draft_width is not None,
+        )
     if rdma_rx_counters is not None:
         start, end = map(probe.read_rdma_bytes, rdma_rx_counters)
         delta["rdma"] = dict(side="decode", counter="port_rcv_data", scope="port-wide",
@@ -259,6 +288,9 @@ def main():
     parser.add_argument("--expected-decode-engines", type=int,
                         help="Require idle, labeled snapshots for --model with exactly this "
                              "many decode engines (e.g. 8 for DP8)")
+    parser.add_argument("--require-active-decode-engines", action="store_true",
+                        help="Require each expected engine to consume external KV for Mooncake "
+                             "and produce drafts when checking speculative decoding")
     parser.add_argument("--rdma-rx-counters", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="Raw port_rcv_data snapshots from the same decode HCA port. "
                              "Port-wide traffic includes unrelated requests.")
@@ -286,6 +318,8 @@ def main():
         parser.error("--expected-decode-engines requires a positive integer and a metrics window")
     if args.rdma_rx_counters and (not args.mooncake_metrics or args.expected_decode_engines is None):
         parser.error("--rdma-rx-counters requires --mooncake-metrics and --expected-decode-engines")
+    if args.require_active_decode_engines and args.expected_decode_engines is None:
+        parser.error("--require-active-decode-engines requires --expected-decode-engines")
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
@@ -296,11 +330,13 @@ def main():
             expected_decode_engines=args.expected_decode_engines,
             expected_model=args.model if args.expected_decode_engines is not None else None,
             rdma_rx_counters=args.rdma_rx_counters,
+            require_active_decode_engines=args.require_active_decode_engines,
         )
     elif args.speculative_metrics:
         result["speculative"] = inspect_speculative(
             args.speculative_metrics, model=args.model, draft_width=args.draft_width,
             expected_decode_engines=args.expected_decode_engines or 1,
+            require_active_decode_engines=args.require_active_decode_engines,
         )
     if args.graph_logs:
         from tools.vllm_model_suite import graph_evidence

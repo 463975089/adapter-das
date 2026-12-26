@@ -2,6 +2,30 @@
 
 入口全部归 Adapter，不修改 Core、Plugin 或上游测试。L1 宿主契约、L1.5 组件数值、L2 真实模型分别留证。
 
+### EvalScope 的 DP 引擎覆盖
+
+在独占评测窗口内，预热结束且指标刷新后保存两端的 `/metrics` 快照。执行
+HumanEval 前 32 题，待服务空闲且指标刷新后再保存一次。下例适用于
+DeepSeek V4.1 Flash 的 PCP8 + Layer Split 与 DP8 + DSpark5 组合。这里一次
+请求产生 8 次传输，其他连接器按实际传输协议设置，不能从 DP 数推导。
+
+```bash
+python -m tools.vllm_evalscope "$RUN" --model "$SERVED_MODEL" \
+  --minimum-passed 32 --require-thinking --require-reasoning-content \
+  --mooncake-metrics "$RUN/p.before" "$RUN/p.after" "$RUN/d.before" "$RUN/d.after" \
+  --transfers-per-task 8 --draft-width 5 --expected-decode-engines 8 \
+  --require-active-decode-engines --rdma-rx-counters "$RUN/rdma.before" "$RUN/rdma.after"
+```
+
+同一台 D 机器同一 HCA 端口的 `port_rcv_data` 原始整数分别保存在
+`rdma.before` 和 `rdma.after`。单服务验证改用 `--speculative-metrics`
+指定两份 D 快照，并移除 Mooncake、传输次数和 RDMA 参数。检查
+`decode_activity` 的逐引擎增量。草稿接受数可以为零，草稿数必须增加。
+Mooncake 还要求每个 D 引擎消费外部 KV。单次回执允许其他引擎空闲，
+沿用 `--expected-decode-engines` 单独核对上报的引擎集合。
+
+### GLM-5.3-Flash 的前端对照
+
 GLM-5.3-Flash 的模板即使收到 `enable_thinking=false` 也会产生思考段。
 清单中的 `reasoning_parser` 会传给官方 `--reasoning-parser` 参数并开启思考。
 检查响应中思考和最终答案确实分开，G3 仍要求最终答案精确匹配。保留
