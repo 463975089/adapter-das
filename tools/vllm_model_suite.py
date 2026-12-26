@@ -391,6 +391,9 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         if capture not in previous_log or capture in log:
             raise SuiteError("graph window requires a stable, already captured service")
     log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    worker_tables = log.count("HCU worker dispatch dp=")
+    if worker_tables and worker_tables != log.count("**CUDAGraph Stats:**"):
+        raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
     rows = re.findall(
@@ -408,6 +411,10 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     ready = captured and set(modes) == {expected_mode} and used == expected[expected_mode]
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
+    if worker_tables:
+        if sum(counts.values()) != worker_tables:
+            raise SuiteError("invalid worker dispatch statistics")
+        result["source"] = "worker_dispatch"
     if adjustments:
         result["worker_adjustments"] = [
             dict(requested=requested, backend=backend, resolved=resolved)

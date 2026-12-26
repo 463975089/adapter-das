@@ -185,6 +185,44 @@ def test_reject_unusable_reasoning_content_even_with_tokens(tmp_path, content):
         inspect_run(tmp_path, "/models/model", require_reasoning_content=True)
 
 
+@pytest.mark.parametrize("budget", [2, 3, -1])
+def test_request_thinking_budget(tmp_path, budget):
+    make_run(tmp_path)
+    (tmp_path / "configs").mkdir()
+    config = tmp_path / "configs/task_config.yaml"
+    expected = {"thinking_token_budget": budget}
+    config.write_text(json.dumps({"generation_config": {"extra_body": expected}}))
+    report = inspect_run(tmp_path, "/models/model", expected_generation=expected)
+    assert report["generation"] == expected
+    config.write_text(json.dumps({"generation_config": {"extra_body": {"chat_template_kwargs": expected}}}))
+    with pytest.raises(ValueError, match="missing generation option"):
+        inspect_run(tmp_path, "/models/model", expected_generation=expected)
+
+
+@pytest.mark.parametrize("budget", [0, 1, True, 2.0, -2])
+def test_reject_invalid_or_exceeded_thinking_budget(tmp_path, budget):
+    make_run(tmp_path)
+    (tmp_path / "configs").mkdir()
+    expected = {"thinking_token_budget": budget}
+    (tmp_path / "configs/task_config.yaml").write_text(json.dumps({"generation_config": {"extra_body": expected}}))
+    with pytest.raises(ValueError, match="thinking_token_budget"):
+        inspect_run(tmp_path, "/models/model", expected_generation=expected)
+
+
+def test_missing_usage_cannot_prove_zero_budget(tmp_path):
+    make_run(tmp_path)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        del row["model_output"]["usage"]["reasoning_tokens"]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (tmp_path / "configs").mkdir()
+    expected = {"thinking_token_budget": 0}
+    (tmp_path / "configs/task_config.yaml").write_text(json.dumps({"generation_config": {"extra_body": expected}}))
+    with pytest.raises(ValueError, match="Missing reasoning usage"):
+        inspect_run(tmp_path, "/models/model", expected_generation=expected)
+
+
 def test_generation_settings(tmp_path):
     make_run(tmp_path)
     directory = tmp_path / "configs"

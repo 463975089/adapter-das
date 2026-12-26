@@ -7,6 +7,19 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、没有调度表时，
+保留本轮缺证结论。在 Adapter 源码可导入的环境另开诊断服务，增加
+`--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。每个 DP 引擎
+仅取输出 rank 对应的 Core 批次统计。先在就绪后保存日志，再发请求，结束后保存
+同一份日志的完整副本，用 `--graph-logs BEFORE AFTER` 比较。拒绝混入两路计数。
+该扩展逐批记录，只用于观测调度模式，不能代表底层图回放次数或吞吐基准。
+上游前端能直接输出调度表时去掉扩展。
+
+思考耗尽输出空间时保留原轮。在 EvalScope 的 `extra_body` 单独设置官方
+`thinking_token_budget`，在 `--expected-generation` 顶层核对同一整数。
+不能把它放入 `chat_template_kwargs`。按题分别检查思考内容、计量、正文、
+停止原因和执行正确性。限制思考后仍要验证输出格式，不以预算合规替代精度。
+
 数值回归先跑默认 `ci/vllm_extended.sh vllm-numerics`，保留退出码和原始
 `summary.json`。CPU FP32 参照每次只使用对应引擎已经生成的前缀。定位时比较
 总控关闭、开启和默认三组的最差输入、生成步（从 1 开始）、Top20 加尾部的

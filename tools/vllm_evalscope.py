@@ -89,6 +89,12 @@ def _generation(root, expected):
             "repetition_penalty", "presence_penalty", "batch_size", "timeout", "retries")
     actual = {k: config[k] for k in keys if type(config.get(k)) in (int, float)}
     extra = config.get("extra_body") or {}
+    # This is a request sampling parameter, not a chat-template option.
+    budget = extra.get("thinking_token_budget")
+    if budget is not None:
+        if type(budget) is not int or budget < -1:
+            raise ValueError("Invalid thinking_token_budget")
+        actual["thinking_token_budget"] = budget
     template = extra.get("chat_template_kwargs") or {}
     if template.get("reasoning_effort") in ("low", "medium", "high", "xhigh"):
         actual["reasoning_effort"] = template["reasoning_effort"]
@@ -97,6 +103,8 @@ def _generation(root, expected):
     if not isinstance(expected, dict) or not expected:
         raise ValueError("Expected generation settings must be a nonempty JSON object")
     for key, value in expected.items():
+        if key == "thinking_token_budget" and type(value) is not int:
+            raise ValueError("Expected an integer thinking_token_budget")
         if (key not in actual or actual[key] != value
                 or isinstance(actual[key], bool) != isinstance(value, bool)):
             raise ValueError(f"Unexpected or missing generation option: {key}")
@@ -160,6 +168,14 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
                   empty_answers=empty, repeated_tail=repeated, results=items)
     if expected_generation is not None:
         result["generation"] = _generation(root, expected_generation)
+        budget = expected_generation.get("thinking_token_budget", -1)
+        if budget >= 0:
+            for item in items:
+                task = item["task_id"]
+                if preds[task]["model_output"]["usage"].get("reasoning_tokens") is None:
+                    raise ValueError(f"Missing reasoning usage for {task}")
+                if item["reasoning_tokens"] > budget:
+                    raise ValueError(f"Reported reasoning usage exceeds thinking_token_budget for {task}")
     return result
 
 
