@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check structured tool use via a vLLM service without logging reasoning."""
 import argparse
+from http.client import IncompleteRead
 import ipaddress
 import json
 import re
@@ -20,34 +21,129 @@ def _host(value):
     raise argparse.ArgumentTypeError("expected a hostname or IP address without a URL or port")
 
 
-def check_call(reply, *, require_thinking=True, tool_choice="auto"):
+def stream_reply(response):
+    """Reassemble one OpenAI chat stream without exporting assistant text."""
+    reasoning, name, arguments = [], [], []
+    finish = call_id = call_type = usage = None
+    done = False
+    for raw in response:
+        line = raw.decode("utf-8").strip()
+        if not line or line.startswith(":"):
+            continue
+        if done or not line.startswith("data:"):
+            raise ValueError("unexpected stream event")
+        data = line[5:].strip()
+        if data == "[DONE]":
+            done = True
+            continue
+        chunk = json.loads(data)
+        if not isinstance(chunk, dict) or "error" in chunk:
+            raise ValueError("invalid stream chunk")
+        choices = chunk.get("choices")
+        if choices == []:
+            # include_usage emits a chunk with no choices after the finish.
+            if finish is None or usage is not None or not isinstance(chunk.get("usage"), dict):
+                raise ValueError("unexpected usage chunk")
+            usage = chunk["usage"]
+            continue
+        if finish is not None or not isinstance(choices, list) or len(choices) != 1:
+            raise ValueError("expected one active stream choice")
+        choice = choices[0]
+        if not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0:
+            raise ValueError("unexpected choice index")
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            raise ValueError("invalid stream delta")
+        finish = choice.get("finish_reason")
+        reasoning.append(delta.get("reasoning") or delta.get("reasoning_content") or "")
+        calls = delta.get("tool_calls") or []
+        if not calls:
+            continue
+        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+            raise ValueError("expected one tool call")
+        call = calls[0]
+        if (type(call.get("index")) is not int or call["index"] != 0
+                or call.get("type") not in (None, "function")):
+            raise ValueError("unexpected tool call")
+        if call.get("id") is not None:
+            if not isinstance(call["id"], str) or call_id not in (None, call["id"]):
+                raise ValueError("mixed call IDs")
+            call_id = call["id"]
+        call_type = call.get("type") or call_type
+        function = call.get("function") or {}
+        if not isinstance(function, dict):
+            raise ValueError("invalid function delta")
+        name.append(function.get("name") or "")
+        arguments.append(function.get("arguments") or "")
+    if not done or finish is None:
+        raise ValueError("incomplete stream")
+    function = dict(name="".join(name), arguments="".join(arguments))
+    message = dict(tool_calls=[dict(type=call_type, function=function)], reasoning="".join(reasoning))
+    return dict(choices=[dict(message=message, finish_reason=finish)], usage=usage)
+
+
+def _usage_counts(usage):
+    """Keep token accounting, never free text or error messages from a peer."""
+    if not isinstance(usage, dict):
+        return None
+    counts = {}
+    for key, value in usage.items():
+        if key.endswith("_tokens") and (type(value) is int or value is None):
+            counts[key] = value
+        elif key in ("completion_tokens_details", "prompt_tokens_details"):
+            counts[key] = _usage_counts(value)
+    return counts
+
+
+def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reasoning_usage=False):
     """Require one structured call. Do not execute it or print model text."""
     if not isinstance(reply, dict):
         reply = {}
     choices = reply.get("choices") or []
-    choice = choices[0] if len(choices) == 1 else {}
+    choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else {}
+    if not isinstance(choice, dict):
+        choice = {}
     message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        message = {}
     calls = message.get("tool_calls") or []
     reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
-    function = calls[0].get("function", {}) if len(calls) == 1 else {}
+    call = calls[0] if isinstance(calls, list) and len(calls) == 1 else {}
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict):
+        function = {}
     try:
         arguments = json.loads(function.get("arguments", "{}"))
     except (TypeError, ValueError):
         arguments = {}
     # Mirror vLLM's resolve_finish_reason for a forced single function.
     expected_finish = "stop" if tool_choice == "named" else "tool_calls"
+    finish = choice.get("finish_reason")
     structured = (
-        len(calls) == 1 and calls[0].get("type") == "function"
+        isinstance(call, dict) and call.get("type") == "function"
         and function.get("name") == "lookup_order"
         and arguments == {"order_id": 4731}
         and type(arguments["order_id"]) is int
-        and choice.get("finish_reason") == expected_finish
+        and finish == expected_finish
     )
+    if not isinstance(reasoning, str):
+        reasoning = ""
     has_reasoning = bool(reasoning.strip())
-    return dict(reasoning_chars=len(reasoning), structured_ok=structured,
-                has_reasoning=has_reasoning,
-                tool_ok=structured and (not require_thinking or has_reasoning),
-                finish_reason=choice.get("finish_reason"), tokens=reply.get("usage"))
+    result = dict(reasoning_chars=len(reasoning), structured_ok=structured,
+                  has_reasoning=has_reasoning,
+                  tool_ok=structured and (not require_thinking or has_reasoning),
+                  finish_reason=finish if finish in ("stop", "tool_calls", "length", "content_filter") else None,
+                  tokens=_usage_counts(reply.get("usage")))
+    if require_reasoning_usage:
+        usage = reply.get("usage")
+        details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+        count = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        total = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        result["reasoning_usage_ok"] = (
+            type(count) is int and type(total) is int and 0 < count <= total
+        )
+        result["tool_ok"] &= result["reasoning_usage_ok"]
+    return result
 
 
 def main():
@@ -68,6 +164,10 @@ def main():
     parser.add_argument("--effort", choices=("high", "xhigh", "low"))
     parser.add_argument("--without-thinking", action="store_true",
                         help="Do not require reasoning from a non-reasoning checkpoint")
+    parser.add_argument("--stream", action="store_true",
+                        help="Validate a streamed tool call and request the final usage chunk")
+    parser.add_argument("--require-reasoning-usage", action="store_true",
+                        help="Require a positive reasoning token count within the completion length")
     parser.add_argument("--compute-order", action="store_true",
                         help="Derive the ID before making the same structured call")
     args = parser.parse_args()
@@ -116,6 +216,8 @@ def main():
         payload["top_k"] = args.top_k
     if args.effort:
         payload["chat_template_kwargs"] = {"reasoning_effort": args.effort}
+    if args.stream:
+        payload.update(stream=True, stream_options=dict(include_usage=True))
     request = urllib.request.Request(
         f"http://{args.host}:{args.port}/v1/chat/completions",
         json.dumps(payload).encode(),
@@ -123,12 +225,15 @@ def main():
     )
     with urllib.request.urlopen(request, timeout=420) as response:
         try:
-            reply = json.load(response)
-        except json.JSONDecodeError:
-            raise SystemExit("empty or invalid JSON response") from None
+            reply = stream_reply(response) if args.stream else json.load(response)
+        except (ValueError, TypeError, IncompleteRead):
+            raise SystemExit("invalid or incomplete SSE response" if args.stream
+                             else "empty or invalid JSON response") from None
     result = check_call(reply, require_thinking=not args.without_thinking,
-                        tool_choice=args.tool_choice)
+                        tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
     result["tool_choice"] = args.tool_choice
+    if args.stream:
+        result["stream"] = True
     if args.no_parallel_tool_calls:
         result["parallel_tool_calls"] = False
     print(json.dumps(result))

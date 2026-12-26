@@ -493,6 +493,25 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
 
+    def test_graph_window_preserves_worker_backend_decision(self):
+        warning = ("CUDAGraphMode.FULL_AND_PIECEWISE is not supported with Step5CSABackend "
+                   "backend (support: AttentionCGSupport.NEVER); setting cudagraph_mode="
+                   "PIECEWISE because attention is compiled piecewise\n")
+        start = warning * 2 + "Graph capturing finished in 7 secs\n"
+        window = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                  "| 4 | 4 | 0 | PIECEWISE | 32 |\n")
+        report = suite.graph_evidence(start + window, previous_log=start)
+        self.assertEqual(report["worker_adjustments"], [
+            dict(requested="FULL_AND_PIECEWISE", backend="Step5CSABackend", resolved="PIECEWISE")
+        ])
+        self.assertEqual(report["verdict"], "FAIL")
+        full = "| 1 | 1 | 0 | FULL | 1 |\n"
+        self.assertEqual(suite.graph_evidence(start + window + full)["verdict"], "FAIL")
+        pw = window.replace("FULL_AND_PIECEWISE", "PIECEWISE")
+        self.assertEqual(suite.graph_evidence(start + pw, expected_mode="PIECEWISE")["verdict"], "PASS")
+        disabled = start.replace("mode=PIECEWISE", "mode=NONE")
+        self.assertEqual(suite.graph_evidence(disabled + pw, expected_mode="PIECEWISE")["verdict"], "FAIL")
+
     def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
         r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
              "gates": dict.fromkeys(suite.GATES, "PASS"),

@@ -376,6 +376,14 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
     capture = "Graph capturing finished in "
     captured = capture in log
+    # Core can narrow the graph mode inside each worker after the API
+    # process has already recorded its requested mode. Keep the worker
+    # decision as evidence even when it precedes the measured interval.
+    adjustments = set(re.findall(
+        r"CUDAGraphMode\.([A-Z_]+) is not supported with ([\w.]+) backend "
+        r"\(support: AttentionCGSupport\.NEVER\); setting cudagraph_mode=(PIECEWISE|NONE)\b",
+        log,
+    ))
     if previous_log is not None:
         if not previous_log or not log.startswith(previous_log):
             raise SuiteError("graph logs do not belong to the same append-only run")
@@ -399,8 +407,16 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     ready = captured and set(modes) == {expected_mode} and used == expected[expected_mode]
-    return {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts,
-            "verdict": "PASS" if ready else "FAIL"}
+    result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
+    if adjustments:
+        result["worker_adjustments"] = [
+            dict(requested=requested, backend=backend, resolved=resolved)
+            for requested, backend, resolved in sorted(adjustments)
+        ]
+        # Never claim full graph coverage when the worker rejected it.
+        ready = ready and all(mode == expected_mode for _, _, mode in adjustments)
+    result["verdict"] = "PASS" if ready else "FAIL"
+    return result
 
 
 def exercise_graphs(base, name):

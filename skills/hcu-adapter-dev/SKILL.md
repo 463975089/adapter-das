@@ -65,6 +65,18 @@ DCP 分片。覆盖不同查询宽度、空分片、混合预填充、图回放�
 另外用 `python -m tools.vllm_tool_probe "$PORT" "$MODEL"` 检查结构化工具请求。
 直接给出订单号时，可能立即调用工具。分别记录 structured_ok、has_reasoning 和
 tool_ok。可另加 `--compute-order`，要求先算出同一个订单号再调用，保留两组结果。
+对 Step-5 等在提示中已开启思考的模型，分别验证流式和非流式工具调用。检查最终
+usage 中的思考 token 数为正整数且不超过该次输出总数。流式返回必须有结束事件，
+并合并为一个函数与一组有效参数。只保留计数及判定结果。
+对于图模式，检查 `worker_adjustments` 和实测调度次数。若服务仍显示
+`FULL_AND_PIECEWISE`，而 Worker 已因后端能力切到 `PIECEWISE`，须分别
+记录两者。不得更改预期模式来消除双图验收失败，也不得强制后端使用不支持的 FULL。
+
+```bash
+python -m tools.vllm_tool_probe "$PORT" "$MODEL" --compute-order --require-reasoning-usage
+python -m tools.vllm_tool_probe "$PORT" "$MODEL" --compute-order --require-reasoning-usage --stream
+```
+
 双节点分别检查直连 D 端和经过 P、D 代理的结果。采集完工具请求后再取指标基线。
 非思考模型给探针加 `--without-thinking`，报告检查时去掉 `--require-thinking`。
 正确率门槛使用事先确定的基线，

@@ -344,6 +344,117 @@ def test_tool_rejects_empty_response_even_without_thinking(monkeypatch, body):
     assert exc.value.code
 
 
+def _tool_events(finish="tool_calls", count=12):
+    def chunk(**delta):
+        return dict(choices=[dict(index=0, delta=delta, finish_reason=None)], usage=None)
+
+    return [
+        chunk(role="assistant", reasoning="hidden "),
+        chunk(reasoning_content="thought", content="private answer"),
+        chunk(tool_calls=[dict(index=0, id="call-a", type="function",
+                               function=dict(name="lookup_", arguments=""))]),
+        chunk(tool_calls=[dict(index=0, function=dict(name="order", arguments='{"order_'))]),
+        chunk(tool_calls=[dict(index=0, function=dict(arguments='id":4731}'))]),
+        dict(choices=[dict(index=0, delta={}, finish_reason=finish)]),
+        dict(choices=[], usage=dict(completion_tokens=27,
+                                    completion_tokens_details=dict(reasoning_tokens=count))),
+    ]
+
+
+def _tool_sse(events, done=True):
+    import io
+    chunks = "".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events)
+    return io.BytesIO((": keep-alive\n\n" + chunks + ("data: [DONE]\n\n" if done else "")).encode())
+
+
+@pytest.mark.parametrize("mode,finish", [
+    ("auto", "tool_calls"), ("required", "tool_calls"), ("named", "stop"),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_usage_and_stream(monkeypatch, capsys, mode, finish, stream):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    events = _tool_events(finish)
+
+    def reply(request, timeout):
+        payload = json.loads(request.data)
+        if stream:
+            assert payload["stream"] is True and payload["stream_options"] == {"include_usage": True}
+            return _tool_sse(events)
+        assert "stream" not in payload and "stream_options" not in payload
+        call = dict(type="function", function=dict(name="lookup_order", arguments='{"order_id":4731}'))
+        message = dict(tool_calls=[call], reasoning="hidden thought", content="private answer")
+        return io.BytesIO(json.dumps(dict(choices=[dict(message=message, finish_reason=finish)],
+                                          usage=events[-1]["usage"])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
+    argv = ["probe", "8000", "model", "--tool-choice", mode, "--require-reasoning-usage"]
+    monkeypatch.setattr("sys.argv", argv + (["--stream"] if stream else []))
+    probe.main()
+    output = capsys.readouterr().out
+    assert "hidden" not in output and "thought" not in output and "private" not in output
+    result = json.loads(output)
+    assert result["tool_ok"] and result["reasoning_usage_ok"] and result["structured_ok"]
+    assert result["reasoning_chars"] == len("hidden thought")
+    assert result["tokens"] == events[-1]["usage"]
+    assert result.get("stream", False) is stream
+    events[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"] = 0
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    result = json.loads(capsys.readouterr().out)
+    assert exc.value.code == 1 and result["structured_ok"] and not result["tool_ok"]
+    assert not result["reasoning_usage_ok"]
+
+
+@pytest.mark.parametrize("count", [None, 0, -1, 1.5, True, "3", 28])
+def test_tool_usage_requires_positive_integer(count):
+    from tools import vllm_tool_probe as probe
+
+    reply = probe.stream_reply(_tool_sse(_tool_events(count=count)))
+    assert probe.check_call(reply)["tool_ok"]
+    assert not probe.check_call(reply, require_reasoning_usage=True)["tool_ok"]
+
+
+@pytest.mark.parametrize("fault", [
+    "empty", "truncated", "no_finish", "no_done", "missing_usage", "broken_event",
+    "second_index", "second_id", "second_call", "second_choice", "bad_args", "after_finish",
+])
+def test_tool_stream_rejects_incomplete_or_mixed_calls(monkeypatch, capsys, fault):
+    from tools import vllm_tool_probe as probe
+
+    events = _tool_events("length" if fault == "truncated" else "tool_calls")
+    fragments = events[3]["choices"][0]["delta"]["tool_calls"]
+    if fault == "empty":
+        events = []
+    elif fault == "no_finish":
+        del events[-2:]
+    elif fault == "missing_usage":
+        events.pop()
+    elif fault == "second_index":
+        fragments[0]["index"] = 1
+    elif fault == "second_id":
+        fragments[0]["id"] = "call-b"
+    elif fault == "second_call":
+        fragments.append(dict(index=1, id="call-b"))
+    elif fault == "second_choice":
+        events[3]["choices"][0]["index"] = 1
+    elif fault == "bad_args":
+        del events[4]
+    elif fault == "after_finish":
+        events.insert(-1, events[0])
+    elif fault == "broken_event":
+        events.insert(2, dict(error="private error"))
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: _tool_sse(events, fault != "no_done"))
+    monkeypatch.setattr("sys.argv", ["probe", "8000", "model", "--stream", "--require-reasoning-usage"])
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    captured = capsys.readouterr()
+    assert exc.value.code
+    for text in ("hidden", "thought", "private", "call-a", "call-b"):
+        assert text not in captured.out + captured.err + str(exc.value)
+
+
 @pytest.mark.parametrize('options,expected', [
     ([], {'top_p': 1.0}),
     (['--top-p', '0.95', '--top-k', '0'], {'top_p': 0.95, 'top_k': 0}),
