@@ -7,6 +7,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+按 vLLM 的 L1、L1.5、L2 清单和实际调用路径安排补测。仓库级 CPU 跳过清单
+覆盖多个框架，先将节点映射到 vLLM 用例。仅被 SGLang 调用的用例单独归档，
+不为消除这些跳过项安装依赖或占用 vLLM 的卡。共享算子从 vLLM 入口复现。
+原始厂商接口、适配后接口和整模分别报告。重叠用例按节点去重。
+
+实机报告分别记录测试脚本提交、安装包版本和实际导入路径。L1 校验来源失败时，
+先核对安装包与源码内容，在独立目录按预期路径加载，再运行全量分片和汇总。
+换卡型或更换安装包后，保留旧结果的版本和设备信息，单独列出尚未复测项。
+
 双机先在 P、D 各运行 `python -S -m tools.vllm_pd_checkpoint scan "$MODEL" --full --workers 8`，
 分别保存 JSON，再运行 `python -S -m tools.vllm_pd_checkpoint compare p.json d.json`。
 共享盘带宽紧张时减小并发，默认单线程。两轮都要读完，保持逐文件摘要稳定，
