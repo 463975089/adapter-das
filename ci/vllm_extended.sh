@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 case "$1" in
   vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]] ;;
   parallel) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){1,2}$ ]] ;;
+  vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$HCU_GPU_IDS" =~ ^(0|[1-9][0-9]*)$ ]] ;;
   vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
   vllm-readiness|vllm-observe|vllm-numerics) [[ "$HCU_GPU_IDS" != *,* ]] ;;
   *) exit 2 ;;
@@ -39,6 +40,13 @@ if [[ -n "${HCU_VLLM_MODEL_ROOT:-}" ]]; then
   model_args+=(--model-root "$HCU_VLLM_MODEL_ROOT")
 fi
 case "$1" in
+  vllm-kv-*)
+    unset VLLM_PLUGINS
+    export HCU_ADAPTER_HOST=none
+    python3 -m ci.vllm_kv_report --arch "${1#vllm-kv-}" --device "$HCU_GPU_IDS" \
+      --out "$OUTPUT_DIR" "${model_args[@]}"
+    exit 0
+    ;;
   vllm-pp-mtp-*)
     unset VLLM_PLUGINS
     export HCU_ADAPTER_HOST=none

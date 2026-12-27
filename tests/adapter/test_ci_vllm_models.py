@@ -946,11 +946,40 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaises(SystemExit):
                 suite.main(["--compare-graphs", "--compilation-config", raw])
 
+    def test_prefill_capture_diagnostic_checks_engine_and_preserves_decode(self):
+        key = suite.PREFILL_SIZES
+        sizes = [1, 2, 3, 4, 5, 6, 7, 8, 16]
+        config = {key: sizes}
+        self.assertTrue(suite._graph_diagnostic(config))
+        for invalid in (None, False, [], [0], [True], [1, 3.0], [4, 3], [1, 1], [1, "2"]):
+            self.assertFalse(suite._graph_diagnostic({key: invalid}))
+        for extra in ({"backend": "eager"}, {"cudagraph_mode": "NONE"}):
+            self.assertFalse(suite._graph_diagnostic({**config, **extra}))
+        case = {"id": "short", "tp": 1, "compilation_config": config, "verify_graphs": True}
+        self.assertNotIn("--compilation-config", suite.server_argv(dict(case, eager=True), "/m", 1, "m"))
+        command = suite.server_argv(case, "/m", 1, "m")
+        self.assertEqual(json.loads(command[command.index("--compilation-config") + 1]), config)
+        header = "Initializing a V1 LLM engine: compilation_config="
+        valid = header + repr({"mode": "VLLM_COMPILE", key: sizes})
+        self.assertEqual(suite.runtime_evidence(case, valid, {})[key], sizes)
+        core = (header + "{'mode': <CompilationMode.VLLM_COMPILE: 3>, "
+                "'passes': {'nested': [1, 2], 'note': 'brace }'}, "
+                f"'{key}': {sizes}, 'backend': 'inductor'" + "}, kernel_config=KernelConfig()")
+        self.assertEqual(suite.runtime_evidence(case, core, {})[key], sizes)
+        for invalid in (repr(config), header + "{}", header + repr({key: [1, 2, 4, 8]}),
+                        header + repr({"nested": config}),
+                        header + repr({key: None}) + ", kernel_config=" + repr(config),
+                        header + repr({key: [1]}) + ", kernel_config=" + repr(config),
+                        header + repr(config)[:-1], header + f"{{'{key}': {sizes}, '{key}': {sizes}}}",
+                        valid + "\n" + header + repr({key: []})):
+            with self.assertRaises(suite.SuiteError):
+                suite.runtime_evidence(case, invalid, {})
+
     def test_output_head_override_applies_to_both_launches_only_by_explicit_request(self):
         case = {"id": "demo", "tp": 1, "path": "demo"}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cases.json"
-            for key in ("hf_overrides", "compilation_config"):
+            for key in ("hf_overrides", "compilation_config", "probe_logprobs"):
                 path.write_text(json.dumps({"schema_version": 1, "defaults": {key: {}}, "models": [case]}))
                 with self.assertRaises(suite.SuiteError):
                     suite.load_models(path)
@@ -1053,6 +1082,58 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.subTest(reply=reply), patch.object(suite, "http_json", side_effect=[good, reply]):
                 with self.assertRaises(suite.SuiteError):
                     suite.exercise_graphs("unused", "test")
+
+    def test_probe_logprobs_requires_graph_pair_and_reproduced_text(self):
+        with self.assertRaises(SystemExit):
+            suite.main(["--probe-logprobs"])
+        score = {"tokens": [" 9", "\n"], "token_logprobs": [-0.1, -1.5],
+                 "top_logprobs": [{" 9": -0.1, "B": -5, "C": -6, "D": -7, "E": -8},
+                                   {"\n": -1.5, ".": -1.5, ",": -2, "A": -3, "B": -4}]}
+        choice = {"index": 0, "text": " 9\n", "finish_reason": "stop", "logprobs": score}
+        response = {"choices": [choice], "usage": {"completion_tokens": 2}}
+        with patch.object(suite, "http_json", return_value=response) as request:
+            replay = suite.exercise_graphs("unused", "test", replay_of=[" 9\n", " 9\n"])
+            self.assertTrue(all(call.args[2]["logprobs"] == 5 for call in request.call_args_list))
+            self.assertEqual(replay[0][1]["top_logprobs"]["."], -1.5)
+            with self.assertRaisesRegex(suite.SuiteError, "did not reproduce"):
+                suite.exercise_graphs("unused", "test", replay_of=[" 9\n", " 9."])
+        for invalid in (
+            None, {}, dict(score, tokens=[" 9", "."]), dict(score, token_logprobs=[True, -1.5]),
+            dict(score, top_logprobs=[{}, {}]), dict(score, top_logprobs=[None, None]),
+            dict(score, top_logprobs=[dict(score["top_logprobs"][0], B=-0.05),
+                                      score["top_logprobs"][1]]),
+            dict(score, token_logprobs=[float("nan"), -1.5]),
+            dict(score, token_logprobs=[-0.1, -1.6]),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(suite.SuiteError):
+                suite._probe_scores(dict(choice, logprobs=invalid), 2)
+
+    def test_logprob_diagnostic_preserves_strict_g5_and_counts_tokens(self):
+        gates = dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS")
+        response = {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]}
+        record = {"verdict": "PASS", "model_config_sha256": "a", "gates": gates,
+                  "responses": response, "graphs": {"verdict": "PASS"},
+                  "graph_probes": [" 3", " 9."],
+                  "probe_logprobs": [[{"token": " 3"}], [{"token": " 9"}, {"token": "."}]]}
+        other = dict(record, graph_probes=[" 3", " 9\n"],
+                     probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}, {"token": "\n"}]])
+        result = suite.compare_graphs(record, other)
+        self.assertEqual(result["probe_differences"][0]["first_diff_char"], 2)
+        self.assertEqual(result["token_differences"][0]["first_diff_token"], 1)
+        self.assertEqual(result["gates"]["G5-graph"], "FAIL")
+        self.assertEqual(result["verdict"], "FAIL")
+        shorter = dict(record, graph_probes=[" 3", " 9"],
+                       probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}]])
+        diff = suite.compare_graphs(record, shorter)["token_differences"][0]
+        self.assertEqual(diff["first_diff_token"], 1)
+        self.assertIsNone(diff["default"])
+        missing = dict(record, gates=dict.fromkeys(suite.GATES, "PASS"))
+        missing.pop("probe_logprobs")
+        result = suite.compare_graphs(record, missing)
+        self.assertEqual(result["gates"]["G5-graph"], "PASS")
+        self.assertEqual(result["gates"]["probe-logprobs"], "FAIL")
+        self.assertNotIn("token_differences", result)
+        self.assertEqual(result["verdict"], "FAIL")
 
     def test_missing_weights_emits_four_failed_gates(self):
         with tempfile.TemporaryDirectory() as temp:

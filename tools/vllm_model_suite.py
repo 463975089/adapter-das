@@ -7,7 +7,9 @@ from collections import Counter
 import hashlib
 import importlib.metadata
 import importlib.util
+import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import sysconfig
 import time
+import tokenize
 import urllib.error
 import urllib.request
 import uuid
@@ -301,6 +304,47 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     return response
 
 
+PREFILL_SIZES = "prefill_cudagraph_capture_token_sizes"
+
+
+def _graph_diagnostic(config):
+    if config in ({"backend": "eager"}, {"backend": "inductor"}):
+        return True
+    if not isinstance(config, dict) or set(config) != {PREFILL_SIZES}:
+        return False
+    sizes = config[PREFILL_SIZES]
+    return (isinstance(sizes, list) and bool(sizes)
+            and all(type(size) is int and size > 0 for size in sizes)
+            and sizes == sorted(set(sizes)))
+
+
+def _confirms_prefill_sizes(line, sizes):
+    # Core's repr includes enums such as <CompilationMode.VLLM_COMPILE: 3>.
+    # Tokenize the outer dict, decoding only the requested list as JSON.
+    marker = re.search(r"\bcompilation_config=(?=\{)", line)
+    if not marker:
+        return False
+    config = line[marker.end():]
+    depth = 0
+    found = False
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(config).readline):
+            if token.string in ("{", "(", "["):
+                depth += 1
+            elif token.string in ("}", ")", "]"):
+                depth -= 1
+                if depth == 0:
+                    return found and token.string == "}"
+            elif depth == 1 and token.string in (f"'{PREFILL_SIZES}'", f'"{PREFILL_SIZES}"'):
+                match = re.match(r"\s*:\s*(\[[0-9,\s]*\])\s*[,}]", config[token.end[1]:])
+                if found or not match or json.loads(match[1]) != sizes:
+                    return False
+                found = True
+    except (tokenize.TokenError, ValueError):
+        return False
+    return False
+
+
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
@@ -311,7 +355,11 @@ def runtime_evidence(case, log, model_config):
         configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
         if not configs:
             raise SuiteError("missing engine configuration evidence")
-        if compiler:
+        if compiler and PREFILL_SIZES in compiler:
+            if not all(_confirms_prefill_sizes(line, compiler[PREFILL_SIZES]) for line in configs):
+                raise SuiteError("engine did not confirm prefill capture sizes")
+            evidence[PREFILL_SIZES] = compiler[PREFILL_SIZES]
+        elif compiler:
             # Ignore frontend arguments and backends from nested configs.
             pattern = re.compile(r"""\bcompilation_config=\{[^{}]*?["']backend["']\s*:\s*["']([^"']+)["']""")
             for line in configs:
@@ -535,14 +583,17 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     return result
 
 
-def exercise_graphs(base, name):
+def exercise_graphs(base, name, *, replay_of=None):
     """Use short prefills below the capture limit, with changing inputs."""
     outputs = []
     budget = 4
-    for prompt in GRAPH_PROMPTS:
-        response = http_json(base, "/v1/completions", {
-            "model": name, "prompt": prompt, "temperature": 0, "max_tokens": budget,
-        })
+    for i, prompt in enumerate(GRAPH_PROMPTS):
+        payload = {"model": name, "prompt": prompt, "temperature": 0, "max_tokens": budget}
+        if replay_of is not None:
+            payload["logprobs"] = 5
+        response = http_json(base, "/v1/completions", payload)
+        if not isinstance(response, dict):
+            raise SuiteError("expected a graph completion response")
         choices = response.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise SuiteError("expected one completion on graph probe")
@@ -556,8 +607,50 @@ def exercise_graphs(base, name):
                 or type(tokens) is not int or not 1 <= tokens <= budget
                 or (finish == "length" and tokens != budget)):
             raise SuiteError("incomplete completion on graph probe")
-        outputs.append(choice["text"])
+        if replay_of is None:
+            outputs.append(choice["text"])
+        else:
+            if choice["text"] != replay_of[i]:
+                raise SuiteError(f"logprobs replay did not reproduce probe {i}")
+            outputs.append(_probe_scores(choice, tokens))
     return outputs
+
+
+def _probe_scores(choice, count):
+    """Only accept candidates for the exact text, with real token boundaries."""
+    data = choice.get("logprobs")
+    fields = ("tokens", "token_logprobs", "top_logprobs")
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(k), list) and len(data[k]) == count for k in fields
+    ):
+        raise SuiteError("incomplete graph probe logprobs")
+    tokens = data["tokens"]
+    if not all(isinstance(t, str) and t for t in tokens) or "".join(tokens) != choice["text"]:
+        raise SuiteError("graph probe tokens do not reconstruct the response")
+    steps = []
+    for token, score, top in zip(tokens, data["token_logprobs"], data["top_logprobs"]):
+        if (not isinstance(top, dict) or len(top) != 5 or token not in top
+                or not all(isinstance(t, str) for t in top)
+                or not all(type(p) in (int, float) and math.isfinite(p) and p <= 0
+                           for p in (score, *top.values()))
+                or top[token] != max(top.values())
+                or not math.isclose(top[token], score, abs_tol=1e-6)):
+            raise SuiteError("invalid graph probe top-5 scores")
+        steps.append({"token": token, "logprob": score, "top_logprobs": top})
+    return steps
+
+
+def _first_token_differences(left, right):
+    """Offsets are zero-based token positions, never inferred from characters."""
+    differences = []
+    for prompt, a, b in zip(GRAPH_PROMPTS, left, right):
+        for i in range(max(len(a), len(b))):
+            x = a[i] if i < len(a) else None
+            y = b[i] if i < len(b) else None
+            if x is None or y is None or x["token"] != y["token"]:
+                differences.append({"prompt": prompt, "first_diff_token": i, "eager": x, "default": y})
+                break
+    return differences
 
 
 def exercise_sampling(base, name):
@@ -617,7 +710,7 @@ def exercise_tools(config, path, port, name):
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools")
+             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs")
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
@@ -662,9 +755,13 @@ def compare_graphs(eager, default):
         matched[gate] = bool(pair[0].get("choices")) and pair[0]["choices"] == pair[1].get("choices")
     gates["G5-graph"] = "PASS" if (same_config and parity and evidence.get("verdict") == "PASS") else "FAIL"
     ok = eager["verdict"] == default["verdict"] == "PASS" and set(gates.values()) == {"PASS"}
-    return {"gates": gates, "verdict": "PASS" if ok else "FAIL", "graphs": evidence,
-            "same_model_config": same_config, "probe_parity": parity,
-            "probe_differences": differences, "identical_choices": matched}
+    report = {"gates": gates, "verdict": "PASS" if ok else "FAIL", "graphs": evidence,
+              "same_model_config": same_config, "probe_parity": parity,
+              "probe_differences": differences, "identical_choices": matched}
+    if gates.get("probe-logprobs") == "PASS":
+        report["token_differences"] = _first_token_differences(
+            eager["probe_logprobs"], default["probe_logprobs"])
+    return report
 
 
 def _declares_fp8(config):
@@ -916,6 +1013,12 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 if not case.get("eager"):
                     result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
                     result["gates"]["G5-graph"] = result["graphs"]["verdict"]
+                # Freeze the original G5 window before asking for any diagnostics.
+                if case.get("probe_logprobs"):
+                    result["gates"]["probe-logprobs"] = "FAIL"
+                    result["probe_logprobs"] = exercise_graphs(
+                        base, name, replay_of=result["graph_probes"])
+                    result["gates"]["probe-logprobs"] = "PASS"
             if "tool_probe" in case:
                 result["gates"]["tools"] = "FAIL"
                 result["tool_probe"] = case["tool_probe"]
@@ -973,7 +1076,7 @@ def load_models(path):
     data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
-        if {"hf_overrides", "compilation_config"} & model.keys():
+        if {"hf_overrides", "compilation_config", "probe_logprobs"} & model.keys():
             raise SuiteError("graph diagnostics must be requested explicitly on the command line")
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
@@ -1086,6 +1189,8 @@ def main(argv=None):
     pair = parser.add_mutually_exclusive_group()
     pair.add_argument("--compare-graphs", action="store_true",
                       help="compare eager with Core defaults and require FULL and PIECEWISE runtime dispatches")
+    parser.add_argument("--probe-logprobs", action="store_true",
+                        help="repeat the two graph probes after measuring G5 and record top-5 logprobs")
     pair.add_argument("--compare-frontends", action="store_true",
                         help="run the same cases sequentially with Python and Rust")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
@@ -1097,7 +1202,7 @@ def main(argv=None):
                         help="repeat the same case using Core's synchronous scheduler")
     diagnostic = parser.add_mutually_exclusive_group()
     diagnostic.add_argument("--compilation-config", type=json.loads, default=argparse.SUPPRESS,
-                            help='graph-side --compare-graphs diagnostic, backend eager or inductor')
+                        help="graph-side diagnostic: backend (eager/inductor) or prefill_cudagraph_capture_token_sizes")
     diagnostic.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
                             help='paired --compare-graphs diagnostic, head_dtype float32 or model')
     parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
@@ -1106,6 +1211,8 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path, help="previous observation output directory")
     parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if args.probe_logprobs and not args.compare_graphs:
+        parser.error("--probe-logprobs requires --compare-graphs")
     if hasattr(args, "hf_overrides"):
         from tools.vllm_numerics_worker import engine_options
 
@@ -1116,9 +1223,9 @@ def main(argv=None):
         except ValueError as exc:
             parser.error(str(exc))
     if hasattr(args, "compilation_config") and (
-        not args.compare_graphs or args.compilation_config not in ({"backend": "eager"}, {"backend": "inductor"})
+        not args.compare_graphs or not _graph_diagnostic(args.compilation_config)
     ):
-        parser.error("--compilation-config requires --compare-graphs and only a supported backend")
+        parser.error("--compilation-config requires --compare-graphs and one supported diagnostic")
     if args.gsm8k and not args.observe:
         parser.error("--gsm8k requires --observe")
     if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
@@ -1148,8 +1255,10 @@ def main(argv=None):
             if args.compare_graphs:
                 reference_name, graph_name = "eager", "default"
                 overrides = {}
+                if args.probe_logprobs:
+                    overrides["probe_logprobs"] = True
                 if hasattr(args, "compilation_config"):
-                    graph_name = "graph-" + args.compilation_config["backend"]
+                    graph_name = "graph-" + args.compilation_config.get("backend", "prefill-sizes")
                     overrides["compilation_config"] = args.compilation_config
                 elif hasattr(args, "hf_overrides"):
                     suffix = "-head-" + args.hf_overrides["head_dtype"]

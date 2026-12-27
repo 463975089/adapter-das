@@ -24,6 +24,22 @@ PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID
 记录实际 KV、图执行次数和完整补全。仅数值 worker 的投影探针能直接证明
 logits 类型，服务参数回显只能证明请求过该设置。
 
+用 `--compare-graphs --probe-logprobs` 复测逐字分歧。两臂先各自执行原始探针，
+图侧固定调度统计后再独立重发 `logprobs=5`。重发文本必须与原响应完全相同，
+候选或分数缺失时只判诊断失败，不能把它当作同分的证据。首个不同 token 与
+首个不同字符分别编号，保留原 G5。隔离预填充补齐时可另加
+`--compilation-config '{"prefill_cudagraph_capture_token_sizes":[1,2,3,4,5,6,7,8,16,24,32]}'`，
+核对引擎生效配置和实际 PIECEWISE 输入行数、补齐行数。该对照不修改解码捕获，
+也不将某道题的长度写入日常服务默认值。
+
+五架构 FP8 KV 单卡手动任务使用 `vllm-kv-gfx928`、`vllm-kv-gfx92a`、
+`vllm-kv-gfx936`、`vllm-kv-gfx938` 和 `vllm-kv-gfx946`。仓库变量
+`HCU_VLLM_KV_RUNNERS` 可将完整任务名映射到已配置的单卡 runner 标签。
+未配置时沿用原单卡 runner，任务会核对真实设备。权重根目录须含 BF16
+`Qwen3-8B`。用 `HCU_GPU_IDS=0 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/kv-gfx938 bash ci/vllm_extended.sh vllm-kv-gfx938`
+在独占的对应卡上执行。此处只向 CI 分配设备。错卡不能冒充实测，缺证据不能通过。
+两臂仅请求 `fp8`，核对解析后的格式、引擎生效值、实际图调度、自动长度和逐字一致性。
+
 遇到短文本门禁失败，先查 `finish_reason` 与 `completion_tokens`。
 若为 `length`，保留原预算失败结果，固定服务参数只改变请求预算做对照。
 不得将截断算通过，不能仅因其他模型改善就改动默认输出头。验证报告不保存思考过程。

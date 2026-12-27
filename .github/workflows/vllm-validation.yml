@@ -63,7 +63,9 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    runs-on: ${{ ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    # Optional repository JSON maps each vllm-kv-gfx* lane to an existing
+    # reserved single-card runner. Always verify its actual device before serving.
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && startsWith(inputs.suite, 'vllm-kv-') && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -92,8 +94,10 @@ jobs:
       - name: Validate suite and reserved device
         env:
           SUITE: ${{ inputs.suite }}
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
           case "$SUITE" in
+            vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
             vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
             upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
@@ -269,6 +273,12 @@ jobs:
           if suite.startswith('vllm-pp-mtp-'):
               from ci.vllm_parallel_report import validate_pp_mtp
               value = validate_pp_mtp(value, path.parent, suite)
+          if suite.startswith('vllm-kv-'):
+              target = suite.removeprefix('vllm-kv-')
+              if (value.get('target_arch') != target or value.get('observed_architectures') != [target]
+                      or value.get('status') != 'VERIFIED' or value.get('items') != {'q3-fp8': 'PASS'}):
+                  value.update(verdict='FAIL', items={'q3-fp8': 'FAIL'})
+                  value.setdefault('status', 'MISSING_EVIDENCE')
           if suite == 'vllm-mooncake' and value.get('items') != {'pd': 'PASS', 'store': 'PASS'}:
               value['verdict'] = 'FAIL'
               value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
@@ -288,6 +298,8 @@ jobs:
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
           if suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or failed four-device PP/MTP evidence')
+          if suite.startswith('vllm-kv-') and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed target HCU FP8 KV evidence')
           PY
       - name: Upload validation evidence
         if: always() && (inputs.suite != 'upstream' || steps.upstream_results.outcome == 'success')
