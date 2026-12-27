@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 : "${HCU_GPU_IDS:?explicit reservation required}" "${OUTPUT_DIR:?fresh run directory required}"
 case "$1" in
   vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){3}$ ]] ;;
-  parallel|vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
+  parallel) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){1,2}$ ]] ;;
+  vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
   vllm-readiness|vllm-observe|vllm-numerics) [[ "$HCU_GPU_IDS" != *,* ]] ;;
   *) exit 2 ;;
 esac

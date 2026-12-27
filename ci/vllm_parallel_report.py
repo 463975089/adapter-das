@@ -44,21 +44,21 @@ def validate(report):
     return report
 
 
-def validate_pair(report, root):
+def validate_pair(report, root, depth=2):
     """Require token IDs from this attempt alongside real TP and EP model checks."""
     from tools.vllm_pp_relay import check
 
     report = validate(report)
     try:
         relay = json.loads((root / "relay.json").read_text(encoding="utf-8"))
-        if relay["pp"] != 2:
-            raise ValueError("expected PP2")
+        if depth not in (2, 3) or relay["pp"] != depth:
+            raise ValueError("unexpected pipeline depth")
         check(relay["tokens"])
     except (OSError, ValueError, KeyError, TypeError):
-        report["items"]["sync-pp2"] = "FAIL"
+        report["items"][f"sync-pp{depth}"] = "FAIL"
         report["verdict"] = "FAIL"
     else:
-        report["items"]["sync-pp2"] = "PASS"
+        report["items"][f"sync-pp{depth}"] = "PASS"
     return report
 
 

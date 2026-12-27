@@ -72,8 +72,9 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -218,7 +219,7 @@ jobs:
             options+=(--compare-graphs)
           fi
           python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${options[@]}" "${models[@]}"
-      - name: vLLM two-device model suite
+      - name: vLLM TP2, EP2 and synchronous pipeline relay
         id: parallel
         if: inputs.suite == 'parallel'
         continue-on-error: ${{ inputs.nightly }}
@@ -227,7 +228,7 @@ jobs:
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
             --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel || status=1
           unset HCU_ADAPTER_HOST VLLM_PLUGINS
-          timeout 600 python3 -m tools.vllm_pp_relay --pp 2 --out results/vllm-parallel/relay.json || status=1
+          timeout 600 python3 -m tools.vllm_pp_relay --pp "$RELAY_PP" --out results/vllm-parallel/relay.json || status=1
           exit "$status"
       - name: Summarize validation
         id: summary
@@ -263,7 +264,7 @@ jobs:
                   value['verdict'] = 'FAIL'
           if suite == 'parallel':
               from ci.vllm_parallel_report import validate_pair
-              value = validate_pair(value, path.parent)
+              value = validate_pair(value, path.parent, int(os.environ.get('RELAY_PP', '2')))
           if suite.startswith('vllm-pp-mtp-'):
               from ci.vllm_parallel_report import validate_pp_mtp
               value = validate_pp_mtp(value, path.parent, suite)

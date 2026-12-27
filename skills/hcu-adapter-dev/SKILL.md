@@ -8,7 +8,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 ## 海光 HCU 升级到 vLLM 0.36
 
 同步 PP 升级时先用 `python -m tools.vllm_pp_relay --pp 2 --out relay.json`
-核对独立请求、混合批次和分块预填充的 40 个 token，再按相同权重与 KV 格式
+核对独立请求、混合批次和分块预填充的 40 个 token。夜测必须另按 `--pp 3`
+的实际深度验收，单请求可能在混合批次通过时仍有错位。再按相同权重与 KV 格式
 比较默认调度和 `--no-async-scheduling` 下的 PP2+MTP3。保留默认服务参数。
 若看到 `num_scheduled_tokens_np >= num_logits` 断言，先检查草稿与采样
 token 到达的先后顺序，再查通信超时。禁止通过关闭图或把整条流水线串行化过关。
@@ -34,6 +35,11 @@ L2 对比 eager 和默认图时先看 `graphs.dispatches`，再看 `probe_differ
 `matching_call_count`，单次调用场景要求两者都为 1。重复调用保留失败记录，
 单独对照请求参数 `parallel_tool_calls=false` 和温度 0，每次只改变一个条件。
 不要把这些诊断选项写进默认服务命令。只记录计数，不保存或执行返回的工具参数。
+
+用 `run_case` 临时增加诊断参数时显式传入 `_command_builder`，仅替换模块中的
+`server_argv` 不会改变已绑定的默认值。核对报告的 `command` 和实际进程日志，
+包括解码图模式及算子优先级。参数未生效的对照必须作废重跑。贪心输出遇到候选
+同分时留存首个分歧位置的 logprobs，不改比较规则，也不凭优先级认定内核已执行。
 
 检查当前权重的模型说明和 `generation_config.json`。二者可能有不同的采样设置。
 通用思考模式下，Qwen3.6-27B 和 35B-A3B 的 `presence_penalty` 推荐值分别为

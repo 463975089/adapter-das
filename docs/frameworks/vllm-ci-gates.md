@@ -24,7 +24,18 @@ python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
   --compare-graphs pp2-mtp3
 ```
 
-`parallel` 工作流在 TP2 和 EP2 后运行第一个检查。临时构造 BF16 Llama 权重，
+`parallel` 工作流在 TP2 和 EP2 后检查采样回传。普通作业运行 PP2。
+夜测预检三张卡，TP2 和 EP2 只用前两张，再在三张卡上运行以下命令。
+
+```bash
+python -m tools.vllm_pp_relay --pp 3 --out results/pp-check/relay3.json
+```
+
+在 gfx936 的同组设备上显式选用上游同步调度器时，单请求返回
+`12 7 19 14 26 21 33 28`，混合批次仍全部正确。启用兼容调度后，
+单请求恢复为 `12 19 26 33 40 47 54 61`。夜测拒绝用 PP2 报告代替 PP3。
+
+检查临时构造 BF16 Llama 权重，
 用残差保留输入，令词表中每个 ID 的后继为 `(id + 7) % 128`。先发单请求，
 再发长度 1、67、12、80 的混合批次，预填充预算每步 64。五个请求各生成八个
 token，汇总时逐项重算。缺文件、次序错、返回不全或进程失败都判失败。

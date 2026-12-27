@@ -82,7 +82,10 @@ class WorkflowTests(unittest.TestCase):
         parallel = next(s for s in soft if s["id"] == "parallel")
         self.assertIn('--devices "$HIP_VISIBLE_DEVICES"', parallel["run"])
         self.assertIn("vllm_parallel_models.json", parallel["run"])
-        self.assertIn("tools.vllm_pp_relay --pp 2 --out results/vllm-parallel/relay.json", parallel["run"])
+        self.assertIn('tools.vllm_pp_relay --pp "$RELAY_PP" --out results/vllm-parallel/relay.json', parallel["run"])
+        self.assertIn("inputs.nightly && '3' || '2'", job["env"]["RELAY_PP"])
+        for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            self.assertIn("(inputs.suite == 'parallel' && inputs.nightly) && '0,1,2'", job["env"][key])
         self.assertTrue(any("--devices 0 --out results/vllm-l2" in s.get("run", "") for s in job["steps"]))
 
     def test_pp_mtp_only_on_explicit_four_device_dispatch(self):
@@ -490,6 +493,10 @@ class WorkflowTests(unittest.TestCase):
             (root / "busy").unlink()
             self.assertEqual(run(prepare, "parallel").returncode, 0)
             self.assertTrue((root / "results/vllm-parallel").is_dir())
+            (root / "results/vllm-parallel").rename(root / "results/pair")
+            self.assertNotEqual(run(prepare, "vllm-comm", "0,1,2").returncode, 0)
+            self.assertNotEqual(run(prepare, "parallel", "0,1,2,3").returncode, 0)
+            self.assertEqual(run(prepare, "parallel", "0,1,2").returncode, 0)
             self.assertEqual(run(prepare, "vllm-observe", "0").returncode, 0)
             self.assertNotEqual(run(prepare, "vllm-observe", "0").returncode, 0)
             self.assertFalse((root / "started").exists())
@@ -521,6 +528,13 @@ class WorkflowTests(unittest.TestCase):
                 result = json.loads(outputs["summary"])
                 self.assertEqual(result["verdict"], "FAIL")
                 self.assertEqual(result["items"]["sync-pp2"], "FAIL")
+            for depth, first, verdict in ((2, tokens[0], "FAIL"), (3, tokens[0], "PASS"),
+                                          (3, [[12, 7, 19, 14, 26, 21, 33, 28]], "FAIL")):
+                relay.write_text(json.dumps({"pp": depth, "tokens": [first, tokens[1]]}))
+                outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3")
+                result = json.loads(outputs["summary"])
+                self.assertEqual(result["verdict"], verdict)
+                self.assertEqual(result["items"]["sync-pp3"], verdict)
             relay.write_text(json.dumps({"pp": 2, "tokens": tokens}))
             for missing in (None, "item", "model", "G4-long", "invalid", "failed", "models"):
                 with self.subTest(missing=missing):
