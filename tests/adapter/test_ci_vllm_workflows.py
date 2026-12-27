@@ -54,6 +54,18 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("vllm-build", jobs[jid]["needs"])
             self.assertIn("sglang-ref", jobs[jid]["needs"])
 
+    def test_only_nightly_upstream_reserves_four_devices_and_includes_preload(self):
+        import yaml
+
+        job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
+        for expr in (job["runs-on"], job["env"]["HIP_VISIBLE_DEVICES"], job["env"]["CUDA_VISIBLE_DEVICES"]):
+            self.assertIn("inputs.suite == 'upstream' && inputs.nightly", expr)
+        gate = next(s for s in job["steps"] if s.get("id") == "upstream_gate")
+        self.assertIn("inputs.nightly", gate["env"]["NIGHTLY"])
+        nightly, pr = gate["run"].split("else")
+        self.assertIn('tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES"', nightly)
+        self.assertIn("tools.vllm_upstream_gate", pr)
+
     def test_parallel_suite_reserves_pair_and_never_replaces_single_card_l2(self):
         import yaml
 

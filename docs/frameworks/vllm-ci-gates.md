@@ -500,6 +500,20 @@ python -m tools.vllm_model_suite dcp2-ep-mtp3 --manifest tests/manifests/vllm_hc
 
 ## 0.36 CI 回归
 
+PR 使用单卡 L1.5。夜测使用四卡，前两卡各跑一部分单卡清单，后两卡同时跑 TP2 预加载。
+同一个用例的默认实现和关闭优化后的对照在同一张卡上顺序执行。复现时使用调度器
+实际分配的卡号和空闲设备，已有的可见卡设置须与 `--devices` 一致。以下命令从仓库根目录运行。
+
+```bash
+python -m pip install --no-deps tblib
+python -m tools.vllm_upstream_matrix --devices 0,1,2,3 --up-tree ../vllm-upstream-v036 --model-root /models --out results/nightly-036
+cat results/nightly-036/summary.json
+```
+
+每次复测更换输出目录。顶层 `summary.json` 记录实际设备、通过的执行次数和去重节点数。
+清单缺项、设备重复、环境不一致、回退开关错误、跳过或失败都不能通过夜测。
+各分片目录保留上游 pytest 的原始结果。定位时可按下方单卡或双卡命令独立复现。
+
 Step-5 先核对模型仓库版本、分片索引和 SHA-256。W4A8/W8A8 混合权重须区分
 路由专家、主干线性层、输出头及保留 BF16 的层。不得根据模型名推断所有层的格式。
 单卡 L1.5 的 step5-csa 组固定 57 项上游测试。BF16 和 E4M3FN 的内核结果不代表

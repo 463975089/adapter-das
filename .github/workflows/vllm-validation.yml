@@ -63,7 +63,7 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    runs-on: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    runs-on: ${{ ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -72,8 +72,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ startsWith(inputs.suite, 'vllm-pp-mtp-') && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ startsWith(inputs.suite, 'vllm-pp-mtp-') && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -190,7 +190,14 @@ jobs:
         if: inputs.suite == 'upstream'
         env:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
-        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --model-root /public/opendas/DL_DATA/llm-models --out "${UPSTREAM_ROOT:?}/vllm-l15"
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
+        run: |
+          args=(--up-tree "$UPSTREAM_TREE" --model-root /public/opendas/DL_DATA/llm-models --out "${UPSTREAM_ROOT:?}/vllm-l15")
+          if [[ "$NIGHTLY" == 1 ]]; then
+            python3 -m tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES" "${args[@]}"
+          else
+            python3 -m tools.vllm_upstream_gate "${args[@]}"
+          fi
       - name: vLLM L2 real server suite
         if: inputs.suite == 'models'
         env:
