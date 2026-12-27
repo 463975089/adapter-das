@@ -7,6 +7,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+空批次线性层先探测 Core 的 apply_flattened。已能处理零 token 时保留原实现。核对二维、三维、非连续和预量化输入，检查输出宽度、单次调用及异常传播。诊断时用总开关或 HCU_DISABLE_OPS=vllm_empty_linear 单独关闭，正常启动不添加开关。容器重启后重新检查内存盘、模型索引与实际导入版本，跨节点先核对权重版本。
+
 自动工具调用先按模型推荐采样验证流式和非流式。检查 `tool_call_count` 和
 `matching_call_count`，单次调用场景要求两者都为 1。重复调用保留失败记录，
 单独对照请求参数 `parallel_tool_calls=false` 和温度 0，每次只改变一个条件。

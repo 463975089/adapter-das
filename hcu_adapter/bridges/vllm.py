@@ -859,6 +859,10 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_scaled_mm import install as install_scaled_mm
 
         install_scaled_mm()
+        if Version(vllm_version).release[:2] == (0, 36):
+            from . import vllm_empty_linear
+
+            vllm_empty_linear.install()
         if Version(vllm_version).release[:2] == (0, 33):
             from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
 

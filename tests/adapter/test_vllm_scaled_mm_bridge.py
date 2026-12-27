@@ -476,3 +476,66 @@ def test_v036_zero_points_follow_tuning_parameters():
     assert bridge.requires_native_scaled_mm(params, (None,), empty)
     assert bridge.requires_native_scaled_mm(params, (), dict(use_td=None))
     assert bridge.requires_native_scaled_mm(params, (), dict(azp_adj=torch.tensor(0)))
+
+
+def test_empty_linear_restores_width_and_keeps_upstream_paths(startup, monkeypatch):
+    from hcu_adapter.bridges import vllm_empty_linear as empty
+
+    class Packed:
+        def __init__(self, x):
+            self.x = x
+            self.orig_shape = x.shape
+
+        def flatten(self):
+            return Packed(self.x.view(-1, self.x.shape[-1]))
+
+    def native(fn, x):
+        if x.ndim <= 2 or not x.is_contiguous():
+            return fn(x)
+        return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
+
+    linear = SimpleNamespace(apply_flattened=native, QuantizedActivation=Packed)
+    monkeypatch.setattr(empty, "import_module", lambda _: linear)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not empty.install()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_empty_linear")
+    assert not empty.install()
+    assert linear.apply_flattened is native
+    monkeypatch.delenv("HCU_DISABLE_OPS")
+    assert empty.install()
+    assert not empty.install()
+    calls = []
+
+    def project(x):
+        x = x.x if isinstance(x, Packed) else x
+        calls.append(x.shape)
+        return x.new_empty((x.size(0), 7))
+
+    for shape in [(0, 3, 5), (2, 0, 5), (2, 0, 4, 5)]:
+        x = torch.empty(shape)
+        for arg in (x, Packed(x)):
+            assert linear.apply_flattened(project, arg).shape == (*shape[:-1], 7)
+    assert calls == [(0, 5)] * 6
+    linear.apply_flattened(project, torch.ones(2, 3, 5))
+    assert calls[-1] == (6, 5)
+    for x in (torch.empty(0, 5), torch.ones(3, 2, 5).transpose(0, 1)):
+        assert linear.apply_flattened(lambda t: t, x) is x
+    def failed(_):
+        raise RuntimeError("kernel")
+
+    with pytest.raises(RuntimeError, match="kernel"):
+        linear.apply_flattened(failed, torch.empty(0, 3, 5))
+
+
+def test_empty_linear_defers_to_fixed_core(startup, monkeypatch):
+    from hcu_adapter.bridges import vllm_empty_linear as empty
+
+    def upstream(fn, x):
+        return fn(x)
+
+    linear = SimpleNamespace(apply_flattened=upstream)
+    monkeypatch.setattr(empty, "import_module", lambda _: linear)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert not empty.install()
+    assert linear.apply_flattened is upstream
