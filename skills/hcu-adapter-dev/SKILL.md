@@ -59,6 +59,12 @@ logits 类型，服务参数回显只能证明请求过该设置。
 在同一卡型和同一权重上对照只开 SiLU 的结果。记录首个分歧 token 和两侧
 top-5 的分数，即使两个候选分数相同，也不跳过 G5 的逐 token 一致性检查。
 
+要在同一算子配置下检查短预填充的影响，可将第二项替换为
+`--compilation-config '{"custom_ops":["+silu_and_mul","+rotary_embedding"],"prefill_cudagraph_capture_token_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}'`。
+也可去掉 RoPE 或省略 RMS。两组核对相同的算子请求和对应的 IR 优先级，
+只有图组传入并核对预填充档位。结果保存在 `diag-*-prefill-sizes` 下的
+`eager` 和 `graph-prefill-sizes` 两组目录。更换档位时另选 `--out`，保留默认 G5。
+
 当 Core 明确记录 PCP 与完整图不兼容时，核对实际 PCP 参数和同一服务的
 `graphs.pcp_restriction`。Python 和 Rust 均用原始调度表独立核对 PIECEWISE。
 此字段通过时双图 G5 仍失败。Hy4.1 Flash 的 DFly7 仍需实际调度两种图。

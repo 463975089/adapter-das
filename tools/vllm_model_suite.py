@@ -35,6 +35,7 @@ RMS_KERNEL = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": [
 SILU_CONFIG = {"custom_ops": ["+silu_and_mul"]}
 SILU_ROPE_CONFIG = {"custom_ops": ["+silu_and_mul", "+rotary_embedding"]}
 PAIRED_OP_CONFIGS = (SILU_CONFIG, SILU_ROPE_CONFIG)
+PREFILL_SIZES = "prefill_cudagraph_capture_token_sizes"
 DEFAULT_CHAT_MAX_TOKENS = 128
 DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l2_models.json"
 
@@ -109,6 +110,14 @@ def startup_metrics(log, strategy, ready_seconds):
     }
 
 
+def _paired_ops(config):
+    """Only the operator overrides apply to both eager and graph launches."""
+    if not isinstance(config, dict):
+        return None
+    shared = {key: value for key, value in config.items() if key != PREFILL_SIZES}
+    return shared if shared in PAIRED_OP_CONFIGS else None
+
+
 def server_argv(case, path, port, model_name):
     command = [
         "vllm", "serve", str(path), "--served-model-name", model_name,
@@ -141,14 +150,15 @@ def server_argv(case, path, port, model_name):
     if case.get("kernel_config"):
         command.extend(["--kernel-config", json.dumps(case["kernel_config"])])
     compiler = case.get("compilation_config")
-    if compiler in PAIRED_OP_CONFIGS:
-        command.extend(["--compilation-config", json.dumps(compiler)])
+    paired = _paired_ops(compiler)
+    if paired:
+        command.extend(["--compilation-config", json.dumps(paired if case.get("eager") else compiler)])
     if case.get("eager"):
         command.append("--enforce-eager")
     elif case.get("verify_graphs"):
         # Let Core resolve graph mode even when isolating the compiler backend.
         command.append("--cudagraph-metrics")
-        if compiler and compiler not in PAIRED_OP_CONFIGS:
+        if compiler and not paired:
             command.extend(["--compilation-config", json.dumps(compiler)])
         if case.get("rust"):
             # Rust does not emit the Python API server's periodic graph table.
@@ -314,13 +324,12 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     return response
 
 
-PREFILL_SIZES = "prefill_cudagraph_capture_token_sizes"
-
-
 def _graph_diagnostic(config):
     if config in ({"backend": "eager"}, {"backend": "inductor"}, *PAIRED_OP_CONFIGS):
         return True
-    if not isinstance(config, dict) or set(config) != {PREFILL_SIZES}:
+    if not isinstance(config, dict) or PREFILL_SIZES not in config:
+        return False
+    if len(config) > 1 and not _paired_ops(config):
         return False
     sizes = config[PREFILL_SIZES]
     return (isinstance(sizes, list) and bool(sizes)
@@ -381,34 +390,35 @@ def runtime_evidence(case, log, model_config):
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
     compiler = case.get("compilation_config")
-    if case.get("eager") and compiler not in PAIRED_OP_CONFIGS:
-        compiler = None
+    paired = _paired_ops(compiler)
+    if case.get("eager"):
+        compiler = paired
     if expected or kv != "auto" or compiler or case.get("kernel_config"):
         configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
         if not configs:
             raise SuiteError("missing engine configuration evidence")
         operators = list(RMS_KERNEL["ir_op_priority"]) if case.get("kernel_config") else []
-        if compiler == SILU_ROPE_CONFIG:
+        if paired == SILU_ROPE_CONFIG:
             operators.append("rotary_embedding")
         if operators:
             priorities = [_vllm_c_priorities(line, operators) for line in configs]
             if any(item != priorities[0] for item in priorities):
                 raise SuiteError("inconsistent engine IR op priorities")
             evidence["ir_op_priority"] = priorities[0]
-        if compiler in PAIRED_OP_CONFIGS:
+        if paired:
             ops = [_compilation_list(line, "custom_ops") for line in configs]
-            requested = compiler["custom_ops"]
+            requested = paired["custom_ops"]
             if any(not entry or not all(isinstance(op, str) for op in entry)
                    or any(entry.count(op) != 1 or "-" + op[1:] in entry for op in requested)
                    or entry != ops[0] for entry in ops):
                 raise SuiteError("engine did not confirm " + ", ".join(requested))
             evidence["custom_ops"] = ops[0]
-        elif compiler and PREFILL_SIZES in compiler:
+        if compiler and PREFILL_SIZES in compiler:
             sizes = [_compilation_list(line, PREFILL_SIZES) for line in configs]
             if any(row != compiler[PREFILL_SIZES] or not all(type(x) is int for x in row) for row in sizes):
                 raise SuiteError("engine did not confirm prefill capture sizes")
             evidence[PREFILL_SIZES] = compiler[PREFILL_SIZES]
-        elif compiler:
+        elif compiler and not paired:
             # Ignore frontend arguments and backends from nested configs.
             pattern = re.compile(r"""\bcompilation_config=\{[^{}]*?["']backend["']\s*:\s*["']([^"']+)["']""")
             for line in configs:
@@ -1333,7 +1343,8 @@ def main(argv=None):
                         help="repeat the same case using Core's synchronous scheduler")
     diagnostic = parser.add_mutually_exclusive_group()
     diagnostic.add_argument("--compilation-config", type=json.loads, default=argparse.SUPPRESS,
-                            help="graph backend or prefill sizes, or paired +silu_and_mul with optional +rotary_embedding")
+                            help="graph backend, prefill sizes, or paired +silu_and_mul with optional "
+                                 "+rotary_embedding and prefill sizes")
     parser.add_argument("--kernel-config", type=json.loads, default=argparse.SUPPRESS,
                         help="paired vllm_c priority for rms_norm and fused_add_rms_norm")
     diagnostic.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
@@ -1360,13 +1371,15 @@ def main(argv=None):
     ):
         parser.error("--compilation-config requires --compare-graphs and one supported diagnostic")
     compiler = getattr(args, "compilation_config", None)
-    silu = compiler in PAIRED_OP_CONFIGS
+    paired = _paired_ops(compiler)
+    silu = paired is not None
     rms = hasattr(args, "kernel_config")
     if rms and (not args.compare_graphs or args.kernel_config != RMS_KERNEL or hasattr(args, "hf_overrides")
                 or (hasattr(args, "compilation_config") and not silu)):
         parser.error("--kernel-config requires paired vllm_c RMS priority, optionally with a paired SiLU diagnostic")
     if rms or silu:
-        labels = (("rms-vllm-c", rms), ("silu", silu), ("rope", compiler == SILU_ROPE_CONFIG))
+        labels = (("rms-vllm-c", rms), ("silu", silu), ("rope", paired == SILU_ROPE_CONFIG),
+                  ("prefill-sizes", silu and PREFILL_SIZES in compiler))
         args.out /= "diag-" + "-".join(name for name, active in labels if active)
     if args.gsm8k and not args.observe:
         parser.error("--gsm8k requires --observe")
@@ -1402,7 +1415,7 @@ def main(argv=None):
                 if rms:
                     overrides["kernel_config"] = args.kernel_config
                 if hasattr(args, "compilation_config"):
-                    if not silu:
+                    if not silu or PREFILL_SIZES in compiler:
                         graph_name = "graph-" + args.compilation_config.get("backend", "prefill-sizes")
                     overrides["compilation_config"] = args.compilation_config
                 elif hasattr(args, "hf_overrides"):

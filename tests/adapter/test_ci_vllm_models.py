@@ -1040,12 +1040,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         rms = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": ["vllm_c"]}}
         silu = {"custom_ops": ["+silu_and_mul"]}
         silu_rope = {"custom_ops": ["+silu_and_mul", "+rotary_embedding"]}
+        prefill = {suite.PREFILL_SIZES: list(range(1, 17))}
         for label, options in (
             ("rms-vllm-c", {"kernel_config": rms}),
             ("silu", {"compilation_config": silu}),
             ("rms-vllm-c-silu", {"kernel_config": rms, "compilation_config": silu}),
             ("silu-rope", {"compilation_config": silu_rope}),
             ("rms-vllm-c-silu-rope", {"kernel_config": rms, "compilation_config": silu_rope}),
+            ("silu-prefill-sizes", {"compilation_config": silu | prefill}),
+            ("rms-vllm-c-silu-prefill-sizes", {"kernel_config": rms, "compilation_config": silu | prefill}),
+            ("silu-rope-prefill-sizes", {"compilation_config": silu_rope | prefill}),
+            ("rms-vllm-c-silu-rope-prefill-sizes", {"kernel_config": rms, "compilation_config": silu_rope | prefill}),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(suite, "load_models", return_value=[case]), \
@@ -1062,16 +1067,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual(original.read_text(), "baseline")
                 out = Path(tmp) / ("diag-" + label)
                 self.assertEqual(run.call_count, 2)
-                for name, call in zip(("eager", "default"), run.call_args_list):
+                has_sizes = suite.PREFILL_SIZES in options.get("compilation_config", {})
+                graph_name = "graph-prefill-sizes" if has_sizes else "default"
+                for name, call in zip(("eager", graph_name), run.call_args_list):
                     self.assertEqual(call.args[2], out / "demo" / name)
                     cmd = suite.server_argv(call.args[0], "/m", 1, "m")
                     self.assertEqual("--enforce-eager" in cmd, name == "eager")
-                    self.assertEqual("--cudagraph-metrics" in cmd, name == "default")
+                    self.assertEqual("--cudagraph-metrics" in cmd, name == graph_name)
                     for key in ("kernel_config", "compilation_config"):
                         flag = "--" + key.replace("_", "-")
                         self.assertEqual(cmd.count(flag), int(key in options))
                         if key in options:
-                            self.assertEqual(json.loads(cmd[cmd.index(flag) + 1]), options[key])
+                            expected = options[key].copy()
+                            if name == "eager":
+                                expected.pop(suite.PREFILL_SIZES, None)
+                            self.assertEqual(json.loads(cmd[cmd.index(flag) + 1]), expected)
                 for path in (out / "summary.json", out / "demo/result.json"):
                     report = json.loads(path.read_text())
                     self.assertEqual(report["verdict"], "FAIL")
@@ -1083,6 +1093,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         kernel = ["--kernel-config", json.dumps(suite.RMS_KERNEL)]
         compile_arg = "--compilation-config"
         paired = ["--compare-graphs"]
+        combined = {**suite.SILU_ROPE_CONFIG, suite.PREFILL_SIZES: [1, 2]}
         for args in (
             kernel, ["--compare-frontends", *kernel], [compile_arg, json.dumps(suite.SILU_CONFIG)],
             [*paired, *kernel, compile_arg, '{"backend":"inductor"}'],
@@ -1098,11 +1109,44 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             [*paired, *kernel, compile_arg, '{"custom_ops":["+silu_and_mul","-rotary_embedding"]}'],
             [*paired, *kernel, compile_arg, '{"custom_ops":["+silu_and_mul","+rotary_embedding","all"]}'],
             [*paired, *kernel, compile_arg, json.dumps({**suite.SILU_ROPE_CONFIG, "backend": "inductor"})],
+            [*paired, *kernel, compile_arg, json.dumps({**combined, "backend": "inductor"})],
+            [*paired, compile_arg, json.dumps({**combined, "cudagraph_capture_sizes": [1, 2]})],
+            [*paired, compile_arg, json.dumps({**combined, "custom_ops": ["+rotary_embedding"]})],
+            [*paired, compile_arg, json.dumps({**combined, suite.PREFILL_SIZES: [1, True]})],
+            [*paired, compile_arg, json.dumps(combined), "--hf-overrides", '{"head_dtype":"float32"}'],
             [*paired, *kernel, compile_arg, json.dumps(suite.SILU_ROPE_CONFIG),
              "--hf-overrides", '{"head_dtype":"float32"}'],
         ):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 suite.main(args)
+
+    def test_combined_diagnostic_checks_ops_on_both_arms_and_prefill_on_graph_only(self):
+        header = "Initializing a V1 LLM engine: compilation_config="
+        key = suite.PREFILL_SIZES
+        sizes = list(range(1, 17))
+        order = "['vllm_c', 'native']"
+        policy = (f", kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm={order}, "
+                  f"fused_add_rms_norm={order}, rotary_embedding={order}))")
+        for paired in (suite.SILU_CONFIG, suite.SILU_ROPE_CONFIG):
+            case = dict(compilation_config={**paired, key: sizes}, kernel_config=suite.RMS_KERNEL)
+            for eager in (False, True):
+                arm = dict(case, eager=eager)
+                ops = paired["custom_ops"] + ["all" if eager else "none"]
+                engine = {"custom_ops": ops, key: None if eager else sizes}
+                line = header + repr(engine) + policy
+                evidence = suite.runtime_evidence(arm, line, {})
+                self.assertEqual(evidence["custom_ops"], ops)
+                self.assertEqual(evidence.get(key), engine[key])
+                self.assertEqual("rotary_embedding" in evidence["ir_op_priority"], paired == suite.SILU_ROPE_CONFIG)
+                for invalid in (line.replace(repr(ops), repr(ops[1:])),
+                                line.replace("rms_norm=" + order, "rms_norm=['native']")):
+                    with self.assertRaises(suite.SuiteError):
+                        suite.runtime_evidence(arm, invalid, {})
+                if not eager:
+                    for other in (None, [1, 2], [True, *sizes[1:]]):
+                        invalid = header + repr({**engine, key: other}) + policy
+                        with self.assertRaises(suite.SuiteError):
+                            suite.runtime_evidence(arm, line + "\n" + invalid, {})
 
     def test_graph_operator_evidence_requires_engine_priorities_and_top_level_custom_ops(self):
         header = "Initializing a V1 LLM engine (v0.36.0) with config: "
