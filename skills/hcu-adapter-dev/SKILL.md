@@ -646,6 +646,8 @@ CI 中把仅安装 Adapter 的插件发现探针和已安装 Plugin 的集成测
 5. 0.36 以 `hash_config` 和 `compile_factors` 测哈希。休眠通过 Core 的 `discardable_allocations` 判断整个分配可否丢弃，混合存活分配必须保留。保留 Adapter 与 Plugin 各自一条 MR，并持续更新命令。
 
 验证 TP2 权重复用时，在空闲的双卡上单独执行手动车道 `vllm-preload`。
+新增测试文件时，在 `tests/manifests/cpu_contracts.json` 登记分类并执行
+`python ci/l0_gate.py`。模拟进程和日志的单测进入 CPU 合约，实机服务留在手动车道。
 L1.5 的三条异常恢复用例不提供零拷贝证据。默认模型为 `/models/Qwen3-8B`，
 模型盘不同才设置已有的 `HCU_VLLM_MODEL_ROOT`。复测用新的输出目录。
 
