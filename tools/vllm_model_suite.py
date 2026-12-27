@@ -121,6 +121,9 @@ def server_argv(case, path, port, model_name):
         command.append("--numa-bind")
     if case.get("no_async_scheduling"):
         command.append("--no-async-scheduling")
+    if case.get("hf_overrides"):
+        # Keep the output projection identical across both launches.
+        command.extend(["--hf-overrides", json.dumps(case["hf_overrides"])])
     if case.get("eager"):
         command.append("--enforce-eager")
     elif case.get("verify_graphs"):
@@ -832,6 +835,8 @@ def load_models(path):
     data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
+        if {"hf_overrides", "compilation_config"} & model.keys():
+            raise SuiteError("graph diagnostics must be requested explicitly on the command line")
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
             raise SuiteError("invalid or duplicate model id")
@@ -944,14 +949,26 @@ def main(argv=None):
     parser.add_argument("--startup-timeout", type=int, default=1500)
     parser.add_argument("--no-async-scheduling", action="store_true",
                         help="repeat the same case using Core's synchronous scheduler")
-    parser.add_argument("--compilation-config", type=json.loads, default=argparse.SUPPRESS,
-                        help='diagnostic --compare-graphs override, only {"backend":"eager"} or "inductor"')
+    diagnostic = parser.add_mutually_exclusive_group()
+    diagnostic.add_argument("--compilation-config", type=json.loads, default=argparse.SUPPRESS,
+                            help='graph-side --compare-graphs diagnostic, backend eager or inductor')
+    diagnostic.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
+                            help='paired --compare-graphs diagnostic, head_dtype float32 or model')
     parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
                         help="override checkpoint IO only; never changes CUDA graph mode")
     parser.add_argument("--observe", action="store_true", help="record accuracy and latency canaries")
     parser.add_argument("--baseline", type=Path, help="previous observation output directory")
     parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if hasattr(args, "hf_overrides"):
+        from tools.vllm_numerics_worker import engine_options
+
+        if not args.compare_graphs:
+            parser.error("--hf-overrides requires --compare-graphs")
+        try:
+            engine_options({"hf_overrides": args.hf_overrides})
+        except ValueError as exc:
+            parser.error(str(exc))
     if hasattr(args, "compilation_config") and (
         not args.compare_graphs or args.compilation_config not in ({"backend": "eager"}, {"backend": "inductor"})
     ):
@@ -980,17 +997,22 @@ def main(argv=None):
             if args.weight_loading is not None:
                 case = dict(case, weight_loading=args.weight_loading)
             if args.compare_graphs:
-                graph_name = "default"
+                reference_name, graph_name = "eager", "default"
+                overrides = {}
                 if hasattr(args, "compilation_config"):
                     graph_name = "graph-" + args.compilation_config["backend"]
-                    case = dict(case, compilation_config=args.compilation_config)
-                    summary["compilation_config"] = args.compilation_config
+                    overrides["compilation_config"] = args.compilation_config
+                elif hasattr(args, "hf_overrides"):
+                    suffix = "-head-" + args.hf_overrides["head_dtype"]
+                    reference_name, graph_name = "eager" + suffix, "graph" + suffix
+                    overrides["hf_overrides"] = args.hf_overrides
+                summary.update(overrides)
+                case = dict(case, **overrides)
                 runs = [run_case(dict(case, eager=eager, verify_graphs=True), args.model_root,
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
-                        for name, eager in (("eager", True), (graph_name, False))]
+                        for name, eager in ((reference_name, True), (graph_name, False))]
                 result = compare_graphs(*runs)
-                if graph_name != "default":
-                    result["compilation_config"] = args.compilation_config
+                result.update(overrides)
                 write_json(args.out/mid/"result.json", result)
             elif args.compare_frontends:
                 pair = [run_case(dict(case, rust=rust), args.model_root, args.out/mid/name,

@@ -182,7 +182,10 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
                 diagnostic = dict(summary, compilation_config={"backend": "eager"})
                 self.assertEqual(validate_pp_mtp(diagnostic, root, lane)["verdict"], "FAIL")
+                head = dict(summary, hf_overrides={"head_dtype": "float32"})
+                self.assertEqual(validate_pp_mtp(head, root, lane)["verdict"], "FAIL")
                 for faults in ({"graphs": dict(case["graphs"], source="api" if rust else "worker_dispatch")},
+                               {"command": case["command"] + ['--hf-overrides={"head_dtype":"float32"}']},
                                {"command": case["command"] + ["--compilation-config", '{"backend":"eager"}']},
                                {"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
                                {"tools": {"normal": receipt}},

@@ -112,7 +112,8 @@ def validate_pp_mtp(report, root, suite):
         config = settings["tool_probe"]
         if settings["expected_weight_format"] != precision or settings.get("rust", False) is not rust:
             problems.append("manifest variant")
-        if ("compilation_config" in report or report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
+        if ("compilation_config" in report or "hf_overrides" in report
+                or report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
         identities, services = set(), set()
@@ -125,7 +126,8 @@ def validate_pp_mtp(report, root, suite):
             services.add(run["served_model_name"])
             if (not isinstance(command, list) or len(devices) != 4 or len(set(devices)) != 4
                     or not all(identity) or not run["served_model_name"]
-                    or any(str(arg).split("=")[0] in ("--compilation-config", "-cc") for arg in command)
+                    or any(str(arg).split("=")[0] in ("--compilation-config", "-cc", "--hf-overrides")
+                           for arg in command)
                     or ("--enforce-eager" in command) != (mode == "eager")
                     or (mode == "default" and "--cudagraph-metrics" not in command)):
                 problems.append(f"{mode} launch evidence")

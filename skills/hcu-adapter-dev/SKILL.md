@@ -15,6 +15,12 @@ PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID
 的 backend、实际 FULL 和 PIECEWISE 次数及完整补全。编译诊断即使通过
 也不能替代默认 G5 或覆盖第一次失败。
 
+若 BF16 模型逐 token 首次分歧处多个候选同分，保留原请求并额外检查
+`logprobs=5`。用 `--compare-graphs --hf-overrides '{"head_dtype":"float32"}'`
+复测同一组请求，保证两端使用同一个输出头设置。与编译后端对照分开执行。
+记录实际 KV、图执行次数和完整补全。仅数值 worker 的投影探针能直接证明
+logits 类型，服务参数回显只能证明请求过该设置。
+
 同步 PP 升级时先用 `python -m tools.vllm_pp_relay --pp 2 --out relay.json`
 核对独立请求、混合批次和分块预填充的 40 个 token。夜测必须另按 `--pp 3`
 的实际深度验收，单请求可能在混合批次通过时仍有错位。再按相同权重与 KV 格式

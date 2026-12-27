@@ -42,6 +42,20 @@ python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
 也可显式指定 `inductor`，输出到 `graph-inductor/`。两种结果均单独标记，
 不能替代 `default/` 的验收。不要为消除差异调整全局默认值。
 
+若首个分歧位置出现多个候选同分，可沿用数值测试支持的官方
+`--hf-overrides`，只调整输出头。以下命令保留 BF16 主体和默认编译后端。
+
+```bash
+python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
+  --manifest tests/manifests/vllm_hcu_v036.json --out results/pp-check/head \
+  --compare-graphs --no-async-scheduling --hf-overrides '{"head_dtype":"float32"}' pp2-mtp3
+```
+
+两次启动都接收同一设置，结果分别存放在 `eager-head-float32/` 和
+`graph-head-float32/`。也支持 `head_dtype=model`。该参数与编译后端诊断互斥，
+必须显式传入，不能写入清单默认值。保留默认结果和本轮结果，分别报告。
+对比补全时可以额外采集 `logprobs=5` 辅助定位，但仍按原始补全判定 G5。
+
 `parallel` 工作流在 TP2 和 EP2 后检查采样回传。普通作业运行 PP2。
 夜测预检三张卡，TP2 和 EP2 只用前两张，再在三张卡上运行以下命令。
 

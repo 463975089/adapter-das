@@ -761,6 +761,40 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaises(SystemExit):
                 suite.main(["--compare-graphs", "--compilation-config", raw])
 
+    def test_output_head_override_applies_to_both_launches_only_by_explicit_request(self):
+        case = {"id": "demo", "tp": 1, "path": "demo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cases.json"
+            for key in ("hf_overrides", "compilation_config"):
+                path.write_text(json.dumps({"schema_version": 1, "defaults": {key: {}}, "models": [case]}))
+                with self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+            path.write_text(json.dumps({"schema_version": 1, "models": [case]}))
+            args = ["--out", tmp, "--manifest", str(path), "--hf-overrides"]
+            for dtype in ("float32", "model"):
+                head = {"head_dtype": dtype}
+                with patch.object(suite.importlib.metadata, "version", return_value="test"), \
+                        patch.object(suite, "run_case") as run, \
+                        patch.object(suite, "compare_graphs", return_value={"verdict": "FAIL", "gates": {}}):
+                    self.assertEqual(suite.main([*args, json.dumps(head), "--compare-graphs"]), 1)
+                    self.assertEqual(run.call_count, 2)
+                    for launch, mode in zip(run.call_args_list, ("eager", "graph")):
+                        self.assertEqual(launch.args[2].name, f"{mode}-head-{dtype}")
+                        cmd = suite.server_argv(launch.args[0], "/m", 1, "m")
+                        self.assertEqual(json.loads(cmd[cmd.index("--hf-overrides")+1]), head)
+                        self.assertNotIn("--compilation-config", cmd)
+                        self.assertEqual("--enforce-eager" in cmd, mode == "eager")
+                    for file in ("summary.json", "demo/result.json"):
+                        report = json.loads((Path(tmp)/file).read_text())
+                        self.assertEqual(report["hf_overrides"], head)
+                        self.assertEqual(report["verdict"], "FAIL")
+            for raw in ("null", '{"head_dtype":"float16"}', '{"head_dtype":"float32","hidden_size":1}'):
+                with self.assertRaises(SystemExit):
+                    suite.main([*args, raw, "--compare-graphs"])
+            for extra in ([], ["--compare-graphs", "--compilation-config", '{"backend":"eager"}']):
+                with self.assertRaises(SystemExit):
+                    suite.main([*args, '{"head_dtype":"float32"}', *extra])
+
     def test_compiler_requires_consistent_engine_evidence(self):
         case = {"compilation_config": {"backend": "eager"}}
         header = "Initializing a V1 LLM engine (v0.36.0) with config: "
