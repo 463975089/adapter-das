@@ -695,6 +695,39 @@ def _first_token_differences(left, right):
     return differences
 
 
+def _top5_diagnostics(eager, default):
+    """Compare validated top-5 replays only while the generated prefixes agree."""
+    if any(len(replay) != len(GRAPH_PROMPTS) or not all(replay)
+           for replay in (eager, default)):
+        return None
+    compared = exact = changes = excluded = 0
+    largest = location = None
+    for prompt_index, (left, right) in enumerate(zip(eager, default)):
+        excluded += max(len(left), len(right))
+        for token_index, (a, b) in enumerate(zip(left, right)):
+            # Older reports may contain selected tokens without the top-5 replay.
+            x, y = a.get("top_logprobs"), b.get("top_logprobs")
+            if not all(isinstance(top, dict) and len(top) == 5 for top in (x, y)):
+                return None
+            compared += 1
+            excluded -= 1
+            exact += a == b
+            changes += x.keys() != y.keys()
+            for candidate in sorted(x.keys() & y.keys()):
+                delta = abs(x[candidate] - y[candidate])
+                if largest is None or delta > largest:
+                    largest = delta
+                    if delta:
+                        location = {"prompt_index": prompt_index, "token_index": token_index,
+                                    "candidate": candidate}
+            # The first differing choice still has the same input on both sides.
+            if a["token"] != b["token"]:
+                break
+    return {"compared_steps": compared, "exact_steps": exact,
+            "candidate_set_changes": changes, "excluded_steps": excluded,
+            "max_abs_logprob_delta": largest, "max_delta_at": location}
+
+
 def exercise_sampling(base, name):
     """Vary batch width after KV warmup and require every completion to finish."""
     evidence = []
@@ -836,6 +869,10 @@ def compare_graphs(eager, default):
     if gates.get("probe-logprobs") == "PASS":
         report["token_differences"] = _first_token_differences(
             eager["probe_logprobs"], default["probe_logprobs"])
+        if same_config and _placement(eager) == _placement(default):
+            diagnostics = _top5_diagnostics(eager["probe_logprobs"], default["probe_logprobs"])
+            if diagnostics is not None:
+                report["top5_diagnostics"] = diagnostics
     return report
 
 
@@ -1358,6 +1395,8 @@ def main(argv=None):
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
                         for name, eager in ((reference_name, True), (graph_name, False))]
                 result = compare_graphs(*runs)
+                if "top5_diagnostics" in result:
+                    summary.setdefault("top5_diagnostics", {})[mid] = result["top5_diagnostics"]
                 summary["placements"][mid] = {reference_name: _placement(runs[0]), graph_name: _placement(runs[1])}
                 result.update(overrides)
                 write_json(args.out/mid/"result.json", result)

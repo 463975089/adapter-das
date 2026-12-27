@@ -210,6 +210,7 @@ jobs:
           MODEL_IDS: ${{ inputs.models }}
           COMPARE_GRAPHS: ${{ inputs.compare-graphs }}
           COMPARE_FRONTENDS: ${{ inputs.compare-frontends }}
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
@@ -221,6 +222,9 @@ jobs:
             options+=(--compare-frontends)
           elif [ "$COMPARE_GRAPHS" = true ]; then
             options+=(--compare-graphs)
+            if [ "$NIGHTLY" = 1 ]; then
+              options+=(--probe-logprobs)
+            fi
           fi
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" --out results/vllm-l2 "${options[@]}" "${models[@]}"
       - name: vLLM TP2, EP2 and synchronous pipeline relay

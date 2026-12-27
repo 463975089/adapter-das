@@ -24,6 +24,30 @@ PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_only_nightly_graph_pairs_replay_logprobs(self):
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8"))
+        step = next(s for s in workflow["jobs"]["validate"]["steps"]
+                    if s.get("name") == "vLLM L2 real server suite")
+        self.assertEqual(step["env"]["NIGHTLY"], "${{ inputs.nightly && '1' || '0' }}")
+        for nightly, graph, frontend, expected in (
+            ("1", "true", "false", ["--compare-graphs", "--probe-logprobs"]),
+            ("0", "true", "false", ["--compare-graphs"]),
+            ("1", "true", "true", ["--compare-frontends"]),
+            ("1", "false", "false", []),
+        ):
+            with self.subTest(nightly=nightly, graph=graph, frontend=frontend):
+                env = dict(os.environ, NIGHTLY=nightly, COMPARE_GRAPHS=graph, COMPARE_FRONTENDS=frontend,
+                           WEIGHT_LOADING="", MODEL_IDS="small dense", HCU_VLLM_MODEL_ROOT="/models",
+                           HIP_VISIBLE_DEVICES="0,1")
+                stub = 'python3() { printf "%s\\n" "$@"; }\n'
+                command = subprocess.check_output(["bash", "-eu", "-c", stub + step["run"]],
+                                                  env=env, text=True).splitlines()
+                self.assertEqual(command, ["-m", "tools.vllm_model_suite", "--devices", "0,1", "--out",
+                                           "results/vllm-l2", "--model-root", "/models", *expected,
+                                           "small", "dense"])
+
     def test_nightly_reuses_the_same_build_in_every_vllm_job(self):
         import yaml
 

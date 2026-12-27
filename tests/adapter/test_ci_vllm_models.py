@@ -1262,6 +1262,71 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertNotIn("token_differences", result)
         self.assertEqual(result["verdict"], "FAIL")
 
+    @staticmethod
+    def _top5_step(token, *, tail="E", score=-6.0):
+        return {"token": token, "logprob": -0.5,
+                "top_logprobs": {token: -0.5, "B": -3.0, "C": -4.0, "D": -5.0, tail: score}}
+
+    def test_top5_drift_is_independent_of_strict_g5(self):
+        first, second = self._top5_step(" 3"), self._top5_step(" 9")
+        eager = {"verdict": "PASS", "model_config_sha256": "a",
+                 "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
+                 "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
+                 "graph_probes": [" 3", " 9"], "probe_logprobs": [[first], [second]]}
+        graph = dict(eager, graphs={"verdict": "PASS"},
+                     probe_logprobs=[[self._top5_step(" 3", tail="F")],
+                                     [self._top5_step(" 9", score=-6.25)]])
+        result = suite.compare_graphs(eager, graph)
+        self.assertEqual(result["gates"]["G5-graph"], "PASS")
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["top5_diagnostics"], {
+            "compared_steps": 2, "exact_steps": 0, "candidate_set_changes": 1,
+            "excluded_steps": 0, "max_abs_logprob_delta": 0.25,
+            "max_delta_at": {"prompt_index": 1, "token_index": 0, "candidate": "E"},
+        })
+        for change in ({"model_config_sha256": "other"}, {"devices": [1]}):
+            self.assertNotIn("top5_diagnostics", suite.compare_graphs(eager, dict(graph, **change)))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(suite, "load_models", return_value=[{"id": "demo", "tp": 1, "path": "demo"}]), \
+                patch.object(suite.importlib.metadata, "version", return_value="test"), \
+                patch.object(suite, "run_case", side_effect=[eager, graph]):
+            self.assertEqual(suite.main(["--compare-graphs", "--probe-logprobs", "--out", tmp]), 0)
+            summary = json.loads((Path(tmp) / "summary.json").read_text())
+            self.assertEqual(summary["top5_diagnostics"], {"demo": result["top5_diagnostics"]})
+            self.assertEqual(summary["items"], {"demo": "PASS"})
+        reordered = dict(first, top_logprobs=dict(reversed(list(first["top_logprobs"].items()))))
+        graph["probe_logprobs"] = [[reordered], [second]]
+        graph["graphs"] = {"verdict": "FAIL"}
+        result = suite.compare_graphs(eager, graph)
+        self.assertEqual(result["gates"]["G5-graph"], "FAIL")
+        self.assertEqual(result["top5_diagnostics"], {
+            "compared_steps": 2, "exact_steps": 2, "candidate_set_changes": 0,
+            "excluded_steps": 0, "max_abs_logprob_delta": 0.0, "max_delta_at": None,
+        })
+        graph["gates"] = {**graph["gates"], "probe-logprobs": "FAIL"}
+        self.assertNotIn("top5_diagnostics", suite.compare_graphs(eager, graph))
+
+    def test_top5_compares_first_divergence_but_excludes_changed_context_and_extra_steps(self):
+        step = self._top5_step
+        eager = [[step(" 3")], [step(" 9"), step("."), step("A"), step("!")]]
+        graph = [[step(" 3"), step("!")],
+                 [step(" 9"), step("\n", score=-7.5), step("A", score=-40.0)]]
+        # A repeated token after the first divergence no longer has the same prefix.
+        self.assertEqual(suite._top5_diagnostics(eager, graph), {
+            "compared_steps": 3, "exact_steps": 2, "candidate_set_changes": 1,
+            "excluded_steps": 3, "max_abs_logprob_delta": 1.5,
+            "max_delta_at": {"prompt_index": 1, "token_index": 1, "candidate": "E"},
+        })
+
+    def test_top5_disjoint_candidates_have_no_measured_logprob_delta(self):
+        first = self._top5_step("A")
+        second = {"token": "a", "logprob": -0.5,
+                  "top_logprobs": {k.lower(): v for k, v in first["top_logprobs"].items()}}
+        self.assertEqual(suite._top5_diagnostics([[first], [first]], [[second], [second]]), {
+            "compared_steps": 2, "exact_steps": 0, "candidate_set_changes": 2,
+            "excluded_steps": 0, "max_abs_logprob_delta": None, "max_delta_at": None,
+        })
+
     def test_missing_weights_emits_four_failed_gates(self):
         with tempfile.TemporaryDirectory() as temp:
             result = suite.run_case({"id": "missing", "path": "missing", "tp": 1},
