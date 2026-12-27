@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import shlex
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -654,9 +656,10 @@ class SpeculativeWindowTests(unittest.TestCase):
 
     def positions(self, engine=0, drafts=4, accepted=(4, 3, 2), *, verified=None,
                   accepted_total=None, verified_total=None, running=0, waiting=0):
-        verified = (drafts,) * 3 if verified is None else verified
+        verified = (drafts,) * len(accepted) if verified is None else verified
         total = sum(accepted) if accepted_total is None else accepted_total
-        text = self.scrape(engine, drafts, total, running=running, waiting=waiting)
+        text = self.scrape(engine, drafts, total, tokens=drafts * len(accepted),
+                           running=running, waiting=waiting)
         tags = f'engine="{engine}",model_name="{self.model}"'
         checked = sum(verified) if verified_total is None else verified_total
         text += f"vllm:spec_decode_num_verified_tokens_total{{{tags}}} {checked}\n"
@@ -1142,6 +1145,46 @@ def _frontend_logs(frontend):
         "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
         "| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
     return startup, access, graph
+
+
+@pytest.mark.parametrize("frontend", ["python", "rust"])
+@pytest.mark.parametrize("missing", [None, "FULL", "PIECEWISE", "last_acceptance"])
+def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
+    """Exercise the documented switches through argparse and both window checks."""
+    from tools import vllm_evalscope
+
+    skill = Path(__file__).resolve().parents[2] / "skills/hcu-adapter-dev/SKILL.md"
+    blocks = [part.split("```", 1)[0] for part in skill.read_text(encoding="utf-8").split("```bash\n")[1:]]
+    example, = [block for block in blocks if "--graph-logs graph.before graph.after" in block]
+    flags = shlex.split(example.replace("\\\n", " "))
+    if frontend == "rust":
+        flags[flags.index("--expected-frontend") + 1] = frontend
+    samples = SpeculativeWindowTests()
+    monkeypatch.chdir(tmp_path)
+    startup, access, rows = _frontend_logs(frontend)
+    if missing in ("FULL", "PIECEWISE"):
+        rows = "".join(line for line in rows.splitlines(keepends=True) if f"| {missing} |" not in line)
+    Path("graph.before").write_text(startup)
+    Path("graph.after").write_text(startup + access * 32 + rows)
+    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7))
+    accepted = (7, 6, 5, 4, 3, 2, 0 if missing == "last_acceptance" else 1)
+    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted))
+    report = dict(total=32, passed=32, truncated=[], empty_answers=[])
+    monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=report))
+    monkeypatch.setattr("sys.argv", ["check", ".", "--model", samples.model, *flags])
+    if missing == "last_acceptance":
+        with pytest.raises(ValueError, match="not all draft positions"):
+            vllm_evalscope.main()
+        return
+    if missing:
+        with pytest.raises(ValueError, match="Unexpected graph dispatches"):
+            vllm_evalscope.main()
+    else:
+        vllm_evalscope.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["chat_window"]["frontend"] == frontend
+    assert result["graphs"]["verdict"] == ("FAIL" if missing else "PASS")
+    assert result["speculative"]["accepted_by_position"] == [7, 6, 5, 4, 3, 2, 1]
 
 
 @pytest.mark.parametrize("frontend", ["python", "rust"])

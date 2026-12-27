@@ -72,16 +72,18 @@ Python 默认 Uvicorn 访问行没有 PID，用启动 PID 对照 Core 图表。R
 ```bash
 --graph-logs graph.before graph.after --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
 --expected-frontend python --speculative-metrics metrics.before metrics.after --draft-width 7 \
---require-active-decode-engines --require-all-draft-positions --minimum-passed 32
+--expected-decode-engines 1 --require-active-decode-engines --require-all-draft-positions --minimum-passed 32
 ```
 
+TP8+EP 单副本只有一个解码引擎。按 DP 副本数填写引擎数，不能用卡数代替。
+评分窗口内 FULL 和 PIECEWISE 的实际调度次数都必须大于零。保留 NONE 的次数。
 按引擎核对每位验证数与草稿轮数、接受数与总数，再检查七个位置都有实际接受。
 短请求只证明算子路径可用，不能代替评分窗口。该选项仅用于有逐位指标的定宽草稿验收。
 
 Rust 前端首次生成前可能只暴露总数。先用真实生成预热各解码引擎，等服务空闲，
 再保存 `metrics.before`。在提交 32 题前检查模型、引擎、空闲状态和逐位指标。
-缺失时重新预热并重新取样，禁止补零。预检不计入精度或接受率。多引擎服务加
-`--expected-decode-engines` 和实际引擎数。Rust 的 `--enable-auto-tool-choice`
+缺失时重新预热并重新取样，禁止补零。预检不计入精度或接受率。多引擎服务的预检
+和评分均将 `--expected-decode-engines` 设为实际引擎数。Rust 的 `--enable-auto-tool-choice`
 若被上游明确忽略就省略，仍须检查实际结构化工具返回。双图探针用
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker` 记录调度。
 
