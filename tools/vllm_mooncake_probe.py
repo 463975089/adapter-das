@@ -173,13 +173,38 @@ def speculative_deltas(before, after, width):
     return change
 
 
+def _draft_counters(width):
+    return (*SPEC_COUNTERS, VERIFIED,
+            *(f"{key}:{i}" for key in (ACCEPTED_POS, VERIFIED_POS) for i in range(width)))
+
+
+def check_draft_baseline(text, *, model, draft_width, expected_decode_engines=1):
+    """Require all position series before spending a full evaluation window.
+
+    A fresh Rust frontend exposes totals before the first draft has created
+    the position series. A missing series cannot serve as a zero baseline.
+    Historical counts do not establish acceptance during the upcoming run.
+    """
+    if not model or type(draft_width) is not int or draft_width < 1:
+        raise ValueError("expected a model and a positive draft width")
+    if type(expected_decode_engines) is not int or expected_decode_engines < 1:
+        raise ValueError("expected_decode_engines must be a positive integer")
+    snapshot = metrics(text, position_width=draft_width)
+    check_engines(snapshot, snapshot, expected_model=model,
+                  expected_engines=expected_decode_engines, require_idle=True)
+    for identity, series in snapshot.engines.items():
+        for key in _draft_counters(draft_width):
+            if key not in series:
+                raise ValueError(f"missing metric {identity} {key}, warm up each engine "
+                                 "and take a new idle snapshot before evaluation")
+
+
 def draft_position_deltas(before, after, width):
     """Check a fixed-width draft window per engine before merging position totals."""
     positions = range(width)
     accepted = [0] * width
     verified = [0] * width
-    keys = [f"{key}:{i}" for key in (ACCEPTED_POS, VERIFIED_POS) for i in positions]
-    for delta in _engine_deltas(before, after, (*SPEC_COUNTERS, VERIFIED, *keys), "decode"):
+    for delta in _engine_deltas(before, after, _draft_counters(width), "decode"):
         a = [int(delta[f"{ACCEPTED_POS}:{i}"]) for i in positions]
         v = [int(delta[f"{VERIFIED_POS}:{i}"]) for i in positions]
         if sum(a) != delta[ACCEPTED] or sum(v) != delta[VERIFIED] or sum(v) != delta[DRAFT_TOKENS]:

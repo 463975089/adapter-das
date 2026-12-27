@@ -652,10 +652,10 @@ class SpeculativeWindowTests(unittest.TestCase):
         return inspect_speculative(paths, model=self.model, draft_width=3, expected_decode_engines=n, **options)
 
     def positions(self, engine=0, drafts=4, accepted=(4, 3, 2), *, verified=None,
-                  accepted_total=None, verified_total=None):
+                  accepted_total=None, verified_total=None, running=0, waiting=0):
         verified = (drafts,) * 3 if verified is None else verified
         total = sum(accepted) if accepted_total is None else accepted_total
-        text = self.scrape(engine, drafts, total)
+        text = self.scrape(engine, drafts, total, running=running, waiting=waiting)
         tags = f'engine="{engine}",model_name="{self.model}"'
         checked = sum(verified) if verified_total is None else verified_total
         text += f"vllm:spec_decode_num_verified_tokens_total{{{tags}}} {checked}\n"
@@ -664,6 +664,62 @@ class SpeculativeWindowTests(unittest.TestCase):
                 text += (f'vllm:spec_decode_num_{name}_tokens_per_pos_total'
                          f'{{{tags},position="{pos}"}} {value}\n')
         return text
+
+    def test_draft_preflight_cli_requires_matching_baseline(self):
+        from tools.vllm_draft_preflight import main
+
+        args = ["preflight", "metrics.before", "--model", self.model, "--draft-width", "3"]
+        with patch("sys.argv", args), patch("pathlib.Path.read_text", return_value=self.positions()), \
+                patch("builtins.print") as message:
+            main()
+            self.assertIn("Draft baseline ready", message.call_args.args[0])
+        with patch("sys.argv", args), patch("pathlib.Path.read_text", return_value=self.scrape()), \
+                patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_draft_baseline_requires_complete_counters_but_not_prior_acceptance(self):
+        from tools.vllm_mooncake_probe import check_draft_baseline
+
+        zero = self.positions(drafts=0, accepted=(0, 0, 0))
+        for text in (zero, self.positions(accepted=(0, 0, 0))):
+            self.assertIsNone(check_draft_baseline(text, model=self.model, draft_width=3))
+        multi = self.positions(1) + zero
+        self.assertIsNone(check_draft_baseline(multi, model=self.model, draft_width=3,
+                                               expected_decode_engines=2))
+
+    def test_draft_baseline_rust_totals_without_positions_need_warmup(self):
+        from tools.vllm_mooncake_probe import check_draft_baseline
+
+        zero = self.positions(drafts=0, accepted=(0, 0, 0))
+        cold = "".join(line for line in zero.splitlines(keepends=True) if "_per_pos_total" not in line)
+        with self.assertRaisesRegex(ValueError, "warm"):
+            check_draft_baseline(cold, model=self.model, draft_width=3)
+
+    def test_draft_baseline_rejects_partial_foreign_or_busy_engines(self):
+        from tools.vllm_mooncake_probe import check_draft_baseline
+
+        text = self.positions()
+        for line in text.splitlines(keepends=True):
+            if 'position="1"' not in line and "verified_tokens_total" not in line:
+                continue
+            for bad in (text.replace(line, ""), text + line):
+                with self.subTest(metric=line, length=len(bad)), self.assertRaises(ValueError):
+                    check_draft_baseline(bad, model=self.model, draft_width=3)
+        second = self.positions(1)
+        missing = next(line for line in second.splitlines(keepends=True) if 'position="2"' in line)
+        for fault, snapshot, width, engines in (
+            ("model", text.replace(self.model, "other"), 3, 1),
+            ("running", self.positions(running=1), 3, 1),
+            ("short-width", text, 2, 1),
+            ("long-width", text, 4, 1),
+            ("missing-engine", text, 3, 2),
+            ("partial-engine", text + second.replace(missing, ""), 3, 2),
+            ("waiting-engine", text + self.positions(1, waiting=1), 3, 2),
+        ):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                check_draft_baseline(snapshot, model=self.model, draft_width=width,
+                                     expected_decode_engines=engines)
 
     def test_all_draft_positions_sum_window_deltas_across_engines(self):
         from tools import vllm_mooncake_probe as probe
