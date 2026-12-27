@@ -59,16 +59,20 @@ def snapshot(text, *, expected_model=None):
     return counters
 
 
-def changes(before, after):
+def changes(before, after, *, last=None):
+    # The busy and partially published scrapes count for monotonicity, even
+    # though the request's deltas always start at the original idle snapshot.
+    if last is None:
+        last = before
     model = check_engines(before, after, side="store")
-    if not model or before.operations.keys() - after.operations.keys():
+    if not model or last.operations.keys() - after.operations.keys():
         raise ValueError("missing Mooncake Store model or operation metrics")
     external = set()
     for owner, previous in before.engines.items():
         current = after.engines[owner]
         if EXTERNAL not in previous or EXTERNAL not in current:
             raise ValueError(f"missing external KV metric {owner}")
-        if current[EXTERNAL] < previous[EXTERNAL]:
+        if current[EXTERNAL] < last.engines[owner][EXTERNAL]:
             raise ValueError(f"external KV counter reset {owner}")
         if current[EXTERNAL] > previous[EXTERNAL]:
             external.add(owner)
@@ -81,7 +85,9 @@ def changes(before, after):
         previous = before.operations.get(key, {})
         values = [series[name] - previous.get(name, 0) for name in FIELDS]
         calls, keys, size, failures = values
-        if min(values) < 0 or failures or (status != "ok" and any(values)):
+        prior = last.operations.get(key, {})
+        if (any(series[name] < prior.get(name, 0) for name in FIELDS)
+                or failures or (status != "ok" and any(values))):
             raise ValueError(f"store error or counter reset: {key} {values}")
         if operation in TRANSFERS and any(values):
             if not (calls and keys and size):
@@ -133,18 +139,20 @@ def run(model, writer, reader, timeout=60):
         if choice["finish_reason"] != "stop":
             raise ValueError("incomplete generation")
         deadline = time.monotonic() + timeout
+        last = before
         while True:
+            after = snapshot(request(base + "/metrics"))
             try:
-                delta = changes(before, snapshot(request(base + "/metrics")))
+                delta = changes(before, after, last=last)
             except EngineBusyError:
                 if time.monotonic() >= deadline:
                     raise
-                time.sleep(1)
-                continue
-            if delta[operation] and (operation == "save_put" or delta["external"]):
-                return delta, choice["message"]["content"].strip()
-            if time.monotonic() >= deadline:
-                raise ValueError(f"missing {operation} or external KV evidence: {delta}")
+            else:
+                if delta[operation] and (operation == "save_put" or delta["external"]):
+                    return delta, choice["message"]["content"].strip()
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"missing {operation} or external KV evidence: {delta}")
+            last = after
             time.sleep(1)
 
     write, cold = phase(writer, "save_put")

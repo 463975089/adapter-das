@@ -90,16 +90,24 @@ def dspark_receipt_window(before: str, after: str, *, expected_requests: int, ex
             raise ValueError("duplicate DSpark request or transfer")
         seen.add(match["key"])
         groups = set()
+        page_count = 0
         for pair in match["pages"].split(","):
             item = re.fullmatch(r"\s*([0-9]+):\s*([1-9][0-9]*)", pair)
             if not item or item[1] not in pages or item[1] in groups:
                 raise ValueError("invalid DSpark draft group or page count")
             groups.add(item[1])
-            pages[item[1]] += int(item[2])
+            count = int(item[2])
+            pages[item[1]] += count
+            page_count += count
         if groups != pages.keys():
             raise ValueError("missing DSpark draft groups")
+        # Each registered draft page carries a nonempty block. Its actual
+        # byte size depends on the checkpoint and may differ between groups.
+        size = int(match["size"])
+        if size < page_count:
+            raise ValueError("DSpark draft bytes smaller than page count")
         counts[match["dp"]] += 1
-        sizes[match["dp"]] += int(match["size"])
+        sizes[match["dp"]] += size
     if len(seen) != expected_requests or not all(counts.values()):
         raise ValueError("unexpected DSpark request count or inactive decode engine")
     return dict(verdict="PASS", requests=sum(counts.values()), unique_transfers=len(seen),

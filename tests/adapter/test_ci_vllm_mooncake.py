@@ -45,12 +45,20 @@ def test_dspark_receipts_use_only_appended_logs_without_publishing_ids():
     assert "656bc562" not in json.dumps(result)
 
 
+def test_dspark_allows_different_page_counts_and_nonempty_block_sizes():
+    before = _startup(1)
+    row = _receipt(0, 0).replace("5: 5, 7: 5, 9: 5", "5: 1, 7: 2, 9: 3").replace("280320", "14")
+    result = probe.dspark_receipt_window(before, before + row, expected_requests=1, expected_decode_engines=1)
+    assert result["draft_pages"] == {"5": 1, "7": 2, "9": 3} and result["draft_bytes"] == 14
+
+
 @pytest.mark.parametrize("old,new", [
     ("DP1_EP1", "DP1_EP0"), ("DP1_EP1", "DP2_EP2"), ("pid=101", "pid=300"),
     ("transfer=xfer-65", "transfer=xfer-75"), ("chatcmpl-", "cmpl-"),
     ("b71de859", "truncated"), ("9: 5", "8: 5"), ("9: 5", "7: 5"), (", 9: 5", ""),
     ("7: 5", "7: 0"), ("7: 5", "7: -1"), ("7: 5", "7: 1.5"), ("7: 5", "7: True"),
     ("bytes=280320", "bytes=0"), ("bytes=280320", "bytes=-1"), ("bytes=280320", "bytes=1.5"),
+    ("bytes=280320", "bytes=1"), ("bytes=280320", "bytes=14"),
     ("mooncake_layer_split.py", "unrelated.py"), ("bytes=280320", "bytes=280320 extra"),
 ])
 def test_dspark_rejects_misbound_or_malformed_receipts(old, new):
@@ -455,6 +463,8 @@ def test_store_rejects_busy_snapshots(which, gauge):
 
 @pytest.mark.parametrize("fault", [
     "initial", "recover", "timeout", "missing_gauge", "reset", "wrong_owner",
+    "calls_reset", "keys_reset", "bytes_reset", "lost_series", "external_reset",
+    "external_first", "load_first",
 ])
 def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
     baseline = _external() + _operation("save_put")
@@ -470,7 +480,20 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
         writing = busy + _operation("save_put", calls=0, keys=0, size=0)
     elif fault == "wrong_owner":
         writing = writing.replace('model_name="fixture"', 'model_name="other"')
+    elif fault in ("calls_reset", "keys_reset", "bytes_reset"):
+        # The final counters are still above the baseline, but below a busy poll.
+        writing = busy + _operation("save_put", calls=5 if fault == "calls_reset" else 2,
+                                    keys=10 if fault == "keys_reset" else 4,
+                                    size=5120 if fault == "bytes_reset" else 2048)
+    elif fault == "lost_series":
+        writing += _operation("lookup")
     reading = _scrape({probe.EXTERNAL: 64}, waiting=1) + _operation("load_get")
+    if fault == "external_reset":
+        reading = _external(128)
+    elif fault == "external_first":
+        reading = _external(64)
+    elif fault == "load_first":
+        reading = _external() + _operation("load_get")
     samples = iter([baseline, writing, saved, _external(), reading, _external(64) + _operation("load_get")])
     chats, sleeps = [], []
 
@@ -483,10 +506,15 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
     monkeypatch.setattr(store, "request", request)
     monkeypatch.setattr(store.secrets, "randbelow", lambda _: 2345)
     monkeypatch.setattr(store.time, "sleep", sleeps.append)
-    if fault == "recover":
+    if fault in ("recover", "external_first", "load_first"):
         result = store.run("fixture", 8000, 8001)
         assert result["verdict"] == "PASS"
+        assert result["reader"]["external"] == 64 and result["reader"]["load_get"] == 1024
         assert len(sleeps) == len(chats) == 2
+    elif fault in ("calls_reset", "keys_reset", "bytes_reset", "lost_series", "external_reset"):
+        with pytest.raises(ValueError, match="counter reset|missing Mooncake Store"):
+            store.run("fixture", 8000, 8001)
+        assert len(sleeps) == len(chats) == (2 if fault == "external_reset" else 1)
     else:
         with pytest.raises(ValueError):
             store.run("fixture", 8000, 8001, timeout=0 if fault == "timeout" else 5)

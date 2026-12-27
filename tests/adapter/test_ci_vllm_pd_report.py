@@ -99,6 +99,8 @@ class TestPDReport(unittest.TestCase):
             ("verdict", "FAIL"), ("unique_transfers", 31), ("requests", 33),
             ("decode_engines", 7), ("draft_groups", [5, 5, 9]),
             ("draft_pages", {"5": 40, "7": 40}), ("draft_bytes", 511),
+            ("draft_pages", {"5": 40, "7": 40, "9": 433}),
+            ("draft_bytes_per_engine", {**receipt["draft_bytes_per_engine"], "0": 11, "1": 117}),
             ("draft_bytes", True), ("draft_bytes_per_engine", {"0": 512}),
             ("requests_per_engine", {**receipt["requests_per_engine"], "2": 3}),
         ):

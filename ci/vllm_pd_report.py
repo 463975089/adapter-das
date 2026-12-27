@@ -223,6 +223,9 @@ def _receipts(receipt, requests):
     pages = receipt["draft_pages"]
     _require(groups and len(set(groups)) == len(groups) and set(groups) == set(pages)
              and all(_integer(v, 1) >= requests for v in pages.values()), "invalid DSpark draft pages")
+    _require(receipt["draft_bytes"] >= sum(pages.values())
+             and all(receipt["draft_bytes_per_engine"][k] >= receipt["requests_per_engine"][k] * len(groups)
+                     for k in RANKS), "DSpark draft bytes below page count")
 
 
 def _transfers(window, model, requests, *, historical=False):
