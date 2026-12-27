@@ -335,9 +335,13 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 |---|---|---|
 | `vllm-pp-mtp-bf16` | `Qwen3.6-35B-A3B` | gfx936、gfx938 可用 |
 | `vllm-pp-mtp-fp8` | `Qwen3.6-35B-A3B-Channel-fp8` | 仅 gfx938。L2 检查权重元数据和分片头，发现 FP8 时逐卡检查实际架构，混合卡型或 gfx936 在启动前失败 |
+| `vllm-pp-mtp-w4a8` | `Qwen3.6-35B-A3B-W4A8` | compressed-tensors，INT4 权重与 INT8 激活，专家权重打包为 I32 |
+| `vllm-pp-mtp-slimquant` | `Qwen3.6-35B-A3B-W4A8-slimquant-dtk2610` | slimquant_w4a8，专家权重存储为 I8 |
 
-默认沿用 L2 的 `/public/opendas/DL_DATA/llm-models`。如果两个子目录实际挂载在
-`/models`，将 Actions 仓库变量 `HCU_VLLM_MODEL_ROOT` 设为 `/models` 即可。
+每个选项默认使用 Python，名称后加 `-rust` 可验证 Rust。两次启动均检查实际前端、
+BF16 计算类型、量化配置与专家分片头。FP8 权重限制独立于 KV 缓存格式。
+默认沿用 L2 的 `/public/opendas/DL_DATA/llm-models`。如有不同，将 Actions 仓库变量
+`HCU_VLLM_MODEL_ROOT` 设为对应子目录的父目录，如 `/models` 或 `/llm-models-qua`。
 工作流在四卡池预留 0–3，复用 `tests/manifests/vllm_pp_mtp_v036.json`，
 用 `--compare-graphs` 顺序执行 eager 和默认图模式。两次启动均要求 G1–G4、两个 PP
 阶段和预热后 G2–G4 窗口内的 MTP3 草稿、接受总数与逐位置增量通过。
@@ -374,6 +378,10 @@ HCU_GPU_IDS=0 HCU_VLLM_BASELINE=results/base OUTPUT_DIR=results/candidate \
 HCU_GPU_IDS=0,1,2,3 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/pp-bf16 bash ci/vllm_extended.sh vllm-pp-mtp-bf16
 # 仅在四卡均为 gfx938 时执行
 HCU_GPU_IDS=0,1,2,3 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/pp-fp8 bash ci/vllm_extended.sh vllm-pp-mtp-fp8
+
+HCU_GPU_IDS=0,1,2,3 HCU_VLLM_MODEL_ROOT=/llm-models-qua OUTPUT_DIR=results/pp-w4a8 bash ci/vllm_extended.sh vllm-pp-mtp-w4a8
+
+HCU_GPU_IDS=4,5,6,7 HCU_VLLM_MODEL_ROOT=/llm-models-qua OUTPUT_DIR=results/pp-slimquant-rust bash ci/vllm_extended.sh vllm-pp-mtp-slimquant-rust
 ```
 
 ### 真实权重的精度与算子对照

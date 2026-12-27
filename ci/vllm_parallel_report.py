@@ -46,7 +46,7 @@ def validate(report):
 
 def _tool_evidence(run, config):
     command = run["command"]
-    if (run["tool_probe"] != config or "--enable-auto-tool-choice" not in command
+    if (not isinstance(command, list) or run["tool_probe"] != config or "--enable-auto-tool-choice" not in command
             or command.count("--tool-call-parser") != 1
             or command[command.index("--tool-call-parser") + 1:][:1] != [config["parser"]]):
         return False
@@ -66,13 +66,19 @@ def _tool_evidence(run, config):
 
 def validate_pp_mtp(report, root, suite):
     """Bind a paired L2 result to the requested weight format and both runs."""
-    precision = suite.rsplit("-", 1)[-1]
-    mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
+    variant = suite.removeprefix("vllm-pp-mtp-")
+    precision = variant.removesuffix("-rust")
+    rust = variant.endswith("-rust")
+    mid = f"q36-{variant}-pp2-tp2-ep-mtp3"
     checks = (*GATES, "MTP", "G5-graph", "tools")
     problems = []
     try:
         manifest = json.loads(MANIFEST.with_name("vllm_pp_mtp_v036.json").read_text(encoding="utf-8"))
-        config = {case["id"]: case["tool_probe"] for case in manifest["models"]}[mid]
+        case = {item["id"]: item for item in manifest["models"]}[mid]
+        settings = {**manifest["defaults"], **case}
+        config = settings["tool_probe"]
+        if settings["expected_weight_format"] != precision or settings.get("rust", False) is not rust:
+            problems.append("manifest variant")
         if (report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
@@ -92,6 +98,8 @@ def validate_pp_mtp(report, root, suite):
             if (run["id"] != mid or run["verdict"] != "PASS" or run["workers"] != 4
                     or run["tp"] != 2 or run["enable_expert_parallel"] is not True
                     or run["fp8_weights"] is not (precision == "fp8")
+                    or run["weight_format"] != precision or run["rust_requested"] is not rust
+                    or run["runtime"]["frontend"] != ("rust" if rust else "python")
                     or run["runtime"]["dtype"] != "bfloat16"
                     or any(run["gates"][key] != "PASS" for key in (*GATES, "MTP"))):
                 problems.append(f"{mode} configuration or gates")

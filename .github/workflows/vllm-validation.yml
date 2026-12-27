@@ -92,7 +92,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
-            vllm-pp-mtp-bf16|vllm-pp-mtp-fp8) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
+            vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
             upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac

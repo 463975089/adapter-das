@@ -338,7 +338,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_pp_mtp_weight_pair_changes_only_the_checkpoint(self):
         path = suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json")
-        bf16, fp8 = suite.load_models(path)
+        cases = suite.load_models(path)
+        self.assertEqual(len(cases), 8)
+        for case in cases:
+            fmt = case["expected_weight_format"]
+            variant = fmt + ("-rust" if case.get("rust") else "")
+            self.assertEqual(case["id"], f"q36-{variant}-pp2-tp2-ep-mtp3")
+        bf16, fp8 = cases[:2]
         self.assertNotEqual(bf16["path"], fp8["path"])
         self.assertEqual(suite.worker_count(bf16), 4)
         commands = [suite.server_argv(c, "/model", 8000, "test") for c in (bf16, fp8)]
@@ -352,6 +358,52 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertIn("--enable-auto-tool-choice", commands[0])
         self.assertEqual(commands[0][commands[0].index("--tool-call-parser") + 1], "qwen3_coder")
         self.assertNotIn("--presence-penalty", commands[0])
+
+    def test_pp_mtp_defaults_cannot_replace_model_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for defaults in ([], {"id": "bad"}, {"path": "bad"}, {"expected_weight_format": "bad"}):
+                path.write_text(json.dumps(dict(schema_version=1, defaults=defaults,
+                                                models=[dict(id="test", path="checkpoint", tp=2)])))
+                with self.subTest(defaults=defaults), self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+
+    def test_weight_format_mislabeled_checkpoint_rejected_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text("{}")
+            bf16 = [("layers.0.mlp.experts.0.down_proj.weight", "BF16")]
+            with patch.object(suite, "_tensor_dtypes", return_value=bf16):
+                self.assertFalse(suite.check_placement(root, {}, 4, expected="bf16"))
+                with self.assertRaisesRegex(suite.SuiteError, "expected w4a8"):
+                    suite.check_placement(root, {}, 4, expected="w4a8")
+            with patch.object(suite, "_tensor_dtypes", return_value=bf16 + [("other.weight", "F8_E4M3")]):
+                with self.assertRaisesRegex(suite.SuiteError, "FP8 present"):
+                    suite.check_placement(root, {}, 4, expected="bf16")
+
+    def test_weight_format_requires_matching_quantization_and_storage(self):
+        group = {"weights": {"num_bits": 4, "type": "int"},
+                 "input_activations": {"num_bits": 8, "type": "int"}}
+        compressed = {"quant_method": "compressed-tensors", "config_groups": {"g": group}}
+        for config, seen, expected in (
+            ({}, {"BF16"}, "bf16"),
+            ({}, {"F8_E4M3"}, "fp8"),
+            ({"quantization_config": compressed}, {"packed:I32", "BF16"}, "w4a8"),
+            ({"text_config": {"quantization_config": {"quant_method": "slimquant_w4a8"}}},
+             {"I8", "BF16"}, "slimquant"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(suite.expert_weight_format(config, seen), expected)
+        for config, seen in (
+            ({}, set()), ({}, {"BF16", "packed:I32"}), ({}, {"I8"}),
+            ({"quantization_config": compressed}, {"BF16"}),
+            ({"quantization_config": {"quant_method": "slimquant_w4a8"}}, {"packed:I32"}),
+        ):
+            with self.subTest(seen=seen), self.assertRaises(suite.SuiteError):
+                suite.expert_weight_format(config, seen)
+        group["weights"]["num_bits"] = 8
+        with self.assertRaises(suite.SuiteError):
+            suite.expert_weight_format({"quantization_config": compressed}, {"packed:I32"})
 
     def test_tool_gate_uses_checkpoint_marker_and_checks_both_transports(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))[0]

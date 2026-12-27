@@ -19,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[2]
 BARE_INTERPRETER = {"HCU_ADAPTER_HOST": "none"}
 
 
+PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
+                    for suffix in ("", "-rust"))
+
+
 class WorkflowTests(unittest.TestCase):
     def test_nightly_reuses_the_same_build_in_every_vllm_job(self):
         import yaml
@@ -77,7 +81,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", manual)
         self.assertNotIn("vllm-pp-mtp", nightly)
         self.assertNotIn("vllm-pp-mtp", pr.split("  workflow_dispatch:")[0])
-        for lane in ("vllm-pp-mtp-bf16", "vllm-pp-mtp-fp8"):
+        for variant in PP_VARIANTS:
+            lane = "vllm-pp-mtp-" + variant
             self.assertIn(lane, pr.split("  workflow_dispatch:")[1].split("permissions:")[0])
             self.assertIn(lane, manual)
             self.assertIn(lane, validation)
@@ -104,7 +109,8 @@ class WorkflowTests(unittest.TestCase):
         '''
         manifest = "tests/manifests/vllm_pp_mtp_v036.json"
         ids = [m["id"] for m in json.loads((ROOT / manifest).read_text())["models"]]
-        for precision, root in (("bf16", ""), ("fp8", "/mounted models")):
+        for precision in PP_VARIANTS:
+            root = "" if precision == "bf16" else "/mounted models"
             with self.subTest(weights=precision), tempfile.TemporaryDirectory() as temp:
                 lane = "vllm-pp-mtp-" + precision
                 args = ["bash", "-c", stub, "ci/vllm_extended.sh", lane]
@@ -125,21 +131,24 @@ class WorkflowTests(unittest.TestCase):
     def test_pp_mtp_rejects_incomplete_and_mislabeled_evidence(self):
         from ci.vllm_parallel_report import GATES, validate_pp_mtp
 
-        for precision in ("bf16", "fp8"):
+        for precision in PP_VARIANTS:
+            fmt = precision.removesuffix("-rust")
+            rust = precision.endswith("-rust")
             with self.subTest(weights=precision), tempfile.TemporaryDirectory() as tmp:
                 root, lane = Path(tmp), "vllm-pp-mtp-" + precision
                 mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
                 gates = dict.fromkeys((*GATES, "MTP", "G5-graph", "tools"), "PASS")
                 settings = json.loads((ROOT / "tests/manifests/vllm_pp_mtp_v036.json").read_text())
-                config = next(m["tool_probe"] for m in settings["models"] if m["id"] == mid)
+                config = settings["defaults"]["tool_probe"]
                 receipt = dict(tool_choice="auto", tool_ok=True, structured_ok=True, reasoning_usage_ok=True,
                                tool_call_count=1, matching_call_count=1, generated_tool_starts=1,
                                finish_reason="tool_calls", presence_penalty=1.5, has_reasoning=True)
                 summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}}
-                case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=precision == "fp8",
+                case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=fmt == "fp8",
+                            weight_format=fmt, rust_requested=rust,
                             tool_probe=config, tools=dict(normal=receipt, stream=dict(receipt, stream=True)),
                             model_path="/models/q36", model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
-                            verdict="PASS", runtime={"dtype": "bfloat16"}, gates=gates,
+                            verdict="PASS", runtime={"dtype": "bfloat16", "frontend": "rust" if rust else "python"}, gates=gates,
                             speculation=dict(pp_ranks=[0, 1], drafts=4, draft_tokens=12,
                                              accepted_tokens=6, accepted_by_position=[3, 2, 1]),
                             graphs={"dispatches": {"FULL": 4, "PIECEWISE": 2}})
@@ -154,6 +163,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
                 for faults in ({"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
                                {"tools": {"normal": receipt}},
+                               {"weight_format": "w4a8" if fmt == "bf16" else "bf16"},
+                               {"rust_requested": not rust},
+                               {"runtime": {"dtype": "bfloat16", "frontend": "python" if rust else "rust"}},
                                {"tools": {"normal": receipt, "stream": receipt}},
                                {"tools": dict(case["tools"], normal=dict(receipt, generated_tool_starts=2))},
                                {"tools": dict(case["tools"], normal=dict(receipt, tool_call_count=True))},

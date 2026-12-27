@@ -284,8 +284,8 @@ def runtime_evidence(case, log, model_config):
             if not all(pattern.search(line) for line in configs):
                 raise SuiteError(f"engine config did not confirm {field}={target}")
             evidence[field] = target
-    if "rust" in case:
-        frontend = "rust" if case["rust"] else "python"
+    if "rust" in case or "expected_weight_format" in case:
+        frontend = "rust" if case.get("rust") else "python"
         if not re.search(r"Frontend selection: frontend=" + frontend + r"\b", log):
             raise SuiteError(f"missing {frontend} frontend selection")
         if frontend == "rust" and "Launching Rust frontend" not in log:
@@ -552,9 +552,7 @@ def compare_graphs(eager, default):
             "same_model_config": same_config, "probe_parity": parity, "identical_choices": matched}
 
 
-def has_fp8_weights(path):
-    """Inspect checkpoint metadata, never infer weights from compute or KV dtype."""
-    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+def _declares_fp8(config):
     for section in (config, config.get("text_config") or {}):
         quant = section.get("quantization_config") or {}
         if str(quant.get("quant_method")).lower() in {"fp8", "modelopt_fp8", "fbgemm_fp8"}:
@@ -564,22 +562,61 @@ def has_fp8_weights(path):
             if weights.get("type") == "float" and weights.get("num_bits") == 8:
                 return True
 
-    # Some exporters only record the compute dtype. Read shard headers without
-    # loading tensors or initializing a device in the CI parent process.
+    return False
+
+
+def _tensor_dtypes(path):
+    """Read shard headers without allocating weights or initializing a device."""
     from safetensors import SafetensorError, safe_open
     for shard in sorted(path.glob("*.safetensors")):
         try:
             with safe_open(shard, framework="np") as tensors:
                 for key in tensors.keys():
-                    if tensors.get_slice(key).get_dtype().startswith("F8"):
-                        return True
+                    yield key, tensors.get_slice(key).get_dtype()
         except SafetensorError as exc:
             raise SuiteError(f"cannot inspect checkpoint shard {shard}: {exc}") from exc
-    return False
 
 
-def check_placement(path, env, workers):
-    if not has_fp8_weights(path):
+def expert_weight_format(config, seen):
+    """Distinguish expert storage from compute dtype and unquantized MTP layers."""
+    quant = config.get("quantization_config") or (config.get("text_config") or {}).get("quantization_config") or {}
+    method = quant.get("quant_method")
+    if seen == {"BF16"} and not method:
+        return "bf16"
+    if any(dtype.startswith("F8") for dtype in seen) and all(
+            dtype == "BF16" or dtype.startswith("F8") for dtype in seen):
+        return "fp8"
+    if method == "slimquant_w4a8" and seen - {"BF16"} == {"I8"}:
+        return "slimquant"
+    if method == "compressed-tensors" and seen - {"BF16"} == {"packed:I32"}:
+        for group in (quant.get("config_groups") or {}).values():
+            weights = group.get("weights") or {}
+            inputs = group.get("input_activations") or {}
+            if (weights.get("type") == inputs.get("type") == "int"
+                    and weights.get("num_bits") == 4 and inputs.get("num_bits") == 8):
+                return "w4a8"
+    raise SuiteError(f"unverified expert storage: {method}, {sorted(seen)}")
+
+
+def has_fp8_weights(path, *, expected=None):
+    """Use both the quantization declaration and the actual stored dtypes."""
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    fp8 = _declares_fp8(config)
+    if expected is None:
+        return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
+    seen = set()
+    for name, dtype in _tensor_dtypes(path):
+        fp8 |= dtype.startswith("F8")
+        if ".experts." in name and name.endswith((".weight", ".weight_packed", ".down_proj", ".gate_up_proj")):
+            seen.add("packed:" + dtype if name.endswith(".weight_packed") else dtype)
+    actual = expert_weight_format(config, seen)
+    if actual != expected or fp8 != (expected == "fp8"):
+        raise SuiteError(f"expected {expected} weights, found {actual}, FP8 present={fp8}")
+    return fp8
+
+
+def check_placement(path, env, workers, *, expected=None):
+    if not has_fp8_weights(path, expected=expected):
         return False
     # Match the serving process's device remapping and check every rank.
     probe = subprocess.run(
@@ -624,7 +661,10 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
         if list(command[:2]) == ["vllm", "serve"]:
-            result["fp8_weights"] = check_placement(path, env, workers)
+            expected = case.get("expected_weight_format")
+            result["fp8_weights"] = check_placement(path, env, workers, expected=expected)
+            if expected:
+                result["weight_format"] = expected
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)
@@ -642,7 +682,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     (output/"server.log").read_text(errors="replace"),
                     case.get("weight_loading", "default"), ready,
                 )
-            if ("rust" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
+            if ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
                     or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq"))):
                 result["runtime"] = runtime_evidence(
                     case, (output/"server.log").read_text(errors="replace"),
@@ -738,6 +778,12 @@ def load_models(path):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if data.get("schema_version") != 1 or not data.get("models"):
         raise SuiteError("invalid or empty model manifest")
+    if not isinstance(data["models"], list) or not all(isinstance(m, dict) for m in data["models"]):
+        raise SuiteError("invalid model entries")
+    defaults = data.get("defaults", {})
+    if not isinstance(defaults, dict) or {"id", "path"} & defaults.keys():
+        raise SuiteError("manifest defaults cannot supply checkpoint identity")
+    data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
@@ -795,6 +841,7 @@ def load_models(path):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
+            ("expected_weight_format", ("bf16", "fp8", "w4a8", "slimquant")),
             ("attention_backend", ("FLASH_ATTN", "FLASHMLA", "FLASHMLA_SPARSE",
                                    "TRITON_ATTN", "TRITON_MLA")),
             ("moe_backend", ("auto", "aiter", "triton", "deep_gemm")),
