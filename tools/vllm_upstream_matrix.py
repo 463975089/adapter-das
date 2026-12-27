@@ -4,11 +4,49 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 
 from tools import vllm_upstream_gate as gate
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
+
+
+def local_cpu_mask(devices, buses, allowed, pci_root):
+    """Use physical HCU indices, including when HIP renumbers the selected pair."""
+    rows = re.findall(r"(?:HCU|GPU)\[(\d+)\]\s*:\s*PCI Bus:\s*"
+                      r"([0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])(?=\s|$)", buses)
+    permitted = sum(1 << cpu for cpu in allowed)
+    mask = 0
+    seen = set()
+    for device in devices.split(","):
+        addresses = [address.lower() for index, address in rows if index == device]
+        if len(addresses) != 1 or addresses[0] in seen:
+            raise ValueError(f"ambiguous or missing PCI address for HCU {device}")
+        seen.add(addresses[0])
+        raw = (pci_root / addresses[0] / "local_cpus").read_text().strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{1,8}(?:,[0-9a-fA-F]{8})*", raw):
+            raise ValueError("invalid PCI local_cpus")
+        local = int(raw.replace(",", ""), 16) & permitted
+        if not local:
+            raise ValueError(f"no permitted local CPU for HCU {device}")
+        mask |= local
+    return mask
+
+
+def preload_affinity(devices):
+    """Keep the TP2 launcher and its children local without changing other trials."""
+    if not hasattr(os, "sched_getaffinity") or not shutil.which("taskset"):
+        return [], "inherit (affinity unavailable)"
+    try:
+        table = subprocess.run(["rocm-smi", "--showbus"], check=True, timeout=15,
+                               capture_output=True, text=True)
+        mask = local_cpu_mask(devices, table.stdout, os.sched_getaffinity(0),
+                              Path("/sys/bus/pci/devices"))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return [], f"inherit ({exc})"
+    return ["taskset", hex(mask)], hex(mask)
 
 
 def plan(single, pair, devices):
@@ -90,6 +128,8 @@ def main():
     subprocess.run([sys.executable, "-m", "tools.hcu_ci_preflight", "--devices", args.devices],
                    check=True)
     args.out.mkdir(parents=True, exist_ok=False)
+    prefix, affinity = preload_affinity(jobs["tp2"][0])
+    print(f"TP2 preload CPU affinity: {affinity}", flush=True)
     children = {}
     try:
         for name, (mask, manifest) in jobs.items():
@@ -101,6 +141,8 @@ def main():
                 command.extend(["--model-root", root])
             env = dict(os.environ, HIP_VISIBLE_DEVICES=mask, CUDA_VISIBLE_DEVICES=mask)
             env.pop("VLLM_HCU_USE_CUSTOM_OPS", None)
+            if name == "tp2":
+                command = prefix + command
             children[name] = subprocess.Popen(command, env=env, start_new_session=True)
         codes = {name: child.wait() for name, child in children.items()}
     finally:
@@ -108,6 +150,7 @@ def main():
             if child.poll() is None:
                 terminate_owned_group(child, grace=15)
     summary = summarize(jobs, args.out, codes)
+    summary["preload_cpu_affinity"] = affinity
     gate.write_json(args.out / "summary.json", summary)
     print(json.dumps(summary))
     return int(summary["verdict"] != "PASS")

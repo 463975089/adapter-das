@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Nightly vLLM upstream coverage must include both allocation widths."""
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools import vllm_upstream_gate as gate
 from tools import vllm_upstream_matrix as matrix
@@ -80,3 +84,55 @@ class MatrixTests(unittest.TestCase):
                 matrix.plan(self.single, self.pair, mask)
         with self.assertRaises(gate.GateError):
             matrix.plan(self.single, dict(self.pair, commit="a" * 40), "0,1,2")
+
+    def test_numa_uses_physical_indices_and_respects_existing_cpuset(self):
+        buses = ("HCU[7] : PCI Bus: 0000:F5:00.0 --> SN: example\n"
+                 "HCU[0] : PCI Bus: 0000:09:00.0\n"
+                 "HCU[6]\t\t: PCI Bus: 0000:d5:00.0\n")
+        for bus, mask in (("f5", "00000000,ffff0000,00000000,00000000"),
+                          ("d5", "0000ffff,00000000,00000000,00000000")):
+            path = self.root / f"0000:{bus}:00.0"
+            path.mkdir()
+            (path / "local_cpus").write_text(mask + "\n")
+        self.assertEqual(matrix.local_cpu_mask("6,7", buses, set(range(128)), self.root),
+                         ((1 << 32) - 1) << 80)
+        self.assertEqual(matrix.local_cpu_mask("7,6", buses, {0, 81, 97, 112}, self.root),
+                         (1 << 81) | (1 << 97))
+        for table, allowed in ((buses, {81}), (buses + buses, range(128)),
+                               (buses.replace("d5", "f5"), range(128)),
+                               (buses.replace("HCU[6]", "HCU[5]"), range(128))):
+            with self.assertRaises(ValueError):
+                matrix.local_cpu_mask("6,7", table, allowed, self.root)
+        (self.root / "0000:d5:00.0/local_cpus").write_text("0x1,broken")
+        with self.assertRaises(ValueError):
+            matrix.local_cpu_mask("6,7", buses, range(128), self.root)
+
+    def test_unavailable_topology_preserves_the_announced_reservation(self):
+        with patch.object(matrix.shutil, "which", return_value=None):
+            self.assertEqual(matrix.preload_affinity("6,7")[0], [])
+        with patch.object(matrix.shutil, "which", return_value="/usr/bin/taskset"), \
+                patch.object(os, "sched_getaffinity", create=True, return_value={0, 1}), \
+                patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("rocm-smi", 15)):
+            prefix, reason = matrix.preload_affinity("6,7")
+            self.assertEqual(prefix, [])
+            self.assertIn("inherit", reason)
+
+    def test_only_tp2_gets_cpu_binding_and_its_failure_still_fails_matrix(self):
+        out = self.root / "matrix"
+        argv = ["matrix", "--out", str(out), "--devices", "1,3,4,5", "--up-tree", str(self.root)]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), \
+                patch.object(subprocess, "run"), patch.object(subprocess, "Popen") as spawn, \
+                patch.object(matrix, "preload_affinity", return_value=(["taskset", "0xc"], "0xc")) as affinity:
+            spawn.return_value.wait.return_value = 1
+            self.assertEqual(matrix.main(), 1)
+        affinity.assert_called_once_with("4,5")
+        self.assertEqual(spawn.call_count, 3)
+        for launch in spawn.call_args_list:
+            mask = launch.kwargs["env"]["HIP_VISIBLE_DEVICES"]
+            self.assertEqual(launch.kwargs["env"]["CUDA_VISIBLE_DEVICES"], mask)
+            prefix = ["taskset", "0xc"] if mask == "4,5" else []
+            self.assertEqual(launch.args[0][:len(prefix)+3],
+                             prefix + [sys.executable, "-m", "tools.vllm_upstream_gate"])
+        summary = json.loads((out / "summary.json").read_text())
+        self.assertEqual(summary["preload_cpu_affinity"], "0xc")
+        self.assertEqual(summary["items"]["preload-tp2"], "FAIL")

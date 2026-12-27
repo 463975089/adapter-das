@@ -37,6 +37,10 @@ token 到达的先后顺序，再查通信超时。禁止通过关闭图或把�
 L1.5 的 PR 作业保留单卡。夜测用 `tools.vllm_upstream_matrix` 在四张已分配的卡上
 并行跑两个单卡分片和独立的 TP2 preload。按清单核对每个节点、回退开关、上游提交和
 运行环境。单组 observe 返回 0 也可能有失败，夜测按汇总的 verdict 判定。
+使用调度器分配的物理卡号。只对 TP2 preload 进程组按两卡 PCI 拓扑选择容器允许的
+本地 CPU。核对 summary.json 的 preload_cpu_affinity，inherit 表示沿用原绑定。
+超时时在同一机器、同一对卡、相同分片数上对照，分别检查三个用例的 JUnit。
+不要把实机 CPU 编号、taskset 或测试环境变量带入用户的 vllm serve 命令。
 每次使用新输出目录。并行启动服务时分开保存端口、PID、服务日志和评测结果，
 用各自日志的起止快照统计图执行次数。MoE 对照还要确认实际路由的层数和实现。
 
