@@ -271,12 +271,17 @@ def arithmetic_answer_ok(response):
     return bool(re.fullmatch(r"4[.!]?", completion_text(response)))
 
 
-def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKENS):
-    response = http_json(base, "/v1/chat/completions", {
+def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKENS,
+         model_sampling=False):
+    payload = {
         "model": name, "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0, "seed": 0, "max_tokens": max_tokens,
+        "seed": 0, "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": thinking},
-    })
+    }
+    # Let the server resolve the checkpoint's generation defaults on opt-in.
+    if not model_sampling:
+        payload["temperature"] = 0
+    response = http_json(base, "/v1/chat/completions", payload)
     if thinking:
         final = completion_text(response)
         message = response["choices"][0]["message"]
@@ -826,6 +831,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 "thinking": bool(case.get("reasoning_parser")),
                 "max_tokens": case.get("chat_max_tokens", DEFAULT_CHAT_MAX_TOKENS),
             }
+            if case.get("model_sampling"):
+                chat_options["model_sampling"] = True
             result["chat_options"] = chat_options
             completion_text(chat(base, name, "Say hello in one short sentence.", **chat_options))
             if case.get("mtp"):
@@ -968,7 +975,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
+                     "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (

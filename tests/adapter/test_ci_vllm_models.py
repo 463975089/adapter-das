@@ -257,6 +257,35 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with self.assertRaises(suite.SuiteError):
             suite.arithmetic_answer_ok(self.response("4", "length"))
 
+    def test_model_sampling_preserves_seed_and_does_not_override_checkpoint(self):
+        for native in (True, False):
+            with patch.object(suite, "http_json", return_value=self.response()) as http:
+                suite.chat("base", "test", "sum", model_sampling=native)
+                request = http.call_args.args[2]
+                self.assertEqual(request["seed"], 0)
+                self.assertEqual(request.get("temperature"), None if native else 0)
+                self.assertEqual("temperature" in request, not native)
+                self.assertFalse({"top_p", "top_k"} & request.keys())
+
+    def test_q35_mtp_uses_native_sampling_and_reserves_fp8_for_explicit_runs(self):
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_q35_mtp_v036.json"))
+        self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2])
+        for case in cases:
+            self.assertTrue(case["model_sampling"])
+            self.assertEqual(case["mtp"], 3)
+            self.assertTrue(case["enable_expert_parallel"])
+            self.assertNotIn("--enforce-eager", suite.server_argv(case, "/model", 8000, "test"))
+        self.assertTrue(cases[-1]["explicit_only"])
+        self.assertEqual(cases[-1]["expected_weight_format"], "fp8")
+
+    def test_model_sampling_must_be_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            model = dict(id="probe", path="local", tp=1, model_sampling="false")
+            path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+            with self.assertRaisesRegex(suite.SuiteError, "model_sampling"):
+                suite.load_models(path)
+
     def test_chat_budget_is_a_request_setting(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json"))
         for case in cases:
