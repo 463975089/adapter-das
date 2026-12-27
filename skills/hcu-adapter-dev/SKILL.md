@@ -7,6 +7,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+在 CI 仓库变量 `HCU_VLLM_MODEL_ROOT` 中指定当前挂载根目录。L1.5、L2、
+并行、数值和观测任务共用它，服务命令保留原生参数。夜测汇总和通知都须从
+PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID。
+图对照先跑默认 `--compare-graphs`，再用新目录和
+`--compilation-config '{"backend":"eager"}'` 定位编译差异。核对引擎日志中
+的 backend、实际 FULL 和 PIECEWISE 次数及完整补全。编译诊断即使通过
+也不能替代默认 G5 或覆盖第一次失败。
+
 同步 PP 升级时先用 `python -m tools.vllm_pp_relay --pp 2 --out relay.json`
 核对独立请求、混合批次和分块预填充的 40 个 token。夜测必须另按 `--pp 3`
 的实际深度验收，单请求可能在混合批次通过时仍有错位。再按相同权重与 KV 格式

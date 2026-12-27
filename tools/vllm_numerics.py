@@ -16,7 +16,7 @@ from tools.vllm_gate_process import install_sigterm_handler
 from tools.vllm_numerics_worker import BACKENDS, SWITCH, engine_options
 from tools.vllm_upstream_gate import ROOT, execute, write_json
 
-MODEL = Path("/public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct")
+MODEL = Path("qwen2.5/Qwen2.5-0.5B-Instruct")
 
 
 def worker_env(mode, device):
@@ -261,6 +261,7 @@ def run(model, out, device, *, requested=None):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
     parser.add_argument("--device", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--attention-backend", choices=BACKENDS, default=argparse.SUPPRESS)
@@ -278,7 +279,7 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     out = args.out.resolve()
-    summary = run(MODEL, out, args.device, requested=args.requested)
+    summary = run((args.model_root / MODEL).resolve(), out, args.device, requested=args.requested)
     if not complete(summary, requested=args.requested):
         raise ValueError("incomplete numeric evidence")
     write_json(out / "summary.json", summary)

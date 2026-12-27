@@ -725,6 +725,54 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         disabled = start.replace("mode=PIECEWISE", "mode=NONE")
         self.assertEqual(suite.graph_evidence(disabled + pw, expected_mode="PIECEWISE")["verdict"], "FAIL")
 
+    def test_compiler_diagnostic_is_separate_from_default_and_eager(self):
+        case = {"id": "demo", "tp": 1}
+        record = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
+                  "gates": dict.fromkeys(suite.GATES, "PASS"), "graphs": {"verdict": "PASS"},
+                  "responses": {k: {"usage": {"prompt_tokens": 7}} for k in suite.GATES[1:]}}
+        for backend in (None, "eager", "inductor"):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(suite, "load_models", return_value=[case]), \
+                    patch.object(suite.importlib.metadata, "version", return_value="test"), \
+                    patch.object(suite, "run_case", return_value=record) as run:
+                args = ["--compare-graphs", "--out", tmp]
+                if backend:
+                    args += ["--compilation-config", json.dumps({"backend": backend})]
+                self.assertEqual(suite.main(args), 0)
+                reference, graph = run.call_args_list
+                self.assertEqual(reference.args[2].name, "eager")
+                self.assertEqual(graph.args[2].name, "graph-" + backend if backend else "default")
+                ref = suite.server_argv(reference.args[0], "/m", 1, "m")
+                cmd = suite.server_argv(graph.args[0], "/m", 1, "m")
+                self.assertIn("--enforce-eager", ref)
+                self.assertNotIn("--compilation-config", ref)
+                self.assertNotIn("--enforce-eager", cmd)
+                self.assertIn("--cudagraph-metrics", cmd)
+                self.assertEqual("--compilation-config" in cmd, bool(backend))
+                if backend:
+                    self.assertEqual(json.loads(cmd[cmd.index("--compilation-config")+1]), {"backend": backend})
+                for file in ("summary.json", "demo/result.json"):
+                    report = json.loads((Path(tmp)/file).read_text())
+                    self.assertEqual(report.get("compilation_config"), {"backend": backend} if backend else None)
+        for args in ([], ["--compare-frontends"]):
+            with self.assertRaises(SystemExit):
+                suite.main(args + ["--compilation-config", '{"backend":"eager"}'])
+        for raw in ("null", "{", '{"backend":"other"}', '{"backend":"eager","mode":0}'):
+            with self.assertRaises(SystemExit):
+                suite.main(["--compare-graphs", "--compilation-config", raw])
+
+    def test_compiler_requires_consistent_engine_evidence(self):
+        case = {"compilation_config": {"backend": "eager"}}
+        header = "Initializing a V1 LLM engine (v0.36.0) with config: "
+        good = header + "compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'backend': 'eager'}"
+        self.assertEqual(suite.runtime_evidence(case, good, {}), {"compilation_backend": "eager"})
+        self.assertEqual(suite.runtime_evidence(dict(case, eager=True), "", {}), {})
+        for bad in (good.removeprefix(header), header + "other_config={'backend':'eager'}",
+                    header + "compilation_config={'nested': {'backend':'eager'}}",
+                    good + "\n" + good.replace("eager", "inductor")):
+            with self.assertRaises(suite.SuiteError):
+                suite.runtime_evidence(case, bad, {})
+
     def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
         r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
              "gates": dict.fromkeys(suite.GATES, "PASS"),

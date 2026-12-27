@@ -34,16 +34,16 @@ export HIP_VISIBLE_DEVICES="$HCU_GPU_IDS" CUDA_VISIBLE_DEVICES="$HCU_GPU_IDS"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1
 export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter
 rc=0
+model_args=()
+if [[ -n "${HCU_VLLM_MODEL_ROOT:-}" ]]; then
+  model_args+=(--model-root "$HCU_VLLM_MODEL_ROOT")
+fi
 case "$1" in
   vllm-pp-mtp-*)
     unset VLLM_PLUGINS
     export HCU_ADAPTER_HOST=none
-    options=()
-    if [[ -n "${HCU_VLLM_MODEL_ROOT:-}" ]]; then
-      options+=(--model-root "$HCU_VLLM_MODEL_ROOT")
-    fi
     python3 -m tools.vllm_model_suite --manifest tests/manifests/vllm_pp_mtp_v036.json \
-      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs "${options[@]}" \
+      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs "${model_args[@]}" \
       "q36-${1#vllm-pp-mtp-}-pp2-tp2-ep-mtp3"
     exit 0
     ;;
@@ -74,7 +74,7 @@ case "$1" in
   vllm-numerics)
     # The CPU reference never imports an active host. Only fresh workers see the reserved HCU.
     HCU_ADAPTER_HOST=none VLLM_PLUGINS=none HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
-      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS"
+      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS" "${model_args[@]}"
     exit 0
     ;;
   vllm-observe)
@@ -85,7 +85,7 @@ case "$1" in
     if [[ -n "${HCU_VLLM_BASELINE:-}" ]]; then
       args+=(--baseline "$HCU_VLLM_BASELINE")
     fi
-    HCU_ADAPTER_HOST=none python3 -m tools.vllm_model_suite --observe "${args[@]}" \
+    HCU_ADAPTER_HOST=none python3 -m tools.vllm_model_suite --observe "${model_args[@]}" "${args[@]}" \
       --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" "${HCU_VLLM_MODEL_ID:-q25-05b}"
     exit 0
     ;;

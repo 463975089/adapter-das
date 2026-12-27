@@ -75,6 +75,7 @@ jobs:
       HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
+      HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -168,7 +169,6 @@ jobs:
         env:
           SUITE: ${{ inputs.suite }}
           HCU_VLLM_MODEL_ID: ${{ vars.HCU_VLLM_MODEL_ID }}
-          HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT }}
           HCU_MOONCAKE_MODEL: ${{ vars.HCU_MOONCAKE_MODEL }}
           HCU_MOONCAKE_DEVICE: ${{ vars.HCU_MOONCAKE_DEVICE }}
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
@@ -193,7 +193,7 @@ jobs:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
-          args=(--up-tree "$UPSTREAM_TREE" --model-root /public/opendas/DL_DATA/llm-models --out "${UPSTREAM_ROOT:?}/vllm-l15")
+          args=(--up-tree "$UPSTREAM_TREE" --model-root "$HCU_VLLM_MODEL_ROOT" --out "${UPSTREAM_ROOT:?}/vllm-l15")
           if [[ "$NIGHTLY" == 1 ]]; then
             python3 -m tools.vllm_upstream_matrix --devices "$HIP_VISIBLE_DEVICES" "${args[@]}"
           else
@@ -209,7 +209,7 @@ jobs:
         run: |
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
-          options=()
+          options=(--model-root "$HCU_VLLM_MODEL_ROOT")
           if [ -n "$WEIGHT_LOADING" ]; then
             options+=(--weight-loading "$WEIGHT_LOADING")
           fi
@@ -226,6 +226,7 @@ jobs:
         run: |
           status=0
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
+            --model-root "$HCU_VLLM_MODEL_ROOT" \
             --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel || status=1
           unset HCU_ADAPTER_HOST VLLM_PLUGINS
           timeout 600 python3 -m tools.vllm_pp_relay --pp "$RELAY_PP" --out results/vllm-parallel/relay.json || status=1

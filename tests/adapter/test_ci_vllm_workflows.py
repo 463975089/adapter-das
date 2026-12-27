@@ -180,7 +180,10 @@ class WorkflowTests(unittest.TestCase):
                     case["served_model_name"] = "ci-" + mode
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
+                diagnostic = dict(summary, compilation_config={"backend": "eager"})
+                self.assertEqual(validate_pp_mtp(diagnostic, root, lane)["verdict"], "FAIL")
                 for faults in ({"graphs": dict(case["graphs"], source="api" if rust else "worker_dispatch")},
+                               {"command": case["command"] + ["--compilation-config", '{"backend":"eager"}']},
                                {"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
                                {"tools": {"normal": receipt}},
                                {"weight_format": "w4a8" if fmt == "bf16" else "bf16"},
@@ -205,9 +208,11 @@ class WorkflowTests(unittest.TestCase):
     @staticmethod
     def parallel_report():
         from ci import feishu_notify as notify
+        from tools.vllm_pp_relay import BATCHES, expected
 
         ids = ("q3-32b-tp2", "q3-30b-a3b-ep2")
-        return {"verdict": "PASS", "items": dict.fromkeys(ids, "PASS"),
+        return {"verdict": "PASS", "items": dict.fromkeys((*ids, "sync-pp3"), "PASS"),
+                "relay": {"pp": 3, "tokens": [[expected(n) for n in batch] for batch in BATCHES]},
                 "models": {mid: dict.fromkeys((k for k, _ in notify.GATES), "PASS") for mid in ids}}
 
     @staticmethod
@@ -320,7 +325,7 @@ class WorkflowTests(unittest.TestCase):
         upload = next(s for s in steps if s.get("uses") == "actions/upload-artifact@v4")
         self.assertIn("always()", prepare["if"])
         self.assertIn('${UPSTREAM_ROOT:?}/vllm-l15', gate["run"])
-        self.assertIn("--model-root /public/opendas/DL_DATA/llm-models", gate["run"])
+        self.assertIn('--model-root "$HCU_VLLM_MODEL_ROOT"', gate["run"])
         self.assertIn("env.UPSTREAM_ROOT", upload["with"]["path"])
         with tempfile.TemporaryDirectory() as temp:
             env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_ENV": "env"}
@@ -536,6 +541,11 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(result["verdict"], verdict)
                 self.assertEqual(result["items"]["sync-pp3"], verdict)
             relay.write_text(json.dumps({"pp": 2, "tokens": tokens}))
+            pair = json.loads(self.summarize(steps, temp, "parallel", "success", RELAY_PP="2")["summary"])
+            self.assertEqual(pair["items"]["sync-pp2"], "PASS")
+            self.assertNotIn("sync-pp3", pair["items"])
+            self.assertEqual(pair["relay"]["pp"], 2)
+            relay.write_text(json.dumps({"pp": 3, "tokens": tokens}))
             for missing in (None, "item", "model", "G4-long", "invalid", "failed", "models"):
                 with self.subTest(missing=missing):
                     report = self.parallel_report()
@@ -552,7 +562,7 @@ class WorkflowTests(unittest.TestCase):
                     elif missing == "invalid":
                         report["models"][mid] = ["PASS"]
                     path.write_text(json.dumps(report))
-                    outputs = self.summarize(steps, temp, "parallel", "success")
+                    outputs = self.summarize(steps, temp, "parallel", "success", RELAY_PP="3")
                     result = json.loads(outputs["summary"])
                     self.assertEqual(result, json.loads(path.with_name("workflow-summary.json").read_text()))
                     self.assertEqual(result["verdict"], "FAIL" if missing else "PASS")
@@ -569,6 +579,60 @@ class WorkflowTests(unittest.TestCase):
                         self.assertEqual(status[1], "red" if missing else "green")
                         card = notify.build_card(needs, states, *status)
                         self.assertIn(f"**{mid}**", json.dumps(card, ensure_ascii=False))
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_mounted_model_root_is_one_argument_in_each_validation_lane(self):
+        import yaml
+
+        job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
+        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models'",
+                      job["env"]["HCU_VLLM_MODEL_ROOT"])
+        steps = {s["id"]: s for s in job["steps"] if "id" in s}
+        models = next(s for s in job["steps"] if s.get("if") == "inputs.suite == 'models'")
+        stub = '''
+        python3() {
+          if [[ $2 == tools.hcu_ci_preflight || $2 == tools.vllm_pp_relay ]]; then return 0; fi
+          printf '%s\\n' "$@"
+        }
+        timeout() { shift; "$@"; }
+        '''
+        with tempfile.TemporaryDirectory() as temp:
+            root = "/mnt/models with spaces"
+            env = {**os.environ, "HCU_VLLM_MODEL_ROOT": root, "MODEL_IDS": "q25-05b", "NIGHTLY": "1",
+                   "HIP_VISIBLE_DEVICES": "0,1,2", "RELAY_PP": "3", "UPSTREAM_ROOT": temp}
+            for step in (steps["upstream_gate"], models, steps["parallel"]):
+                args = subprocess.check_output(["bash", "-ec", stub + step["run"]], cwd=temp,
+                                               env=env, text=True, timeout=10).splitlines()
+                self.assertEqual(args.count("--model-root"), 1)
+                self.assertEqual(args[args.index("--model-root") + 1], root)
+            for lane in ("vllm-observe", "vllm-numerics"):
+                env.update(HCU_GPU_IDS="0", OUTPUT_DIR=str(Path(temp) / lane))
+                args = subprocess.check_output(["bash", "-ec", stub + 'source ci/vllm_extended.sh "$1"',
+                                                "test", lane], cwd=ROOT, env=env, text=True, timeout=10).splitlines()
+                self.assertEqual(args.count("--model-root"), 1)
+                self.assertEqual(args[args.index("--model-root") + 1], root)
+
+    def test_nightly_recomputes_pp3_even_when_report_claims_success(self):
+        from ci import feishu_notify as notify
+
+        for fault in ("none", "missing", "depth", "shift", "float", "item"):
+            with self.subTest(fault=fault):
+                report = self.parallel_report()
+                if fault == "missing":
+                    del report["relay"]
+                elif fault == "depth":
+                    report["relay"]["pp"] = 2
+                elif fault == "shift":
+                    report["relay"]["tokens"][0][0][1] = 7
+                elif fault == "float":
+                    report["relay"]["tokens"][0][0][1] = 19.0
+                elif fault == "item":
+                    del report["items"]["sync-pp3"]
+                needs = {"vllm-parallel": {"result": "success", "outputs": {"summary": json.dumps(report)}}}
+                states = notify.job_results(needs)
+                self.assertEqual(states["vllm-parallel"], "success" if fault == "none" else "failure")
+                icon = "✅" if fault == "none" else "❌"
+                self.assertIn(f"**同步 PP3**  逐 token {icon}", notify.l2_markdown(needs, "vllm-parallel"))
 
     def test_parallel_card_recovers_absent_output_but_rejects_partial_output(self):
         from ci import feishu_notify as notify

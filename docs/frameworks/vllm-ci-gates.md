@@ -2,6 +2,11 @@
 
 入口全部归 Adapter，不修改 Core、Plugin 或上游测试。L1 宿主契约、L1.5 组件数值、L2 真实模型分别留证。
 
+工作流从仓库变量 `HCU_VLLM_MODEL_ROOT` 读取模型根目录，未配置时使用
+`/public/opendas/DL_DATA/llm-models`。例如目录为 `/model/qwen3/Qwen3-32B`
+时填写 `/model`。L1.5、L2、并行、PP+MTP、数值和观测任务共用此设置。
+Mooncake 仍通过独立参数指定具体模型。无需给 `vllm serve` 添加这个变量。
+
 ### 同步流水线逐 token 验收
 
 0.36 的同步 PP 在采样结果到达前可能已收到草稿，导致只含草稿的行进入解码。
@@ -24,6 +29,19 @@ python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
   --compare-graphs pp2-mtp3
 ```
 
+如果默认图和 eager 的补全不同，可保持权重、KV、调度和设备不变，单独对照编译后端。
+
+```bash
+python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
+  --manifest tests/manifests/vllm_hcu_v036.json --out results/pp-check/compiler \
+  --compare-graphs --no-async-scheduling --compilation-config '{"backend":"eager"}' pp2-mtp3
+```
+
+基线 `eager/` 使用 `--enforce-eager`。诊断侧 `graph-eager/` 保留图模式，
+从引擎初始化日志确认编译后端，并照常检查图执行次数和逐字符一致性。
+也可显式指定 `inductor`，输出到 `graph-inductor/`。两种结果均单独标记，
+不能替代 `default/` 的验收。不要为消除差异调整全局默认值。
+
 `parallel` 工作流在 TP2 和 EP2 后检查采样回传。普通作业运行 PP2。
 夜测预检三张卡，TP2 和 EP2 只用前两张，再在三张卡上运行以下命令。
 
@@ -34,6 +52,8 @@ python -m tools.vllm_pp_relay --pp 3 --out results/pp-check/relay3.json
 在 gfx936 的同组设备上显式选用上游同步调度器时，单请求返回
 `12 7 19 14 26 21 33 28`，混合批次仍全部正确。启用兼容调度后，
 单请求恢复为 `12 19 26 33 40 47 54 61`。夜测拒绝用 PP2 报告代替 PP3。
+工作流将本轮深度和 token 写到 `workflow-summary.json` 的 `relay`。
+夜测通知再次校验全部 40 个整数，缺失或不匹配时不会显示通过。
 
 检查临时构造 BF16 Llama 权重，
 用残差保留输入，令词表中每个 ID 的后继为 `(id + 7) % 128`。先发单请求，

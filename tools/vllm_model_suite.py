@@ -124,8 +124,10 @@ def server_argv(case, path, port, model_name):
     if case.get("eager"):
         command.append("--enforce-eager")
     elif case.get("verify_graphs"):
-        # Let Core resolve the model's default mode, including downgrades.
+        # Let Core resolve graph mode even when isolating the compiler backend.
         command.append("--cudagraph-metrics")
+        if case.get("compilation_config"):
+            command.extend(["--compilation-config", json.dumps(case["compilation_config"])])
         if case.get("rust"):
             # Rust does not emit the Python API server's periodic graph table.
             command.extend(["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"])
@@ -284,10 +286,19 @@ def runtime_evidence(case, log, model_config):
     evidence = {}
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
-    if expected or kv != "auto":
+    compiler = None if case.get("eager") else case.get("compilation_config")
+    if expected or kv != "auto" or compiler:
         configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
         if not configs:
-            raise SuiteError("missing engine precision evidence")
+            raise SuiteError("missing engine configuration evidence")
+        if compiler:
+            # Ignore frontend arguments and backends from nested configs.
+            pattern = re.compile(r"""\bcompilation_config=\{[^{}]*?["']backend["']\s*:\s*["']([^"']+)["']""")
+            for line in configs:
+                match = pattern.search(line)
+                if not match or match[1] != compiler["backend"]:
+                    raise SuiteError("engine did not confirm compilation backend")
+            evidence["compilation_backend"] = compiler["backend"]
         for field, target in (("dtype", expected), ("kv_cache_dtype", kv)):
             if not target or target == "auto":
                 continue
@@ -718,7 +729,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     case.get("weight_loading", "default"), ready,
                 )
             if ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
-                    or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq"))):
+                    or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config"))):
                 result["runtime"] = runtime_evidence(
                     case, (output/"server.log").read_text(errors="replace"),
                     json.loads((path/"config.json").read_text()),
@@ -933,12 +944,18 @@ def main(argv=None):
     parser.add_argument("--startup-timeout", type=int, default=1500)
     parser.add_argument("--no-async-scheduling", action="store_true",
                         help="repeat the same case using Core's synchronous scheduler")
+    parser.add_argument("--compilation-config", type=json.loads, default=argparse.SUPPRESS,
+                        help='diagnostic --compare-graphs override, only {"backend":"eager"} or "inductor"')
     parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
                         help="override checkpoint IO only; never changes CUDA graph mode")
     parser.add_argument("--observe", action="store_true", help="record accuracy and latency canaries")
     parser.add_argument("--baseline", type=Path, help="previous observation output directory")
     parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if hasattr(args, "compilation_config") and (
+        not args.compare_graphs or args.compilation_config not in ({"backend": "eager"}, {"backend": "inductor"})
+    ):
+        parser.error("--compilation-config requires --compare-graphs and only a supported backend")
     if args.gsm8k and not args.observe:
         parser.error("--gsm8k requires --observe")
     if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
@@ -963,10 +980,17 @@ def main(argv=None):
             if args.weight_loading is not None:
                 case = dict(case, weight_loading=args.weight_loading)
             if args.compare_graphs:
+                graph_name = "default"
+                if hasattr(args, "compilation_config"):
+                    graph_name = "graph-" + args.compilation_config["backend"]
+                    case = dict(case, compilation_config=args.compilation_config)
+                    summary["compilation_config"] = args.compilation_config
                 runs = [run_case(dict(case, eager=eager, verify_graphs=True), args.model_root,
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
-                        for name, eager in (("eager", True), ("default", False))]
+                        for name, eager in (("eager", True), (graph_name, False))]
                 result = compare_graphs(*runs)
+                if graph_name != "default":
+                    result["compilation_config"] = args.compilation_config
                 write_json(args.out/mid/"result.json", result)
             elif args.compare_frontends:
                 pair = [run_case(dict(case, rust=rust), args.model_root, args.out/mid/name,

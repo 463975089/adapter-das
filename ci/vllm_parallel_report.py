@@ -44,20 +44,35 @@ def validate(report):
     return report
 
 
-def validate_pair(report, root, depth=2):
-    """Require token IDs from this attempt alongside real TP and EP model checks."""
+def valid_relay(relay, depth):
+    """Recompute expected IDs in both the workflow and the nightly notifier."""
     from tools.vllm_pp_relay import check
 
+    if (not isinstance(relay, dict) or depth not in (2, 3)
+            or type(relay.get("pp")) is not int or relay["pp"] != depth):
+        return False
+    try:
+        check(relay.get("tokens"))
+    except ValueError:
+        return False
+    return True
+
+
+def validate_pair(report, root, depth=2):
+    """Require token IDs from this attempt alongside real TP and EP model checks."""
     report = validate(report)
+    report.pop("relay", None)
+    for key in ("sync-pp2", "sync-pp3"):
+        report["items"].pop(key, None)
     try:
         relay = json.loads((root / "relay.json").read_text(encoding="utf-8"))
-        if depth not in (2, 3) or relay["pp"] != depth:
-            raise ValueError("unexpected pipeline depth")
-        check(relay["tokens"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
+        relay = None
+    if not valid_relay(relay, depth):
         report["items"][f"sync-pp{depth}"] = "FAIL"
         report["verdict"] = "FAIL"
     else:
+        report["relay"] = {"pp": depth, "tokens": relay["tokens"]}
         report["items"][f"sync-pp{depth}"] = "PASS"
     return report
 
@@ -97,7 +112,7 @@ def validate_pp_mtp(report, root, suite):
         config = settings["tool_probe"]
         if settings["expected_weight_format"] != precision or settings.get("rust", False) is not rust:
             problems.append("manifest variant")
-        if (report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
+        if ("compilation_config" in report or report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
         identities, services = set(), set()
@@ -110,6 +125,7 @@ def validate_pp_mtp(report, root, suite):
             services.add(run["served_model_name"])
             if (not isinstance(command, list) or len(devices) != 4 or len(set(devices)) != 4
                     or not all(identity) or not run["served_model_name"]
+                    or any(str(arg).split("=")[0] in ("--compilation-config", "-cc") for arg in command)
                     or ("--enforce-eager" in command) != (mode == "eager")
                     or (mode == "default" and "--cudagraph-metrics" not in command)):
                 problems.append(f"{mode} launch evidence")

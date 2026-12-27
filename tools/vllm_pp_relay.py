@@ -19,7 +19,7 @@ def expected(length):
 
 def check(rows):
     target = [[expected(length) for length in batch] for batch in BATCHES]
-    if rows != target:
+    if rows != target or any(type(token) is not int for batch in rows for row in batch for token in row):
         raise ValueError(f"PP token mismatch: expected {target}, received {rows}")
 
 

@@ -118,6 +118,11 @@ def test_three_modes_are_isolated(monkeypatch):
 def test_diagnostic_options_are_opt_in_and_restricted():
     base = ["--device", "5", "--out", "result"]
     assert engine_options(suite.parse_args(base).requested) == {}
+    assert (suite.parse_args(base).model_root / suite.MODEL).as_posix() == (
+        "/public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct"
+    )
+    custom = suite.parse_args(base + ["--model-root", "/model"])
+    assert (custom.model_root / suite.MODEL).as_posix() == "/model/qwen2.5/Qwen2.5-0.5B-Instruct"
     for backend, dtype in (("FLASH_ATTN", None), (None, "model"), ("TRITON_ATTN", "float32")):
         args, expected = base.copy(), {}
         if backend:
