@@ -945,6 +945,113 @@ def test_dense_bf16_flashmla_split_graph_reads_live_rows(
     check_reference(*replay)
 
 
+@pytest.mark.parametrize(
+    'requests,expected_launches',
+    [(1024, [2048, 2048]), (513, [2048, 4]), (256, [1024])],
+    ids=['4096-rows', '2052-rows', '1024-rows'],
+)
+def test_dense_fp8_flashmla_mtp_graph_refreshes_split_rows(
+    monkeypatch, make_dense_flashmla_impl, requests, expected_launches,
+):
+    """Exercise a full MTP3 batch, a short final slice and the single-call path."""
+    import torch
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    device = _flashmla_device('gfx936', 'gfx938')
+    e4m3 = torch.cuda.get_device_properties(device).gcnArchName.split(':')[0] == 'gfx938'
+    dtype = 'fp8_e4m3' if e4m3 else 'fp8_e5m2'
+    cache_dtype = torch.float8_e4m3fn if e4m3 else torch.float8_e5m2
+    query_dtype = cache_dtype if e4m3 else torch.bfloat16
+    backend = dense.HcuDenseE4M3FlashMLABackend if e4m3 else dense.HcuDenseFlashMLABackend
+    native_name = 'flash_mla_with_kvcache_fp8' if e4m3 else 'flash_mla_with_kvcache_quantization'
+    native = getattr(dense, native_name)
+    schedule = dense.get_mla_decoding_metadata_dense_fp8
+    launches = []
+
+    def checked_schedule(lengths, *args, **kwargs):
+        assert 0 < lengths.size(0) < 4096
+        return schedule(lengths, *args, **kwargs)
+
+    def checked_decode(**kwargs):
+        count = kwargs['q'].size(0)
+        assert 0 < count < 4096
+        assert kwargs['q'].dtype == query_dtype
+        assert kwargs['k_cache'].data_ptr() == cache.data_ptr()
+        assert kwargs['block_table'].size(0) == kwargs['cache_seqlens'].size(0) == count
+        launches.append(count)
+        return native(**kwargs)
+
+    # Wrap the actual DTK calls, including the builder's initial capacity probe.
+    monkeypatch.setattr(dense, 'get_mla_decoding_metadata_dense_fp8', checked_schedule)
+    monkeypatch.setattr(dense, native_name, checked_decode)
+    layer = SimpleNamespace(
+        q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128, qk_rope_head_dim=64,
+        v_head_dim=128, prefill_backend=SimpleNamespace(clone=SimpleNamespace),
+        _q_scale=torch.ones(1, device=device), _k_scale=torch.ones(1, device=device),
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128, dtype=torch.bfloat16,
+                                     get_num_attention_heads=lambda _: 16),
+        cache_config=SimpleNamespace(block_size=64, cache_dtype=dtype),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1,
+                                        prefill_context_parallel_size=1, cp_kv_cache_interleave_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=1024),
+        speculative_config=SimpleNamespace(method='mtp', num_speculative_tokens=3,
+                                           max_num_new_slots_for_drafting=0),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+                                            static_forward_context={'attn': layer}),
+    )
+    spec = MLAAttentionSpec(block_size=64, num_kv_heads=1, head_size=576, dtype=torch.uint8)
+    builder = backend.get_builder_cls()(spec, ['attn'], config, device, block_table_width=2)
+    impl = make_dense_flashmla_impl(backend.get_impl_cls(), dtype)
+    rng = torch.Generator(device=device).manual_seed(97)
+    cache = (torch.randn((17, 64, 576), device=device, generator=rng) * 0.2).to(cache_dtype)
+    query = torch.empty((requests * 4, 16, 576), dtype=query_dtype, device=device)
+    starts = torch.arange(requests + 1, dtype=torch.int32) * 4
+    starts_device = starts.to(device)
+    ids = torch.arange(requests, dtype=torch.int32, device=device)
+
+    def refresh(turn):
+        query.copy_(torch.randn(query.shape, device=device, generator=rng) * 0.2)
+        blocks = torch.stack((ids + turn, ids + 5 + turn), dim=1) % cache.size(0)
+        # Alternate which side of the 2048-row boundary needs a second page.
+        lengths = (ids + turn * 7) % 51 + 10 + ((ids // 512 + turn) % 2) * 64
+        decode = builder._build_decode(blocks, lengths, 128, starts, starts_device,
+                                       requests * 4, 4, None)
+        return SimpleNamespace(decode=decode, num_decodes=requests), blocks, lengths
+
+    def run(metadata):
+        launches.clear()
+        result = impl.forward_mqa(query, cache, metadata, layer)
+        assert launches == expected_launches
+        return result
+
+    metadata, _, _ = refresh(0)
+    eager = run(metadata)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = run(metadata)
+    graph.replay()
+    torch.testing.assert_close(replay, eager)
+    for turn in (1, 2):
+        metadata, blocks, lengths = refresh(turn)
+        graph.replay()
+        torch.testing.assert_close(replay, run(metadata))
+        out, lse = replay
+        # Reconstruct each causal prefix from the original request-level table.
+        keys = cache.float()[blocks.long()].flatten(1, 2)
+        scores = torch.bmm(query.float().view(requests, 4 * 16, 576), keys.transpose(1, 2))
+        scores = (scores * impl.scale).view(requests, 4, 16, 128)
+        ends = lengths[:, None] - torch.arange(3, -1, -1, device=device)
+        scores.masked_fill_(torch.arange(128, device=device) >= ends[:, :, None, None], -torch.inf)
+        expected = torch.bmm(scores.softmax(-1).flatten(1, 2), keys[..., :512])
+        torch.testing.assert_close(out.float(), expected.view(-1, 16, 512), rtol=0.04, atol=0.01)
+        torch.testing.assert_close(lse.float(), scores.logsumexp(-1).view(-1, 16), rtol=0.001, atol=0.002)
+
+
 def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_impl):
     import torch
 

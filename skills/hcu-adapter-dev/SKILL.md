@@ -359,6 +359,17 @@ BF16 FLASHMLA 要分别验证默认并发上限和较小档位。分片 MTP 展�
 超过请求数。DTK 的单次调度按最多 512 行分组，每组独立保存调度状态并跨层复用，
 整批共享 KV。对 1,024 行进行换输入回放，核对输出与 LSE 顺序。保留原始图捕获
 档位，不能仅凭调整 `--max-num-seqs` 后启动成功就关闭缺陷。
+FP8 的 dense FLASHMLA 要单独核对 DTK 调度器的行数限制。gfx938 实测
+`get_mla_decoding_metadata_dense_fp8` 可接受 4095 行，4096 行会触发原生断言。
+保护范围包括构造器预分配和 MTP 展开后的实际调度。每次最多 2048 行，
+各片独立刷新 tile 和 splits，查询、块表和长度同步分片，整批共享 KV。
+核对 4096、2052、1024 行的发射大小分别为 [2048, 2048]、[2048, 4]、[1024]。
+在 gfx938 E4M3 和 gfx936 E5M2 各跑下列换输入回放，按 FP32 参考核对输出和 LSE。
+
+```bash
+python -m pytest -q tests/adapter/test_vllm_flashmla.py::test_dense_fp8_flashmla_mtp_graph_refreshes_split_rows
+```
+
 BF16 的结果不外推到 FP8 KV。PCP 若只执行 PIECEWISE，单独报告官方路径的
 精度，保留严格 G5 失败。Hy4.1 Flash 的 DFly7 仍要求 FULL 和 PIECEWISE 都有实际调度。
 

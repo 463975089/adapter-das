@@ -98,6 +98,20 @@ def expand_decode_rows(block_table, seq_lens, query_len):
 class DenseDecodeMetadata(MLACommonDecodeMetadata):
     tile_scheduler_metadata: torch.Tensor
     num_splits: torch.Tensor
+    extra_schedules: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
+
+
+# DTK's dense FP8 scheduler requires batch_size < 4096. Two equal
+# launches cover 4096 expanded MTP rows without changing Core's graph grid.
+_FP8_ROWS_PER_LAUNCH = 2048
+
+
+def _stable_copy(buffer, value):
+    if value.numel() > buffer.numel():
+        raise RuntimeError('Dense FlashMLA Graph metadata capacity exceeded')
+    stable = buffer.view(-1)[:value.numel()].view(value.shape)
+    stable.copy_(value)
+    return stable
 
 
 # The DTK dense scheduler rejects a 1024-row launch during DCP graph
@@ -175,15 +189,19 @@ class DenseMetadataBuilder(
             )
             max_len = vllm_config.model_config.max_model_len
             lengths = torch.full((max_rows,), max_len, dtype=torch.int32, device=device)
-            tile, splits = get_mla_decoding_metadata_dense_fp8(
-                lengths, self.num_q_heads, 1
-            )
             self.graph_buffers = (
                 torch.empty(max_rows * block_table_width, dtype=torch.int32, device=device),
                 lengths,
-                tile,
-                splits,
+                self._schedules(lengths),
             )
+
+    def _schedules(self, lengths):
+        # DTK split offsets are local to each launch, including the final
+        # short slice. Every captured slice needs its own stable storage.
+        if lengths.size(0) <= _FP8_ROWS_PER_LAUNCH:
+            return (get_mla_decoding_metadata_dense_fp8(lengths, self.num_q_heads, 1),)
+        return tuple(get_mla_decoding_metadata_dense_fp8(part, self.num_q_heads, 1)
+                     for part in lengths.split(_FP8_ROWS_PER_LAUNCH))
 
     def _build_decode(
         self, block_table_tensor, seq_lens_device, max_seq_len,
@@ -194,27 +212,50 @@ class DenseMetadataBuilder(
         blocks, lengths = expand_decode_rows(
             block_table_tensor, seq_lens_device, query_len
         )
-        tile, splits = get_mla_decoding_metadata_dense_fp8(
-            lengths, self.num_q_heads, 1
-        )
+        schedules = self._schedules(lengths)
         if self.graph_buffers is not None:
-            copies = []
-            for buffer, value in zip(
-                self.graph_buffers, (blocks, lengths, tile, splits), strict=True
-            ):
-                if value.numel() > buffer.numel():
-                    raise RuntimeError('Dense FlashMLA Graph metadata capacity exceeded')
-                stable = buffer.view(-1)[: value.numel()].view(value.shape)
-                stable.copy_(value)
-                copies.append(stable)
-            blocks, lengths, tile, splits = copies
+            block_buffer, length_buffer, buffers = self.graph_buffers
+            blocks = _stable_copy(block_buffer, blocks)
+            lengths = _stable_copy(length_buffer, lengths)
+            schedules = tuple(
+                (_stable_copy(buffers[i][0], tile), _stable_copy(buffers[i][1], splits))
+                for i, (tile, splits) in enumerate(schedules)
+            )
+        tile, splits = schedules[0]
         return DenseDecodeMetadata(
             block_table=blocks,
             seq_lens=lengths,
             dcp_tot_seq_lens=None,
             tile_scheduler_metadata=tile,
             num_splits=splits,
+            extra_schedules=schedules[1:],
         )
+
+
+def _decode_fp8(kernel, query, decode, **kwargs):
+    if query.size(0) <= _FP8_ROWS_PER_LAUNCH:
+        output, lse = kernel(
+            q=query, block_table=decode.block_table, cache_seqlens=decode.seq_lens,
+            tile_scheduler_metadata=decode.tile_scheduler_metadata,
+            num_splits=decode.num_splits, **kwargs,
+        )
+    else:
+        # Each FP8 row already contains the causal length for one query.
+        # Slice the table and lengths in lockstep, sharing the original KV cache.
+        first = (decode.tile_scheduler_metadata, decode.num_splits)
+        parts = []
+        for i, (chunk, (tile, splits)) in enumerate(zip(
+            query.split(_FP8_ROWS_PER_LAUNCH), (first, *decode.extra_schedules), strict=True
+        )):
+            start = i * _FP8_ROWS_PER_LAUNCH
+            rows = slice(start, start + chunk.size(0))
+            parts.append(kernel(
+                q=chunk, block_table=decode.block_table[rows], cache_seqlens=decode.seq_lens[rows],
+                tile_scheduler_metadata=tile, num_splits=splits, **kwargs,
+            ))
+        outputs, lses = zip(*parts)
+        output, lse = torch.cat(outputs), torch.cat(lses)
+    return output.squeeze(1), lse.squeeze(-1)
 
 
 class DenseE5M2Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
@@ -242,20 +283,15 @@ class DenseE5M2Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
             q = torch.cat(q, dim=-1)
         query = q.unsqueeze(1).contiguous()
         cache = kv_c_and_k_pe_cache.view(torch.float8_e5m2).unsqueeze(-2)
-        output, lse = flash_mla_with_kvcache_quantization(
-            q=query,
+        return _decode_fp8(
+            flash_mla_with_kvcache_quantization, query, decode,
             k_cache=cache,
-            block_table=decode.block_table,
-            cache_seqlens=decode.seq_lens,
             head_dim_v=self.kv_lora_rank,
-            tile_scheduler_metadata=decode.tile_scheduler_metadata,
-            num_splits=decode.num_splits,
             softmax_scale=self.scale,
             causal=True,
             k_scale=layer._k_scale.reshape(1),
             kv_cache_dtype=self.kv_cache_dtype,
         )
-        return output.squeeze(1), lse.squeeze(-1)
 
 
 class DenseE4M3Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
@@ -268,20 +304,15 @@ class DenseE4M3Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
         assert decode is not None
         assert isinstance(q, torch.Tensor) and q.dtype == torch.float8_e4m3fn
         cache = kv_c_and_k_pe_cache.view(torch.float8_e4m3fn).unsqueeze(-2)
-        output, lse = flash_mla_with_kvcache_fp8(
-            q=q.unsqueeze(1).contiguous(),
+        return _decode_fp8(
+            flash_mla_with_kvcache_fp8, q.unsqueeze(1).contiguous(), decode,
             k_cache=cache,
-            block_table=decode.block_table,
-            cache_seqlens=decode.seq_lens,
             head_dim_v=self.kv_lora_rank,
-            tile_scheduler_metadata=decode.tile_scheduler_metadata,
-            num_splits=decode.num_splits,
             softmax_scale=self.scale,
             causal=True,
             descale_q=layer._q_scale.reshape(1),
             descale_k=layer._k_scale.reshape(1),
         )
-        return output.squeeze(1), lse.squeeze(-1)
 
 
 class DenseBF16Impl(MLACommonImpl[MLACommonMetadata[DenseBF16DecodeMetadata]]):
