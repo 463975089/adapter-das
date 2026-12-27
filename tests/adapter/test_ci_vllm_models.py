@@ -154,6 +154,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                                    for g in suite.GATES[1:]})
         first, second = result("python"), result("rust")
         self.assertEqual(suite.compare_frontends(first, second)["verdict"], "PASS")
+        left = dict(first, architectures=["gfx936"], devices=[4], kv_cache_dtype="fp8_e5m2")
+        right = dict(second, architectures=["gfx936"], devices=[4], kv_cache_dtype="fp8_e5m2")
+        self.assertEqual(suite.compare_frontends(left, right)["verdict"], "PASS")
+        for delta in ({"architectures": ["gfx938"]}, {"devices": [0]}, {"kv_cache_dtype": "fp8_e4m3"}):
+            self.assertEqual(suite.compare_frontends(left, dict(right, **delta))["verdict"], "FAIL")
         for gate in ("sampling", "MTP"):
             first["gates"][gate] = "PASS"
             self.assertEqual(suite.compare_frontends(first, second)["verdict"], "FAIL")
@@ -635,10 +640,23 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             (root / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"0")
             self.assertTrue(suite.has_fp8_weights(root))
 
+    def test_default_sweeps_do_not_pin_an_architecture_specific_kv_format(self):
+        for path in suite.DEFAULT_MANIFEST.parent.glob("vllm*.json"):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for entry in data.get("models", []):
+                case = {**data.get("defaults", {}), **entry}
+                if case.get("kv_cache_dtype") in ("fp8_e4m3", "fp8_e5m2"):
+                    self.assertIs(case.get("explicit_only"), True, (path.name, case["id"]))
+
     def test_fp8_profiles_check_model_dtype_without_forcing_it(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_fp8_v036.json")
         cases = suite.load_models(manifest)
-        self.assertEqual({c["kv_cache_dtype"] for c in cases}, {"fp8_e4m3", "fp8_e5m2", "fp8_ds_mla"})
+        self.assertEqual(suite.select_models(cases, []), ["q3-fp8", "glm53-sparse"])
+        for mid in ("q3-e4m3", "q3-e5m2"):
+            self.assertEqual(suite.select_models(cases, [mid]), [mid])
+        with self.assertRaises(suite.SuiteError):
+            suite.select_models([c for c in cases if c.get("explicit_only")], [])
+        self.assertEqual({c["kv_cache_dtype"] for c in cases}, {"fp8", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla"})
         for case in cases:
             cmd = suite.server_argv(case, "/model", 8000, "test")
             self.assertEqual(case["expected_dtype"], "bfloat16")

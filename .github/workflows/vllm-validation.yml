@@ -218,7 +218,7 @@ jobs:
           elif [ "$COMPARE_GRAPHS" = true ]; then
             options+=(--compare-graphs)
           fi
-          python3 -m tools.vllm_model_suite --devices 0 --out results/vllm-l2 "${options[@]}" "${models[@]}"
+          python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" --out results/vllm-l2 "${options[@]}" "${models[@]}"
       - name: vLLM TP2, EP2 and synchronous pipeline relay
         id: parallel
         if: inputs.suite == 'parallel'

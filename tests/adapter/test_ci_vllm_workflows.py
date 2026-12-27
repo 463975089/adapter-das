@@ -86,7 +86,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("inputs.nightly && '3' || '2'", job["env"]["RELAY_PP"])
         for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
             self.assertIn("(inputs.suite == 'parallel' && inputs.nightly) && '0,1,2'", job["env"][key])
-        self.assertTrue(any("--devices 0 --out results/vllm-l2" in s.get("run", "") for s in job["steps"]))
+        self.assertTrue(any('--devices "$HIP_VISIBLE_DEVICES" --out results/vllm-l2' in s.get("run", "")
+                            for s in job["steps"]))
 
     def test_pp_mtp_only_on_explicit_four_device_dispatch(self):
         pr = (ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8")

@@ -597,9 +597,17 @@ def exercise_tools(config, path, port, name):
 
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
-    return {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-            for key in (*GATES, "MTP", "sampling", "tools")
-            if key in GATES or key in left or key in right}
+    gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
+             for key in (*GATES, "MTP", "sampling", "tools")
+             if key in GATES or key in left or key in right}
+    if _placement(first) != _placement(second):
+        gates["G1-launch"] = "FAIL"
+    return gates
+
+
+def _placement(run):
+    return {key: run[key] for key in ("devices", "architectures", "requested_kv_cache_dtype",
+                                      "kv_cache_dtype") if key in run}
 
 
 def _probe_differences(eager, default):
@@ -761,6 +769,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         workers = worker_count(case)
         if len(devices) < workers:
             raise SuiteError("insufficient explicitly assigned devices")
+        result["devices"] = devices[:workers]
         port = free_port() if port is None else port
         require_free_port(port)
         name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
@@ -778,7 +787,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             result["executable"] = serve_entrypoint()
             result["python"] = sys.executable
         result.update(tp=case["tp"], enable_expert_parallel=case.get("enable_expert_parallel", False))
-        result.update(command=command, model_path=str(path), devices=devices[:workers], served_model_name=name,
+        result.update(command=command, model_path=str(path), served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
         if list(command[:2]) == ["vllm", "serve"]:
             expected = case.get("expected_weight_format")
@@ -959,7 +968,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_sampling", "python_text_only", "no_async_scheduling"):
+                     "verify_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
@@ -1003,6 +1012,14 @@ def compare_frontends(first, second):
     passed = first["verdict"] == second["verdict"] == "PASS" and all(v == "PASS" for v in gates.values())
     return {"gates": gates, "verdict": "PASS" if passed else "FAIL",
             "frontends": observed, "same_model_config": same_config, "comparison": comparisons}
+
+
+def select_models(cases, requested):
+    """Keep format-specific diagnostics addressable without mixing them into a sweep."""
+    ids = requested or [case["id"] for case in cases if not case.get("explicit_only")]
+    if not ids or len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
+        raise SuiteError("empty selection, unknown or duplicate model ids")
+    return ids
 
 
 def main(argv=None):
@@ -1051,14 +1068,17 @@ def main(argv=None):
     if (args.compare_frontends or args.compare_graphs) and args.observe:
         parser.error("paired runs and baseline observation require separate output directories")
     cases = load_models(args.manifest)
-    ids = args.models or [case["id"] for case in cases]
-    if len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
-        parser.error("unknown or duplicate model ids")
+    try:
+        ids = select_models(cases, args.models)
+    except SuiteError as exc:
+        parser.error(str(exc))
     if (not re.fullmatch(r"(?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*", args.devices)
             or len(set(args.devices.split(','))) != len(args.devices.split(','))):
         parser.error("devices must be unique explicit numeric IDs")
     devices = list(map(int, args.devices.split(',')))
     summary = {"framework": "vllm", "layer": "L2", "models": {}, "items": {}, "verdict": "FAIL"}
+    summary["placements"] = {}
+    summary["unselected_explicit"] = [c["id"] for c in cases if c.get("explicit_only") and c["id"] not in ids]
     try:
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
@@ -1083,6 +1103,7 @@ def main(argv=None):
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
                         for name, eager in ((reference_name, True), (graph_name, False))]
                 result = compare_graphs(*runs)
+                summary["placements"][mid] = {reference_name: _placement(runs[0]), graph_name: _placement(runs[1])}
                 result.update(overrides)
                 write_json(args.out/mid/"result.json", result)
             elif args.compare_frontends:
@@ -1090,10 +1111,12 @@ def main(argv=None):
                                  devices=devices, startup_timeout=args.startup_timeout)
                         for name, rust in (("python", False), ("rust", True))]
                 result = compare_frontends(*pair)
+                summary["placements"][mid] = {"python": _placement(pair[0]), "rust": _placement(pair[1])}
                 write_json(args.out/mid/"result.json", result)
             else:
                 result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout,
                                   observe=args.observe, baseline=args.baseline, gsm8k=args.gsm8k)
+                summary["placements"][mid] = _placement(result)
             if args.observe:
                 recorded = "observation" in result and "observation_error" not in result
                 status = "RECORDED" if recorded else "FAIL"

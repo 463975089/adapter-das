@@ -132,6 +132,9 @@ PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorke
 gfx928、gfx936 用 E5M2，gfx92a、gfx938、gfx946 用 E4M3。显式格式不匹配
 或多 rank 卡型不一致时启动前失败。FP8 权重仍限 gfx938，单独检查 fp8_ds_mla。
 报告同时写出模型、卡型、权重精度、实际 KV 格式和是否经过启动。
+跨架构回归选 `q3-fp8`，固定格式诊断必须标为 `explicit_only` 并点名执行。
+检查每份新增清单的默认选择、工作流预留卡、命令、引擎日志和 summary.json 的
+placements。禁止比较不同设备分配或 KV 格式下的前端和图模式。
 双机正式窗口与短探针分开。按 `graphs.batches` 区分实际和补齐 token 数。
 使用配套 Plugin 时，DeepSeek V4.1 Flash 生产端先测
 `vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`，

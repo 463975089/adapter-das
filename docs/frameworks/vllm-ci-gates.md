@@ -22,6 +22,10 @@ Adapter 仅在同步 PP、多级流水线、普通生成、未指定调度器且
 gfx928 和 gfx936 用 E5M2，gfx92a、gfx938 和 gfx946 用 E4M3。查看 result.json
 中的 architectures、requested_kv_cache_dtype、kv_cache_dtype 和实际命令。
 专用格式用例保持原格式，分配卡型不兼容时在启动前失败。FP8 权重仍限 gfx938。
+跨架构的自动长度回归用 `vllm_fp8_v036.json` 中的 `q3-fp8`。默认选择排除
+`explicit_only` 用例。按名字运行 `q3-e4m3` 或 `q3-e5m2` 可检验指定格式。
+在 summary.json 中核对 placements 和 unselected_explicit，未选中的用例不计通过。
+Python/Rust 或 eager/默认图对照的设备、卡型和 KV 配置都要一致。
 
 ```bash
 python -m tools.vllm_pp_relay --pp 2 --out results/pp-check/relay.json
