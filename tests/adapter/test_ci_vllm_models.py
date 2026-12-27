@@ -113,13 +113,19 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     def test_v036_matrix_rank_count_and_cli(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json")
         cases = suite.load_models(manifest)
-        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 2, 1])
+        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 2, 2, 2, 1, 1])
+        by_id = {case["id"]: case for case in cases}
+        for axis in ("pcp", "dcp"):
+            name = f"{axis}2-ep-mtp3"
+            self.assertEqual(by_id[name]["attention_backend"], "TRITON_MLA")
+            self.assertEqual(by_id[name + "-flashmla"], dict(
+                by_id[name], id=name + "-flashmla", attention_backend="FLASHMLA"))
         for case in cases:
             cmd = suite.server_argv(case, "local", 8000, "test")
             self.assertNotIn("--compilation-config", cmd)
             self.assertEqual("--enforce-eager" in cmd, bool(case.get("eager")))
             self.assertEqual("--enable-expert-parallel" in cmd, bool(case.get("enable_expert_parallel")))
-            if case["id"] in ("pcp2-ep-mtp3", "dcp2-ep-mtp3"):
+            if case.get("pcp") or case.get("dcp"):
                 self.assertNotIn("--enforce-eager", cmd)
                 self.assertNotIn("--no-async-scheduling", cmd)
                 repeated = suite.server_argv(dict(case, no_async_scheduling=True),
@@ -507,6 +513,53 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with self.assertRaises(suite.SuiteError):
             suite.expert_weight_format({"quantization_config": compressed}, {"packed:I32"})
 
+    def test_w8a8_requires_channel_int8_with_matching_scales_before_launch(self):
+        weights = dict(type="int", num_bits=8, strategy="channel", dynamic=False, symmetric=True)
+        inputs = dict(type="int", num_bits=8, strategy="token", dynamic=True, symmetric=True)
+        group = dict(format="int-quantized", targets=["Linear"], weights=weights, input_activations=inputs)
+        quant = dict(quant_method="compressed-tensors", format="int-quantized",
+                     quantization_status="compressed", ignore=["lm_head"], config_groups={"g": group})
+        layer = "model.layers.0.self_attn.q_proj"
+        pair = [(layer + ".weight", "I8"), (layer + ".weight_scale", "BF16")]
+        other = [("model.norm.weight", "BF16"), ("lm_head.weight", "BF16"), (layer + ".bias", "F32")]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "_device_arches") as probe:
+            root = Path(tmp)
+            manifest = root / "manifest.json"
+            case = dict(id="int8", path="checkpoint", tp=1, expected_weight_format="w8a8")
+            manifest.write_text(json.dumps(dict(schema_version=1, models=[case])))
+            self.assertEqual(suite.load_models(manifest), [case])
+
+            def check(declared, tensors, expected="w8a8"):
+                (root / "config.json").write_text(json.dumps(declared))
+                with patch.object(suite, "_tensor_dtypes", return_value=tensors):
+                    return suite.check_placement(root, {}, 1, expected=expected)
+
+            config = {"quantization_config": quant}
+            self.assertFalse(check(config, other + pair))
+            self.assertFalse(check({"text_config": config}, other + pair))
+            int4 = dict(group, weights=dict(weights, num_bits=4), format="pack-quantized")
+            for bad in (dict(quant, quant_method="other"), dict(quant, format="pack-quantized"),
+                        dict(quant, quantization_status="frozen"), dict(quant, config_groups={}),
+                        dict(quant, config_groups={"g": group, "experts": int4})):
+                with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                    check({"quantization_config": bad}, other + pair)
+            for bad in (int4, dict(group, targets=["Embedding"]), dict(group, format="pack-quantized"),
+                        dict(group, weights=dict(weights, strategy="tensor")),
+                        dict(group, weights=dict(weights, symmetric=False)),
+                        dict(group, input_activations=dict(inputs, dynamic=False)),
+                        dict(group, input_activations=dict(inputs, type="float"))):
+                with self.subTest(group=bad), self.assertRaises(suite.SuiteError):
+                    check({"quantization_config": dict(quant, config_groups={"g": bad})}, pair)
+            for bad in ([], pair[:1], pair[1:], [(pair[0][0], "U8"), pair[1]],
+                        [pair[0], (pair[1][0], "F32")], [pair[0], ("wrong.weight_scale", "BF16")],
+                        pair + [("layers.0.experts.1.down_proj.weight_packed", "I32")],
+                        pair + [("other.weight", "F8_E4M3")]):
+                with self.subTest(tensors=bad), self.assertRaises(suite.SuiteError):
+                    check(config, other + bad)
+            with self.assertRaises(suite.SuiteError):
+                check({}, other, expected="bf16")
+            probe.assert_not_called()
+
     def test_tool_gate_uses_checkpoint_marker_and_checks_both_transports(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))[0]
         with tempfile.TemporaryDirectory() as tmp:
@@ -622,7 +675,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                  for case in suite.load_models(suite.DEFAULT_MANIFEST.with_name(name))
                  if case.get("kv_cache_dtype")]
         self.assertEqual({c["id"] for c in cases},
-                         {"q3-extensible-numa", "pp2-mtp3", "q3-17b-frontend"})
+                         {"q3-extensible-numa", "pp2-mtp3", "q3-17b-frontend", "q3-w8a8-kv8"})
         for case in cases:
             n = suite.worker_count(case)
             for arch in ("gfx928", "gfx936", "gfx92a", "gfx938", "gfx946"):
@@ -970,9 +1023,36 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertFalse(result["probe_parity"])
             self.assertIsNone(result["probe_differences"])
             self.assertEqual(result["verdict"], "FAIL")
-        with patch.object(suite, "http_json", return_value={"choices": [{"text": " \n"}]}):
-            with self.assertRaises(suite.SuiteError):
-                suite.exercise_graphs("unused", "test")
+
+    def test_graph_probe_accepts_budget_and_early_stop_without_trimming(self):
+        replies = [
+            {"choices": [{"index": 0, "text": " 3\n1", "finish_reason": "length"}],
+             "usage": {"completion_tokens": 4}},
+            {"choices": [{"index": 0, "text": " 9 ", "finish_reason": "stop"}],
+             "usage": {"completion_tokens": 2}},
+        ]
+        with patch.object(suite, "http_json", side_effect=replies) as request:
+            self.assertEqual(suite.exercise_graphs("unused", "test"), [" 3\n1", " 9 "])
+        self.assertEqual([call.args for call in request.call_args_list], [
+            ("unused", "/v1/completions", {"model": "test", "prompt": prompt,
+                                          "temperature": 0, "max_tokens": 4})
+            for prompt in suite.GRAPH_PROMPTS])
+
+    def test_graph_probe_rejects_partial_or_malformed_completions(self):
+        choice = {"index": 0, "text": " 3", "finish_reason": "length"}
+        good = {"choices": [choice], "usage": {"completion_tokens": 4}}
+        invalid = [dict(good, choices=value) for value in (
+            [], [None], [choice, dict(choice, index=1)], [dict(choice, index=False)],
+            [dict(choice, index=1)], [dict(choice, text=" \n")],
+            [dict(choice, finish_reason="error")], [dict(choice, finish_reason=None)])]
+        invalid.extend(({"choices": [choice]}, dict(good, usage=[]),
+                        dict(good, usage={"completion_tokens": 3})))
+        invalid.extend({"choices": [dict(choice, finish_reason="stop")],
+                        "usage": {"completion_tokens": count}} for count in (0, 5, True, 2.0))
+        for reply in invalid:
+            with self.subTest(reply=reply), patch.object(suite, "http_json", side_effect=[good, reply]):
+                with self.assertRaises(suite.SuiteError):
+                    suite.exercise_graphs("unused", "test")
 
     def test_missing_weights_emits_four_failed_gates(self):
         with tempfile.TemporaryDirectory() as temp:

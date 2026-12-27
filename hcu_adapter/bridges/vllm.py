@@ -435,30 +435,11 @@ def _configure_036_defaults(config):
                 and hcu_env.vllm_custom_ops_allowed()):
             scheduler.scheduler_cls = "hcu_adapter.bridges.vllm_pp_scheduler.SyncPPScheduler"
 
-    if getattr(config.parallel_config, "decode_context_parallel_size", 1) <= 1:
-        return
-    spec = getattr(config, "speculative_config", None)
-    if (getattr(spec, "method", None) != "mtp"
-            or not getattr(spec, "num_speculative_tokens", 0)
-            or not getattr(config.model_config, "use_mla", False)):
-        return
-    from vllm.config import CUDAGraphMode
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-    cc = config.compilation_config
-    if (config.attention_config.backend == AttentionBackendEnum.TRITON_MLA
-            and cc.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE):
-        # Sharded DCP metadata forces a one-token decode threshold. MTP
-        # verification uses multiple tokens and cannot enter a FULL graph.
-        cc.cudagraph_mode = CUDAGraphMode.PIECEWISE
-        LOG.warning(
-            "Using PIECEWISE graphs for TRITON_MLA with DCP and MTP",
-            extra={"once_per_service": True},
-        )
-
 
 def _use_dcp_mtp_rows(config) -> bool:
     """Specialize causal verification only where the prefill bound is unsafe."""
+    from hcu_adapter.infra import hcu_env
+
     if config is None:
         return False
     spec = config.speculative_config
@@ -469,7 +450,7 @@ def _use_dcp_mtp_rows(config) -> bool:
         and getattr(spec, "method", None) == "mtp"
         and bool(spec.num_speculative_tokens)
         and config.scheduler_config.async_scheduling
-        and not config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        and hcu_env.vllm_custom_ops_allowed()
     )
 
 

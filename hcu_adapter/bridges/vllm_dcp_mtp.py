@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Causal MTP verification with sharded DCP KV on Core 0.36 Triton MLA."""
+"""Causal MTP verification with sharded DCP KV on Core 0.36 dense MLA."""
 
 from dataclasses import replace
 
 import torch
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention.mla_attention import QueryLenSupport
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla.triton_mla import (
     TritonMLABackend,
     TritonMLAMetadataBuilder,
@@ -13,11 +14,10 @@ from vllm.v1.attention.backends.mla.triton_mla import (
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
 from hcu_adapter.bridges.vllm import _use_dcp_mtp_rows
-from hcu_adapter.infra import hcu_env
 
 
 def _verification_rows(metadata, world_size, rank, interleave):
-    """Expose each verification query as one row to both Triton and DCP."""
+    """Expose each verification query as one row to both the kernel and DCP."""
     decode = metadata.decode
     n = metadata.num_decodes
     count = metadata.num_decode_tokens
@@ -52,7 +52,22 @@ def _verification_rows(metadata, world_size, rank, interleave):
     )
 
 
-class HcuTritonMLAMetadataBuilder(TritonMLAMetadataBuilder):
+class DCPVerificationRows:
+    """Share the row transformation across dense MLA implementations."""
+
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        # Report the real sharded decode limit. Core owns the graph mode and
+        # can combine it with the other KV groups, including automatic selection.
+        spec = vllm_config.speculative_config
+        if (kv_cache_spec.dcp_sharded
+                and vllm_config.parallel_config.decode_context_parallel_size > 1
+                and getattr(spec, "method", None) == "mtp"
+                and spec.num_speculative_tokens
+                and not _use_dcp_mtp_rows(vllm_config)):
+            return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
     def _init_reorder_batch_threshold(
         self,
         reorder_batch_threshold=1,
@@ -71,6 +86,7 @@ class HcuTritonMLAMetadataBuilder(TritonMLAMetadataBuilder):
         if self._dcp_mtp:
             self._dcp_rank = get_dcp_group().rank_in_group
             self.query_len_support = QueryLenSupport.VARLEN
+            self._row_buffers = None
         # Core sizes the logits workspace from this threshold during __init__.
         super()._init_reorder_batch_threshold(
             reorder_batch_threshold,
@@ -82,14 +98,44 @@ class HcuTritonMLAMetadataBuilder(TritonMLAMetadataBuilder):
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         if not self._dcp_mtp:
             return metadata
-        return _verification_rows(
+        rows = _verification_rows(
             metadata, self.dcp_world_size, self._dcp_rank, self.cp_kv_cache_interleave_size
         )
+        if (rows is metadata or rows.num_prefills
+                or not self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()):
+            return rows
+        # Core builds the metadata outside the captured forward. The attention
+        # kernel and the DCP empty-shard mask must read the same live buffers
+        # even when replay alternates between different batch sizes.
+        decode = rows.decode
+        fields = (decode.block_table, decode.seq_lens, decode.dcp_tot_seq_lens,
+                  rows.query_start_loc)
+        if self._row_buffers is None:
+            scheduler = self.vllm_config.scheduler_config
+            size = min(scheduler.max_num_seqs * self.reorder_batch_threshold,
+                       scheduler.max_num_batched_tokens)
+            self._row_buffers = tuple(
+                t.new_empty((n, *t.shape[1:]))
+                for t, n in zip(fields, (size, size, size, size + 1), strict=True)
+            )
+        stable = []
+        for buf, src in zip(self._row_buffers, fields, strict=True):
+            if src.size(0) > buf.size(0) or src.shape[1:] != buf.shape[1:]:
+                raise RuntimeError("DCP verification metadata exceeds the reserved graph shape")
+            stable.append(buf[:src.size(0)].copy_(src))
+        blocks, local, total, starts = stable
+        return replace(rows, query_start_loc=starts, decode=replace(
+            decode, block_table=blocks, seq_lens=local, dcp_tot_seq_lens=total,
+        ))
+
+
+class HcuTritonMLAMetadataBuilder(DCPVerificationRows, TritonMLAMetadataBuilder):
+    pass
 
 
 class HcuTritonMLABackend(TritonMLABackend):
     @staticmethod
     def get_builder_cls():
-        if not hcu_env.vllm_custom_ops_allowed():
-            return TritonMLABackend.get_builder_cls()
+        # Even with custom ops disabled Core needs the single-token limit.
+        # In that case build() returns the unmodified native metadata.
         return HcuTritonMLAMetadataBuilder

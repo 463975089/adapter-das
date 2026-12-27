@@ -14,6 +14,9 @@ PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID
 `--compilation-config '{"backend":"eager"}'` 定位编译差异。核对引擎日志中
 的 backend、实际 FULL 和 PIECEWISE 次数及完整补全。编译诊断即使通过
 也不能替代默认 G5 或覆盖第一次失败。
+短补全探针只接受一条索引为 0 的非空结果，核对结束原因及实际 token 数。
+四个 token 的探针若以 `length` 结束，必须用满四个 token。逐字比较整段输出，
+包括运算结果后的换行与标点。这个规则只适用于短探针，不能放宽正式问答的截断检查。
 
 若 BF16 模型逐 token 首次分歧处多个候选同分，保留原请求并额外检查
 `logprobs=5`。用 `--compare-graphs --hf-overrides '{"head_dtype":"float32"}'`
@@ -24,6 +27,10 @@ logits 类型，服务参数回显只能证明请求过该设置。
 遇到短文本门禁失败，先查 `finish_reason` 与 `completion_tokens`。
 若为 `length`，保留原预算失败结果，固定服务参数只改变请求预算做对照。
 不得将截断算通过，不能仅因其他模型改善就改动默认输出头。验证报告不保存思考过程。
+
+权重和 KV 格式分别验收。`q3-w8a8-kv8` 的 `expected_weight_format=w8a8`
+检查 compressed-tensors 的单组通道 INT8 权重、动态逐 token INT8 激活及逐层配对的
+BF16 缩放张量。混合 W4A8 不使用该约束。KV 仍按设备解析为 E5M2 或 E4M3。
 
 同步 PP 升级时先用 `python -m tools.vllm_pp_relay --pp 2 --out relay.json`
 核对独立请求、混合批次和分块预填充的 40 个 token。夜测必须另按 `--pp 3`
@@ -238,10 +245,22 @@ required，并保留未设置该字段的对照结果。单函数通过不代表
 对 DCP+EP+MTP 出现的空答案，保留默认图模式和默认调度结果，再单独加
 `--no-async-scheduling` 重跑相同的 32 题。记录逐题差异和实际草稿接受数，
 用另一随机种子复核。不改变其他拓扑的调度默认值，不能把同步对照标成异步通过。
-在 0.36 的 TRITON_MLA 上，异步 MTP 验证不能把包含被拒草稿的 CPU 长度上界
+在 0.36 的 TRITON_MLA 和 BF16 FLASHMLA 上，异步 MTP 验证不能把包含被拒草稿的 CPU 长度上界
 当作实际历史长度。先用设备端真实长度计算每个验证 token 能看见的 KV，再按
 DCP 分片。覆盖不同查询宽度、空分片、混合预填充、图回放以及总控关闭的对照。
 分别核对实际分派、空答案、截断和草稿接受量。单算子图回放不能代替整模 FULL。
+由实际 KV 组的 builder 向 Core 声明解码宽度。同步调度或总控关闭时，
+分片 DCP 的 MTP 仅声明单 token 支持。不要在平台层按后端名称改写图模式。
+FULL 重放须验证同一捕获档位从两条真实请求切到一条加补齐，以及跨档位切换。
+检查块表、本地长度、全局长度、查询起点的地址和内容，补齐行不得残留历史长度。
+BF16 的结果不外推到 FP8 KV。PCP 若只执行 PIECEWISE，单独报告官方路径的
+精度，保留严格 G5 失败。Hy4.1 Flash 的 DFly7 仍要求 FULL 和 PIECEWISE 都有实际调度。
+
+```bash
+python -m tools.vllm_model_suite dcp2-ep-mtp3 dcp2-ep-mtp3-flashmla --manifest tests/manifests/vllm_hcu_v036.json --model-root "$HCU_VLLM_MODEL_ROOT" --devices 0,1 --out results/dcp --compare-graphs
+python -m tools.vllm_model_suite pcp2-ep-mtp3 pcp2-ep-mtp3-flashmla --manifest tests/manifests/vllm_hcu_v036.json --model-root "$HCU_VLLM_MODEL_ROOT" --devices 0,1 --out results/pcp --compare-graphs
+```
+
 检查工具调用的函数名、参数和结束原因。按模型原始对话模板测评，保留思考 token
 及被截断的题号。单独的无思考探针不能替代正式精度。使用独立目录保存每次运行，
 容器隔离执行生成的代码，核对 0–31 题、pass@1 与完整输出。对 1.16.0 报告执行

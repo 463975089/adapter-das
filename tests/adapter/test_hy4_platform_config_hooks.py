@@ -77,24 +77,16 @@ def test_both_upstream_and_hy4_kill_switches_remain_registered(monkeypatch):
     assert all(name in kill_switch.SWITCHES and kill_switch.op_disabled(name) for name in names)
 
 
-@pytest.mark.parametrize("dcp,method,backend,mode,expected", [
-    (2, "mtp", "TRITON_MLA", "mixed", "piecewise"),
-    (1, "mtp", "TRITON_MLA", "mixed", "mixed"),
-    (2, "mtp", "FLASHMLA", "mixed", "mixed"),
-    (2, "mtp", "TRITON_MLA", "none", "none"),
-    (2, "draft_model", "TRITON_MLA", "mixed", "mixed"),
-])
-def test_graph_default_for_sharded_mla_verification(monkeypatch, dcp, method, backend, mode, expected):
-    monkeypatch.setitem(sys.modules, "vllm.config",
-                        NS(CUDAGraphMode=NS(FULL_AND_PIECEWISE="mixed", PIECEWISE="piecewise")))
-    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.registry",
-                        NS(AttentionBackendEnum=NS(TRITON_MLA="TRITON_MLA")))
-    config = NS(parallel_config=NS(decode_context_parallel_size=dcp),
-                speculative_config=NS(method=method, num_speculative_tokens=3),
+@pytest.mark.parametrize("backend", ["TRITON_MLA", "FLASHMLA", None])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_dcp_graph_mode_is_resolved_by_core(backend, asynchronous):
+    config = NS(parallel_config=NS(decode_context_parallel_size=2, prefill_context_parallel_size=1),
+                scheduler_config=NS(async_scheduling=asynchronous),
+                speculative_config=NS(method="mtp", num_speculative_tokens=3),
                 model_config=NS(use_mla=True), attention_config=NS(backend=backend),
-                compilation_config=NS(cudagraph_mode=mode))
+                compilation_config=NS(cudagraph_mode="mixed"))
     bridge._configure_036_defaults(config)
-    assert config.compilation_config.cudagraph_mode == expected
+    assert config.compilation_config.cudagraph_mode == "mixed"
 
 
 @pytest.mark.parametrize("case", [
@@ -164,9 +156,10 @@ def test_v41_graph_default_follows_resolved_indexer(platform, monkeypatch, case)
     (2, 2, "mtp", True, False, False),
     (2, 1, "eagle", True, False, False),
     (2, 1, "mtp", False, False, False),
-    (2, 1, "mtp", True, True, False),
+    (2, 1, "mtp", True, True, True),
 ])
-def test_async_dcp_verification_scope(dcp, pcp, method, asynchronous, full, chosen):
+def test_async_dcp_verification_scope(monkeypatch, dcp, pcp, method, asynchronous, full, chosen):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     cfg = NS(
         parallel_config=NS(decode_context_parallel_size=dcp, prefill_context_parallel_size=pcp),
         speculative_config=NS(method=method, num_speculative_tokens=3),

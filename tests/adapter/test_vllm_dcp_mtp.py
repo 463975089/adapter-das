@@ -30,7 +30,8 @@ def _builder(monkeypatch, rank=0, method="mtp", size=2, interleave=1, *,
     b.vllm_config = NS(
         parallel_config=NS(decode_context_parallel_size=size,
                            prefill_context_parallel_size=2 if pcp else 1),
-        scheduler_config=NS(async_scheduling=asynchronous),
+        scheduler_config=NS(async_scheduling=asynchronous, max_num_seqs=4,
+                            max_num_batched_tokens=16),
         compilation_config=NS(cudagraph_mode=NS(has_full_cudagraphs=lambda: full)),
         speculative_config=NS(method=method, num_speculative_tokens=3,
                               max_num_new_slots_for_drafting=0) if method else None,
@@ -136,7 +137,8 @@ def test_cached_backend_checks_each_builder_config(monkeypatch):
     for asynchronous, full, active in (
         (False, False, False),
         (True, False, True),
-        (True, True, False),
+        (True, True, True),
+        (False, True, False),
         (False, False, False),
         (True, False, True),
     ):
@@ -144,9 +146,120 @@ def test_cached_backend_checks_each_builder_config(monkeypatch):
         assert builder._dcp_mtp is active
         assert builder.reorder_batch_threshold == (4 if active else 1)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert trial.HcuTritonMLABackend.get_builder_cls() is trial.TritonMLAMetadataBuilder
+    off = _builder(monkeypatch, full=True)
+    assert not off._dcp_mtp
+    assert off.reorder_batch_threshold == 1
+
+
+@pytest.mark.parametrize("asynchronous,ops,sharded,single", [
+    (True, True, True, False), (False, True, True, True),
+    (True, False, True, True), (False, False, False, False),
+])
+def test_sharded_capability_matches_verification(monkeypatch, asynchronous, ops, sharded, single):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", str(int(ops)))
+    builder = _builder(monkeypatch, asynchronous=asynchronous, sharded=sharded)
+    support = builder.get_cudagraph_support(builder.vllm_config, builder.kv_cache_spec)
+    expected = (trial.AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+                if single else trial.AttentionCGSupport.UNIFORM_BATCH)
+    assert support == expected
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     assert _builder(monkeypatch)._dcp_mtp
+
+
+def _row_fields(metadata):
+    decode = metadata.decode
+    return decode.block_table, decode.seq_lens, decode.dcp_tot_seq_lens, metadata.query_start_loc
+
+
+def _pointers(metadata):
+    return tuple(t.data_ptr() for t in _row_fields(metadata))
+
+
+def _check_rank_one(fields, lengths, block_offset):
+    blocks, local, total, starts = fields
+    visible = [n for end in lengths for n in range(end - 3, end + 1)]
+    assert total.tolist() == visible
+    assert local.tolist() == [n // 2 for n in visible]
+    assert starts.tolist() == list(range(len(visible) + 1))
+    assert blocks.tolist() == [
+        [block_offset + 2 * i, block_offset + 2 * i + 1]
+        for i in range(len(lengths)) for _ in range(4)
+    ]
+
+
+def test_full_rows_keep_capture_addresses_across_bucket_switches(monkeypatch):
+    builder = _builder(monkeypatch, rank=1, full=True)
+    small = builder.build_for_cudagraph_capture(_batch([4], [11], [14], 1))
+    _check_rank_one(_row_fields(small), [11], 0)
+    large = builder.build_for_cudagraph_capture(_batch([4, 4], [12, 9], [15, 12], 1))
+    assert _pointers(small) == _pointers(large)
+    for lengths, offset in (([14], 20), ([4, 11], 40), ([9], 60)):
+        batch = _batch([4] * len(lengths), lengths, [n + 3 for n in lengths], 1)
+        batch.block_table_tensor.add_(offset)
+        live = builder.build(0, batch)
+        captured = small if len(lengths) == 1 else large
+        assert _pointers(live) == _pointers(captured)
+        # Read the original references retained by the captured forward.
+        _check_rank_one(_row_fields(captured), lengths, offset)
+
+
+def test_full_rows_clear_padded_request_in_same_bucket(monkeypatch):
+    builder = _builder(monkeypatch, rank=1, full=True)
+    captured = builder.build_for_cudagraph_capture(_batch([4, 4], [12, 9], [15, 12], 1))
+    padded = _batch([4, 4], [11, 0], [14, 0], 1)
+    padded.query_start_loc[-1] = padded.query_start_loc_cpu[-1] = 4
+    live = builder.build(0, padded)
+    assert _pointers(live) == _pointers(captured)
+    assert captured.decode.dcp_tot_seq_lens.tolist() == [8, 9, 10, 11, 0, 0, 0, 0]
+    assert captured.decode.seq_lens.tolist() == [4, 4, 5, 5, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("limit,value", [("max_num_seqs", 1), ("max_num_batched_tokens", 4)])
+def test_full_rows_never_reallocate_a_captured_bucket(monkeypatch, limit, value):
+    builder = _builder(monkeypatch, rank=1, full=True)
+    setattr(builder.vllm_config.scheduler_config, limit, value)
+    small = builder.build_for_cudagraph_capture(_batch([4], [11], [14], 1))
+    with pytest.raises(RuntimeError, match="reserved graph shape"):
+        builder.build(0, _batch([4, 4], [14, 4], [17, 7], 1))
+    assert _pointers(builder.build(0, _batch([4], [14], [17], 1))) == _pointers(small)
+    _check_rank_one(_row_fields(small), [14], 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a device")
+def test_full_replay_reads_metadata_built_outside_the_graph(monkeypatch):
+    builder = _builder(monkeypatch, rank=1, full=True)
+    builder.device = torch.device("cuda")
+
+    def consume(metadata):
+        fields = _row_fields(metadata)
+        lse = torch.zeros(metadata.num_decode_tokens, 2, device=builder.device)
+        mask_dcp_empty_shards_(lse, metadata.decode.seq_lens, metadata.query_start_loc)
+        return tuple(t.clone() for t in fields), lse
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    buckets = {}
+    for size in (1, 2):
+        with torch.cuda.stream(stream):
+            batch = _batch([4] * size, [11] * size, [14] * size, 1, device="cuda")
+            captured = builder.build_for_cudagraph_capture(batch)
+            consume(captured)
+        graph = torch.cuda.CUDAGraph()
+        # MRV2 captures the consumer, not the builder that prepares its inputs.
+        with torch.cuda.graph(graph, stream=stream):
+            fields, lse = consume(captured)
+        buckets[size] = graph, captured, fields, lse
+    torch.cuda.current_stream().wait_stream(stream)
+
+    for lengths, offset in (([14], 20), ([4, 11], 40), ([9], 60)):
+        graph, captured, fields, lse = buckets[len(lengths)]
+        batch = _batch([4] * len(lengths), lengths, [n + 3 for n in lengths], 1, device="cuda")
+        batch.block_table_tensor.add_(offset)
+        live = builder.build(0, batch)
+        assert _pointers(live) == _pointers(captured)
+        graph.replay()
+        _check_rank_one(fields, lengths, offset)
+        assert torch.isneginf(lse[:, 0]).tolist() == [n == 0 for n in fields[1].tolist()]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a device")

@@ -686,6 +686,18 @@ def test_dense_e5m2_keeps_queries_unquantized(dense_e5m2_impl):
     assert dense_e5m2_impl.supports_quant_query_input is False
 
 
+def test_dense_flashmla_context_parallel_capabilities():
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    bf16 = dense.HcuDenseBF16FlashMLABackend
+    assert bf16.supports_pcp() and bf16.supports_dcp()
+    assert bf16.get_impl_cls().can_return_lse_for_decode
+    assert bf16.get_impl_cls().lse_base_on_e
+    for fp8 in (dense.HcuDenseFlashMLABackend, dense.HcuDenseE4M3FlashMLABackend):
+        assert not fp8.supports_pcp()
+        assert not fp8.supports_dcp()
+
+
 @pytest.mark.parametrize('query_len', [1, 4])
 def test_dense_bf16_flashmla_uses_native_causal_decode(
     monkeypatch, make_dense_flashmla_impl, query_len,
@@ -711,14 +723,20 @@ def test_dense_bf16_flashmla_uses_native_causal_decode(
     builder_cls = backend.get_builder_cls()
     builder = object.__new__(builder_cls)
     starts = torch.arange(3, dtype=torch.int32) * query_len
+    totals = torch.tensor([61, 94], dtype=torch.int32)
     decode = builder._build_decode(blocks, lengths, 47, starts, starts, 2 * query_len,
-                                   query_len, None)
+                                   query_len, totals)
+    assert decode.dcp_tot_seq_lens is totals
+    assert decode.seq_lens is lengths
 
     calls = []
+    # Distinguish batch, head and query order even for a strided vendor view.
+    native_lse = torch.arange(2 * 16 * query_len * 2, dtype=torch.float32)
+    native_lse = native_lse.view(2, 16, -1)[:, :, ::2]
 
     def vendor(**kwargs):
         calls.append(kwargs)
-        return torch.zeros((2, query_len, 16, 512)), torch.zeros((2, 16, query_len))
+        return torch.zeros((2, query_len, 16, 512)), native_lse
 
     monkeypatch.setattr(dense, 'flash_mla_with_kvcache', vendor)
     out, lse = impl.forward_mqa(
@@ -726,6 +744,10 @@ def test_dense_bf16_flashmla_uses_native_causal_decode(
     )
     assert out.shape == (2 * query_len, 16, 512)
     assert lse.shape == (2 * query_len, 16)
+    assert lse.is_contiguous()
+    for batch in range(2):
+        for token in range(query_len):
+            torch.testing.assert_close(lse[batch * query_len + token], native_lse[batch, :, token])
     assert len(calls) == 1
     call = calls[0]
     assert call['q'].shape == (2, query_len, 16, 576)
@@ -736,27 +758,36 @@ def test_dense_bf16_flashmla_uses_native_causal_decode(
     assert call['causal'] is True and call['is_fp8_kvcache'] is False
 
 
-@pytest.fixture
-def gfx936_device():
+def _flashmla_device(*architectures):
     import torch
 
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip('requires DTK ROCm')
     device = torch.device('cuda')
-    if not torch.cuda.get_device_properties(device).gcnArchName.startswith('gfx936'):
-        pytest.skip('covers the gfx936 FlashMLA backend')
+    if torch.cuda.get_device_properties(device).gcnArchName.split(':')[0] not in architectures:
+        pytest.skip(f"requires FlashMLA on {' or '.join(architectures)}")
     return device
+
+
+@pytest.fixture
+def gfx936_device():
+    return _flashmla_device('gfx936')
+
+
+@pytest.fixture
+def bf16_flashmla_device():
+    return _flashmla_device('gfx936', 'gfx938')
 
 
 @pytest.mark.parametrize('query_len', [1, 4])
 def test_dense_bf16_flashmla_graph_reads_live_kv(
-    gfx936_device, make_dense_flashmla_impl, query_len,
+    bf16_flashmla_device, make_dense_flashmla_impl, query_len,
 ):
     import torch
 
     from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
 
-    device = gfx936_device
+    device = bf16_flashmla_device
     rng = torch.Generator(device=device).manual_seed(17)
     q = torch.randn((2 * query_len, 16, 576), device=device, generator=rng).bfloat16()
     cache = torch.randn((32, 64, 576), device=device, generator=rng).bfloat16()
@@ -771,32 +802,38 @@ def test_dense_bf16_flashmla_graph_reads_live_kv(
                                        2 * query_len, query_len, None)
         return SimpleNamespace(decode=decode, num_decodes=2)
 
-    def reference():
+    def check_reference(out, lse):
         outputs = []
+        log_sums = []
         for request, length in enumerate(seq_lens.tolist()):
             k = cache[blocks[request].long()].flatten(0, 1)[:length].float()
             for column in range(query_len):
                 stop = length - query_len + column + 1
                 logits = (q[request * query_len + column].float() @ k[:stop].T) * impl.scale
                 outputs.append(logits.softmax(dim=-1) @ k[:stop, :512])
-        return torch.stack(outputs)
+                log_sums.append(logits.logsumexp(dim=-1))
+        torch.testing.assert_close(out.float(), torch.stack(outputs), atol=0.025, rtol=0.025)
+        assert lse.is_contiguous()
+        torch.testing.assert_close(lse, torch.stack(log_sums), atol=0.002, rtol=0.001)
 
-    eager, _ = impl.forward_mqa(q, cache, build(), None)
-    torch.testing.assert_close(eager.float(), reference(), atol=0.025, rtol=0.025)
+    eager, eager_lse = impl.forward_mqa(q, cache, build(), None)
+    check_reference(eager, eager_lse)
     graph = torch.cuda.CUDAGraph()
     metadata = build()
     with torch.cuda.graph(graph):
-        replay, _ = impl.forward_mqa(q, cache, metadata, None)
+        replay, replay_lse = impl.forward_mqa(q, cache, metadata, None)
     graph.replay()
     torch.testing.assert_close(replay, eager)
+    torch.testing.assert_close(replay_lse, eager_lse)
 
     q.copy_(q.roll(1, dims=-1))
     blocks.copy_(blocks.flip(1))
     seq_lens.copy_(torch.tensor([67, 521], device=device, dtype=torch.int32))
     graph.replay()
-    eager, _ = impl.forward_mqa(q, cache, build(), None)
+    eager, eager_lse = impl.forward_mqa(q, cache, build(), None)
     torch.testing.assert_close(replay, eager)
-    torch.testing.assert_close(replay.float(), reference(), atol=0.025, rtol=0.025)
+    torch.testing.assert_close(replay_lse, eager_lse)
+    check_reference(replay, replay_lse)
 
 
 def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_impl):

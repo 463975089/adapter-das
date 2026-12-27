@@ -29,6 +29,7 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
 )
 
+from hcu_adapter.bridges.vllm_dcp_mtp import DCPVerificationRows
 from hcu_adapter.bridges.vllm_mla_prefill_dtype import (
     install_w8a8_prefill_proj_dtype,
     wrap_w8a8_prefill_proj_dtype as wrap_w8a8_prefill_proj_dtype,
@@ -105,6 +106,7 @@ class DenseBF16DecodeMetadata(MLACommonDecodeMetadata):
 
 
 class DenseBF16MetadataBuilder(
+    DCPVerificationRows,
     MLACommonMetadataBuilder[MLACommonMetadata[DenseBF16DecodeMetadata]]
 ):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -125,7 +127,7 @@ class DenseBF16MetadataBuilder(
         return DenseBF16DecodeMetadata(
             block_table=block_table_tensor,
             seq_lens=seq_lens_device,
-            dcp_tot_seq_lens=None,
+            dcp_tot_seq_lens=dcp_tot_seq_lens_device,
             scheduler_metadata=scheduler_metadata,
         )
 
@@ -270,8 +272,7 @@ class DenseE4M3Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
 
 
 class DenseBF16Impl(MLACommonImpl[MLACommonMetadata[DenseBF16DecodeMetadata]]):
-    supports_dcp = False
-    supports_pcp = False
+    supports_dcp = True
     can_return_lse_for_decode = True
 
     def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
@@ -291,9 +292,9 @@ class DenseBF16Impl(MLACommonImpl[MLACommonMetadata[DenseBF16DecodeMetadata]]):
             causal=True,
             is_fp8_kvcache=False,
         )
-        return reshape_attn_output_for_spec_decode(output), lse.transpose(1, 2).reshape(
-            -1, query.size(2)
-        )
+        # Match Core's token-major natural-log LSE layout for the DCP reducer.
+        lse = lse.transpose(1, 2).reshape(-1, query.size(2)).contiguous()
+        return reshape_attn_output_for_spec_decode(output), lse
 
 
 class HcuDenseFlashMLABackend(FlashMLABackend):

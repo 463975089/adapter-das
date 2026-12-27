@@ -538,14 +538,25 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
 def exercise_graphs(base, name):
     """Use short prefills below the capture limit, with changing inputs."""
     outputs = []
+    budget = 4
     for prompt in GRAPH_PROMPTS:
         response = http_json(base, "/v1/completions", {
-            "model": name, "prompt": prompt, "temperature": 0, "max_tokens": 4,
+            "model": name, "prompt": prompt, "temperature": 0, "max_tokens": budget,
         })
         choices = response.get("choices")
-        if not choices or not isinstance(choices[0].get("text"), str) or not choices[0]["text"].strip():
-            raise SuiteError("missing completion on graph probe")
-        outputs.append(choices[0]["text"])
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            raise SuiteError("expected one completion on graph probe")
+        choice = choices[0]
+        usage = response.get("usage")
+        tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        finish = choice.get("finish_reason")
+        if (type(choice.get("index")) is not int or choice["index"] != 0
+                or not isinstance(choice.get("text"), str) or not choice["text"].strip()
+                or finish not in ("stop", "length")
+                or type(tokens) is not int or not 1 <= tokens <= budget
+                or (finish == "length" and tokens != budget)):
+            raise SuiteError("incomplete completion on graph probe")
+        outputs.append(choice["text"])
     return outputs
 
 
@@ -702,9 +713,46 @@ def expert_weight_format(config, seen):
     raise SuiteError(f"unverified expert storage: {method}, {sorted(seen)}")
 
 
+def _check_w8a8(config, tensors):
+    """Verify channel INT8 Linear checkpoints, including dense models without experts."""
+    def int8(spec, strategy, dynamic):
+        return (isinstance(spec, dict) and spec.get("type") == "int" and spec.get("num_bits") == 8
+                and spec.get("strategy") == strategy and spec.get("dynamic") is dynamic
+                and spec.get("symmetric") is True)
+
+    nested = (config.get("text_config") or {}).get("quantization_config")
+    quant = config.get("quantization_config") or nested
+    groups = quant.get("config_groups") if isinstance(quant, dict) else None
+    group = next(iter(groups.values())) if isinstance(groups, dict) and len(groups) == 1 else None
+    # Mixed W4A8 models can also have channel INT8 attention projections.
+    if (not isinstance(group, dict) or (nested and nested != quant)
+            or quant.get("quant_method") != "compressed-tensors"
+            or quant.get("format") != "int-quantized" or group.get("format") != "int-quantized"
+            or quant.get("quantization_status") != "compressed" or quant.get("ignore") != ["lm_head"]
+            or group.get("targets") != ["Linear"]
+            or not int8(group.get("weights"), "channel", False)
+            or not int8(group.get("input_activations"), "token", True)):
+        raise SuiteError("expected w8a8 compressed-tensors channel weights and dynamic token activations")
+
+    weights, scales = set(), set()
+    for name, dtype in tensors:
+        if name.endswith(".weight") and dtype == "I8":
+            weights.add(name)
+        elif name.endswith(".weight_scale") and dtype == "BF16":
+            scales.add(name.removesuffix("_scale"))
+        elif (dtype not in ("BF16", "F32", "F16")
+              or name.endswith((".weight_packed", ".weight_scale", "_proj.weight"))):
+            raise SuiteError(f"unexpected w8a8 tensor {name}: {dtype}")
+    if not weights or weights != scales or "lm_head.weight" in weights:
+        raise SuiteError("expected w8a8 I8 Linear weights paired with BF16 weight_scale tensors")
+
+
 def has_fp8_weights(path, *, expected=None):
     """Use both the quantization declaration and the actual stored dtypes."""
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    if expected == "w8a8":
+        _check_w8a8(config, _tensor_dtypes(path))
+        return False
     fp8 = _declares_fp8(config)
     if expected is None:
         return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
@@ -982,7 +1030,7 @@ def load_models(path):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
         for key, choices in (
-            ("expected_weight_format", ("bf16", "fp8", "w4a8", "slimquant")),
+            ("expected_weight_format", ("bf16", "fp8", "w4a8", "w8a8", "slimquant")),
             ("attention_backend", ("FLASH_ATTN", "FLASHMLA", "FLASHMLA_SPARSE",
                                    "TRITON_ATTN", "TRITON_MLA")),
             ("moe_backend", ("auto", "aiter", "triton", "deep_gemm")),
