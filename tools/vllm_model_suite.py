@@ -281,7 +281,10 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     # Let the server resolve the checkpoint's generation defaults on opt-in.
     if not model_sampling:
         payload["temperature"] = 0
-    response = http_json(base, "/v1/chat/completions", payload)
+    # Non-streaming reasoning can exhaust the short HTTP deadline before
+    # the first byte, particularly under eager decoding with a large budget.
+    timeout = 600 if thinking and max_tokens > DEFAULT_CHAT_MAX_TOKENS else 120
+    response = http_json(base, "/v1/chat/completions", payload, timeout=timeout)
     if thinking:
         final = completion_text(response)
         message = response["choices"][0]["message"]

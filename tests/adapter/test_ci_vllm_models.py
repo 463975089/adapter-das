@@ -306,6 +306,25 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 with self.subTest(budget=n), self.assertRaisesRegex(suite.SuiteError, "chat_max_tokens"):
                     suite.load_models(path)
 
+    def test_chat_timeout_preserves_budget_seed_and_reasoning(self):
+        for thinking, budget, timeout in (
+            (False, 128, 120), (True, 128, 120), (False, 8192, 120), (True, 8192, 600)
+        ):
+            reply = self.response()
+            if thinking:
+                reply["choices"][0]["message"]["reasoning_content"] = "calculation"
+            with self.subTest(thinking=thinking), patch.object(suite, "http_json", return_value=reply) as http:
+                result = suite.chat("base", "test", "sum", thinking=thinking, max_tokens=budget)
+                http.assert_called_once()
+                self.assertEqual(http.call_args.kwargs["timeout"], timeout)
+                payload = http.call_args.args[2]
+                self.assertEqual((payload["seed"], payload["max_tokens"]), (0, budget))
+                self.assertIs(payload["chat_template_kwargs"]["enable_thinking"], thinking)
+                self.assertEqual(result["choices"][0]["message"], {"content": "4"})
+        with patch.object(suite, "http_json", return_value=self.response()):
+            with self.assertRaisesRegex(suite.SuiteError, "reasoning"):
+                suite.chat("base", "test", "sum", thinking=True, max_tokens=8192)
+
     def test_long_gate_requires_real_prompt_token_count_and_needle(self):
         self.assertFalse(suite.long_answer_ok(self.response("BLUEBIRD42", tokens=12)))
         self.assertFalse(suite.long_answer_ok(self.response("wrong", tokens=3000)))
