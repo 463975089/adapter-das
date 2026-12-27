@@ -1361,13 +1361,18 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                  "top_logprobs": [{" 9": -0.1, "B": -5, "C": -6, "D": -7, "E": -8},
                                    {"\n": -1.5, ".": -1.5, ",": -2, "A": -3, "B": -4}]}
         choice = {"index": 0, "text": " 9\n", "finish_reason": "stop", "logprobs": score}
-        response = {"choices": [choice], "usage": {"completion_tokens": 2}}
+        response = {"choices": [choice], "model": "test",
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+        receipts = {}
+        with patch.object(suite, "http_json", return_value=response):
+            original = suite.exercise_graphs("unused", "test", receipts=receipts)
         with patch.object(suite, "http_json", return_value=response) as request:
-            replay = suite.exercise_graphs("unused", "test", replay_of=[" 9\n", " 9\n"])
+            replay = suite.exercise_graphs("unused", "test", replay_of=original, receipts=receipts)
             self.assertTrue(all(call.args[2]["logprobs"] == 5 for call in request.call_args_list))
             self.assertEqual(replay[0][1]["top_logprobs"]["."], -1.5)
+            self.assertEqual(receipts["original"], receipts["replay"])
             with self.assertRaisesRegex(suite.SuiteError, "did not reproduce"):
-                suite.exercise_graphs("unused", "test", replay_of=[" 9\n", " 9."])
+                suite.exercise_graphs("unused", "test", replay_of=[" 9\n", " 9."], receipts=receipts)
         for invalid in (
             None, {}, dict(score, tokens=[" 9", "."]), dict(score, token_logprobs=[True, -1.5]),
             dict(score, top_logprobs=[{}, {}]), dict(score, top_logprobs=[None, None]),
@@ -1378,6 +1383,79 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         ):
             with self.subTest(invalid=invalid), self.assertRaises(suite.SuiteError):
                 suite._probe_scores(dict(choice, logprobs=invalid), 2)
+
+    def test_probe_receipts_reject_foreign_or_changed_replay_even_with_same_text(self):
+        usage = {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
+        choice = {"index": 0, "text": " 9\n.", "finish_reason": "length"}
+        response = {"choices": [choice], "model": "test", "usage": usage}
+        receipts = {}
+        with patch.object(suite, "http_json", return_value=response):
+            original = suite.exercise_graphs("unused", "test", receipts=receipts)
+        self.assertEqual([row["prompt"] for row in receipts["original"]], list(suite.GRAPH_PROMPTS))
+        for bad in (dict(response, model="other"), dict(response, model=None),
+                    dict(response, choices=[dict(choice, finish_reason="stop")]),
+                    dict(response, choices=[dict(choice, finish_reason="stop")],
+                         usage=dict(usage, completion_tokens=3, total_tokens=8)),
+                    dict(response, usage=dict(usage, prompt_tokens=8, total_tokens=12)),
+                    dict(response, usage=dict(usage, prompt_tokens=5.0)),
+                    dict(response, usage=dict(usage, total_tokens=9.0)),
+                    dict(response, usage=dict(usage, total_tokens=8)),
+                    dict(response, usage={"completion_tokens": 4})):
+            with self.subTest(bad=bad), patch.object(suite, "http_json", return_value=bad):
+                with self.assertRaisesRegex(suite.SuiteError, "receipt"):
+                    suite.exercise_graphs("unused", "test", replay_of=original, receipts=receipts)
+        for bad in (dict(response, model="foreign"), dict(response, usage=dict(usage, total_tokens=8)),
+                    dict(response, usage=dict(usage, prompt_tokens=True, total_tokens=5))):
+            with self.subTest(bad=bad), patch.object(suite, "http_json", return_value=bad):
+                with self.assertRaisesRegex(suite.SuiteError, "receipt"):
+                    suite.exercise_graphs("unused", "test", receipts={})
+
+    def test_probe_pair_matches_prompts_across_aliases_and_rejects_retokenization(self):
+        def arm(model, first, prompt_tokens=5):
+            replies = []
+            for tokens in (first, [" 9"]):
+                score = {"tokens": tokens, "token_logprobs": [-0.5] * len(tokens),
+                         "top_logprobs": [self._top5_step(t)["top_logprobs"] for t in tokens]}
+                choice = {"index": 0, "text": "".join(tokens), "finish_reason": "stop", "logprobs": score}
+                replies.append({"choices": [choice], "model": model, "usage": {
+                    "prompt_tokens": prompt_tokens, "completion_tokens": len(tokens),
+                    "total_tokens": prompt_tokens + len(tokens)}})
+            receipts = {}
+            with patch.object(suite, "http_json", side_effect=replies * 2):
+                original = suite.exercise_graphs("unused", model, receipts=receipts)
+                replay = suite.exercise_graphs("unused", model, replay_of=original, receipts=receipts)
+            return {"verdict": "PASS", "model_config_sha256": "a", "served_model_name": model,
+                    "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
+                    "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
+                    "graphs": {"verdict": "PASS"}, "graph_probes": original,
+                    "probe_logprobs": replay, "probe_receipts": receipts}
+
+        eager = arm("eager-alias", [" 3"])
+        graph = json.loads(json.dumps(arm("graph-alias", [" 3"])))
+        self.assertEqual(suite.compare_graphs(eager, graph)["verdict"], "PASS")
+        wrong = arm("graph-alias", [" 3"])
+        for rows in wrong["probe_receipts"].values():
+            rows.reverse()
+        legacy = dict(graph)
+        legacy.pop("probe_receipts")
+        second = graph["probe_logprobs"][1]
+        for other in (
+            arm("graph-alias", [" 3"], 6), wrong, legacy, dict(graph, probe_receipts={}),
+            dict(graph, probe_logprobs=[]), dict(graph, probe_logprobs=[[{"token": " 3"}], second]),
+            dict(graph, probe_logprobs=[[self._top5_step(" 4")], second]),
+            dict(graph, probe_logprobs=[[self._top5_step(" "), self._top5_step("3")], second]),
+        ):
+            with self.subTest(other=other):
+                result = suite.compare_graphs(eager, other)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertEqual(result["gates"]["probe-logprobs"], "FAIL")
+                self.assertNotIn("top5_diagnostics", result)
+        split = suite.compare_graphs(eager, arm("graph-alias", [" ", "3"]))
+        self.assertEqual(split["verdict"], "FAIL")
+        self.assertEqual(split["gates"]["G5-graph"], "FAIL")
+        self.assertEqual(split["probe_differences"], [])
+        self.assertEqual(split["token_differences"][0]["first_diff_token"], 0)
+        self.assertEqual(split["top5_diagnostics"]["excluded_steps"], 1)
 
     def test_logprob_diagnostic_preserves_strict_g5_and_counts_tokens(self):
         gates = dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS")

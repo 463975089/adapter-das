@@ -31,6 +31,7 @@ from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_gro
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
 GRAPH_PROMPTS = ("1 + 2 =", "4 + 5 =")
+GRAPH_BUDGET = 4
 RMS_KERNEL = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": ["vllm_c"]}}
 SILU_CONFIG = {"custom_ops": ["+silu_and_mul"]}
 SILU_ROPE_CONFIG = {"custom_ops": ["+silu_and_mul", "+rotary_embedding"]}
@@ -655,10 +656,29 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     return result
 
 
-def exercise_graphs(base, name, *, replay_of=None):
+def _valid_probe_receipt(row, name, prompt):
+    if (not isinstance(row, dict) or not isinstance(name, str) or not name
+            or row.get("model") != name or row.get("prompt") != prompt
+            or not isinstance(row.get("usage"), dict)):
+        return False
+    usage = row["usage"]
+    inputs, outputs, total = (usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    return (all(type(n) is int and n > 0 for n in (inputs, outputs, total))
+            and inputs + outputs == total and outputs <= GRAPH_BUDGET
+            and (row.get("finish_reason") == "stop"
+                 or (row.get("finish_reason") == "length" and outputs == GRAPH_BUDGET)))
+
+
+def exercise_graphs(base, name, *, replay_of=None, receipts=None):
     """Use short prefills below the capture limit, with changing inputs."""
     outputs = []
-    budget = 4
+    budget = GRAPH_BUDGET
+    if replay_of is not None:
+        original = receipts.get("original") if isinstance(receipts, dict) else None
+        if not all(isinstance(items, list) and len(items) == len(GRAPH_PROMPTS) for items in (original, replay_of)):
+            raise SuiteError("missing original graph probe receipts")
+    if receipts is not None:
+        rows = receipts["original" if replay_of is None else "replay"] = []
     for i, prompt in enumerate(GRAPH_PROMPTS):
         payload = {"model": name, "prompt": prompt, "temperature": 0, "max_tokens": budget}
         if replay_of is not None:
@@ -679,6 +699,16 @@ def exercise_graphs(base, name, *, replay_of=None):
                 or type(tokens) is not int or not 1 <= tokens <= budget
                 or (finish == "length" and tokens != budget)):
             raise SuiteError("incomplete completion on graph probe")
+        if receipts is not None:
+            # Cache-hit details can change on the second request. The three
+            # token counts, served alias and termination must be identical.
+            row = {"prompt": prompt, "model": response.get("model"), "finish_reason": finish,
+                   "usage": {k: usage.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}}
+            rows.append(row)
+            if not _valid_probe_receipt(row, name, prompt):
+                raise SuiteError(f"invalid graph probe receipt {i}")
+            if replay_of is not None and row != original[i]:
+                raise SuiteError(f"logprobs replay changed graph probe receipt {i}")
         if replay_of is None:
             outputs.append(choice["text"])
         else:
@@ -696,11 +726,21 @@ def _probe_scores(choice, count):
         isinstance(data.get(k), list) and len(data[k]) == count for k in fields
     ):
         raise SuiteError("incomplete graph probe logprobs")
-    tokens = data["tokens"]
-    if not all(isinstance(t, str) and t for t in tokens) or "".join(tokens) != choice["text"]:
+    steps = [{"token": t, "logprob": p, "top_logprobs": top}
+             for t, p, top in zip(*(data[k] for k in fields))]
+    _check_probe_steps(steps, choice["text"], count)
+    return steps
+
+
+def _check_probe_steps(steps, text, count):
+    """Use the same checks for the HTTP response and its saved trace."""
+    if (not isinstance(steps, list) or len(steps) != count
+            or not all(isinstance(step, dict) and isinstance(step.get("token"), str)
+                       and step["token"] for step in steps)
+            or "".join(step["token"] for step in steps) != text):
         raise SuiteError("graph probe tokens do not reconstruct the response")
-    steps = []
-    for token, score, top in zip(tokens, data["token_logprobs"], data["top_logprobs"]):
+    for step in steps:
+        token, score, top = step["token"], step.get("logprob"), step.get("top_logprobs")
         if (not isinstance(top, dict) or len(top) != 5 or token not in top
                 or not all(isinstance(t, str) for t in top)
                 or not all(type(p) in (int, float) and math.isfinite(p) and p <= 0
@@ -708,8 +748,6 @@ def _probe_scores(choice, count):
                 or top[token] != max(top.values())
                 or not math.isclose(top[token], score, abs_tol=1e-6)):
             raise SuiteError("invalid graph probe top-5 scores")
-        steps.append({"token": token, "logprob": score, "top_logprobs": top})
-    return steps
 
 
 def _first_token_differences(left, right):
@@ -876,6 +914,30 @@ def _probe_differences(eager, default):
     return differences
 
 
+def _probe_inputs(run):
+    """Bind both receipts to this launch, comparing only the inputs across launches."""
+    receipts = run.get("probe_receipts")
+    texts, scores = run.get("graph_probes"), run.get("probe_logprobs")
+    if not isinstance(receipts, dict) or not all(
+        isinstance(items, list) and len(items) == len(GRAPH_PROMPTS) for items in (texts, scores)
+    ):
+        return None
+    for key in ("original", "replay"):
+        rows = receipts.get(key)
+        if (not isinstance(rows, list) or len(rows) != len(GRAPH_PROMPTS)
+                or not all(_valid_probe_receipt(row, run.get("served_model_name"), prompt)
+                           for row, prompt in zip(rows, GRAPH_PROMPTS))):
+            return None
+    if receipts["original"] != receipts["replay"]:
+        return None
+    try:
+        for row, text, steps in zip(receipts["replay"], texts, scores):
+            _check_probe_steps(steps, text, row["usage"]["completion_tokens"])
+    except SuiteError:
+        return None
+    return [(row["prompt"], row["usage"]["prompt_tokens"]) for row in receipts["original"]]
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
     gates = _paired_gates(eager, default)
@@ -892,17 +954,26 @@ def compare_graphs(eager, default):
             gates[gate] = "FAIL"
         matched[gate] = bool(pair[0].get("choices")) and pair[0]["choices"] == pair[1].get("choices")
     gates["G5-graph"] = "PASS" if (same_config and parity and evidence.get("verdict") == "PASS") else "FAIL"
-    ok = eager["verdict"] == default["verdict"] == "PASS" and set(gates.values()) == {"PASS"}
-    report = {"gates": gates, "verdict": "PASS" if ok else "FAIL", "graphs": evidence,
+    report = {"gates": gates, "graphs": evidence,
               "same_model_config": same_config, "probe_parity": parity,
               "probe_differences": differences, "identical_choices": matched}
+    # Legacy pairs have no receipts. Never combine an unbound arm with a new one.
+    if gates.get("probe-logprobs") == "PASS" and any("probe_receipts" in run for run in (eager, default)):
+        inputs = _probe_inputs(eager)
+        report["same_probe_inputs"] = inputs is not None and inputs == _probe_inputs(default)
+        if not report["same_probe_inputs"]:
+            gates["probe-logprobs"] = "FAIL"
     if gates.get("probe-logprobs") == "PASS":
         report["token_differences"] = _first_token_differences(
             eager["probe_logprobs"], default["probe_logprobs"])
+        if report["token_differences"]:
+            gates["G5-graph"] = "FAIL"
         if same_config and _placement(eager) == _placement(default):
             diagnostics = _top5_diagnostics(eager["probe_logprobs"], default["probe_logprobs"])
             if diagnostics is not None:
                 report["top5_diagnostics"] = diagnostics
+    ok = eager["verdict"] == default["verdict"] == "PASS" and set(gates.values()) == {"PASS"}
+    report["verdict"] = "PASS" if ok else "FAIL"
     return report
 
 
@@ -1163,15 +1234,18 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 result["sampling"] = exercise_sampling(base, name)
                 result["gates"]["sampling"] = "PASS"
             if case.get("verify_graphs"):
-                result["graph_probes"] = exercise_graphs(base, name)
+                receipts = None
+                if case.get("probe_logprobs"):
+                    result["gates"]["probe-logprobs"] = "FAIL"
+                    receipts = result["probe_receipts"] = {}
+                result["graph_probes"] = exercise_graphs(base, name, receipts=receipts)
                 if not case.get("eager"):
                     result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
                     result["gates"]["G5-graph"] = result["graphs"]["verdict"]
                 # Freeze the original G5 window before asking for any diagnostics.
-                if case.get("probe_logprobs"):
-                    result["gates"]["probe-logprobs"] = "FAIL"
+                if receipts is not None:
                     result["probe_logprobs"] = exercise_graphs(
-                        base, name, replay_of=result["graph_probes"])
+                        base, name, replay_of=result["graph_probes"], receipts=receipts)
                     result["gates"]["probe-logprobs"] = "PASS"
             if "tool_probe" in case:
                 result["gates"]["tools"] = "FAIL"
