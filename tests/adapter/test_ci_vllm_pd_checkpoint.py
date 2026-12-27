@@ -47,6 +47,56 @@ class CheckpointTest(unittest.TestCase):
             self.assertNotIn("source", json.dumps(sig))
             self.assertEqual((sig["shards"], sig["tensors"], sig["payload_bytes"]), (2, 2, 8))
 
+    def scale_fixture(self):
+        weight = self.p / "a.safetensors"
+        shard(weight, {"layer.weight_scale_inv": self.w})
+        mapping = {"layer.scale": weight.name, "bias": "b.safetensors"}
+        index = {"weight_map": mapping, "metadata": {"total_size": 8, "format": "pt"}}
+        (self.p / pd.INDEX).write_text(json.dumps(index))
+        return index
+
+    def test_scale_index_is_explicit_and_preserves_source(self):
+        before = self.scale_fixture()
+        with self.assertRaisesRegex(ValueError, "weight_map disagrees"):
+            pd.signature(self.p, full=True)
+        result = subprocess.run(
+            [sys.executable, "-S", "-m", "tools.vllm_pd_checkpoint",
+             "scale-index", str(self.p)], capture_output=True, text=True, check=True,
+        )
+        repaired = json.loads(result.stdout)
+        self.assertEqual(json.loads((self.p / pd.INDEX).read_text()), before)
+        self.assertEqual(repaired["metadata"], before["metadata"])
+        self.assertEqual(repaired["weight_map"],
+                         {"layer.weight_scale_inv": "a.safetensors", "bias": "b.safetensors"})
+        (self.d / pd.INDEX).write_text(result.stdout)
+        (self.d / "a.safetensors").write_bytes((self.p / "a.safetensors").read_bytes())
+        self.assertEqual(pd.signature(self.d, full=True)["tensors"], 2)
+
+    def test_scale_index_rejects_invalid_sources(self):
+        for fault in ("owner", "collision", "missing", "other", "size", "duplicate"):
+            with self.subTest(fault=fault):
+                data = self.scale_fixture()
+                mapping = data["weight_map"]
+                if fault == "owner":
+                    mapping["layer.scale"] = "b.safetensors"
+                elif fault == "collision":
+                    mapping["layer.weight_scale_inv"] = "a.safetensors"
+                elif fault == "missing":
+                    del mapping["bias"]
+                elif fault == "other":
+                    mapping["bad"] = mapping.pop("bias")
+                elif fault == "size":
+                    data["metadata"]["total_size"] = 123
+                else:
+                    shard(self.p / "b.safetensors", {"layer.weight_scale_inv": self.w})
+                (self.p / pd.INDEX).write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    pd.scale_index(self.p)
+
+    def test_scale_index_requires_a_stale_scale_alias(self):
+        with self.assertRaisesRegex(ValueError, "no stale"):
+            pd.scale_index(self.p)
+
     def test_only_full_mode_detects_changed_payload(self):
         shard(self.d / "a.safetensors", {"w": self.w}, b"abce")
         with patch.object(pd.checkpoint_files, "fingerprint", side_effect=AssertionError):

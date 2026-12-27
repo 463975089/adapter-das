@@ -81,6 +81,30 @@ def _header(path):
 
 def signature(model, *, full=False, workers=1):
     """Return a path-free signature. JSON objects are compared by value."""
+    return _inspect(model, full=full, workers=workers)[0]
+
+
+def scale_index(model):
+    """Return a new index for legacy FP8 scale names, never edit the source."""
+    return _inspect(model, rewrite_scales=True)[1]
+
+
+def _scale_aliases(mapping, owners):
+    # Do not relocate tensors, reinterpret their payload or guess scale direction.
+    # The actual tensor names in the headers are authoritative.
+    updated = {}
+    for key, shard in mapping.items():
+        if key not in owners and key.endswith(".scale"):
+            key = key.removesuffix(".scale") + ".weight_scale_inv"
+        if key in updated:
+            raise ValueError(f"duplicate scale alias: {key}")
+        updated[key] = shard
+    if updated == mapping:
+        raise ValueError("no stale .scale aliases in the index")
+    return updated
+
+
+def _inspect(model, *, full=False, workers=1, rewrite_scales=False):
     if not full and workers != 1:
         raise ValueError("parallel hashing requires --full")
     root = Path(model)
@@ -126,9 +150,13 @@ def signature(model, *, full=False, workers=1):
             if full:
                 asset_bytes[name] = assets[name]
     if index is None:
+        if rewrite_scales:
+            raise ValueError("scale-index requires an existing index")
         if len(headers) != 1 or re.search(r"-\d+-of-\d+\.safetensors$", next(iter(headers))):
             raise ValueError("sharded checkpoint requires model.safetensors.index.json")
     else:
+        if rewrite_scales:
+            index["weight_map"] = _scale_aliases(index["weight_map"], owners)
         if index["weight_map"] != owners:
             raise ValueError("weight_map disagrees with shard headers")
         total = index.get("metadata", {}).get("total_size", payload)
@@ -147,7 +175,7 @@ def signature(model, *, full=False, workers=1):
     if stamps != {k: checkpoint_files._identity(p.stat())
                   for k, p in checkpoint_files._files(root).items()}:
         raise ValueError("checkpoint changed during scan")
-    return result
+    return result, index
 
 
 def compare(left, right):
@@ -175,12 +203,18 @@ def main():
     scan.add_argument("--full", action="store_true", help="stream entire shard files twice")
     scan.add_argument("--workers", type=int, default=1,
                       help="concurrent files for --full, using 8 MiB reads per worker (default 1)")
+    scales = commands.add_parser(
+        "scale-index", help="emit a separate index for stale .scale names after checking "
+        "all tensor names, shard locations and sizes. Never redirect into the source")
+    scales.add_argument("model", type=Path)
     check = commands.add_parser("compare")
     check.add_argument("reports", type=Path, nargs=2)
     args = parser.parse_args()
     try:
         if args.action == "scan":
             print(json.dumps(signature(args.model, full=args.full, workers=args.workers), sort_keys=True))
+        elif args.action == "scale-index":
+            print(json.dumps(scale_index(args.model), sort_keys=True, allow_nan=False))
         else:
             p, d = (json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
                     for path in args.reports)

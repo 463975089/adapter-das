@@ -622,6 +622,37 @@ python -m tools.vllm_pd_checkpoint compare /tmp/p.json /tmp/d.json
 文件流式读取两遍以检查扫描期间的变化，避免与加载计时重叠。CPU CI 运行
 `tests/adapter/test_ci_vllm_pd_checkpoint.py`，不需要模型和 HCU。
 
+### 旧 FP8 检查点的比例因子索引
+
+默认扫描会拒绝 `weight_map` 与真实分片头不一致的模型。仅当旧索引写作
+`.scale`，同一分片内的实际张量名为 `.weight_scale_inv`，且其余键、分片和
+声明的字节数完全匹配时，才可显式导出新索引。张量名及数据以分片头为准，
+工具不做数值转换。重复张量、冲突、错片、漏项均应停止，重新核对模型来源。
+
+以下步骤适用于只有一层目录的模型。两台机器分别在 Adapter 仓库根目录中
+执行。将 `MODEL` 设为本机原始目录的绝对路径，保留已有索引及所有权重。
+在空目录内建立链接，启动服务时使用输出的 `VIEW` 路径。
+
+```bash
+python -S -m tools.vllm_pd_checkpoint scan "$MODEL"
+```
+
+确认上述失败由旧比例因子名导致后再执行。不将输出重定向到原模型目录。
+
+```bash
+set -eu
+VIEW=$(mktemp -d)
+INDEX=model.safetensors.index.json
+python -S -m tools.vllm_pd_checkpoint scale-index "$MODEL" > "$VIEW/$INDEX"
+find "$MODEL" -mindepth 1 -maxdepth 1 ! -name "$INDEX" -exec ln -s -t "$VIEW" -- {} +
+python -S -m tools.vllm_pd_checkpoint scan "$VIEW" --full --workers 8 > "$VIEW.full.json"
+echo "$VIEW"
+```
+
+将两台机器的 `$VIEW.full.json` 分别保存为 `p.json` 与 `d.json`，执行
+`python -S -m tools.vllm_pd_checkpoint compare p.json d.json`。只有命令全部成功
+才允许用新路径验证。该索引工具不参与普通模型的加载流程。
+
 ## vLLM 0.36 权重加载和升级验证
 
 - 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。

@@ -32,6 +32,11 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 先核对安装包与源码内容，在独立目录按预期路径加载，再运行全量分片和汇总。
 换卡型或更换安装包后，保留旧结果的版本和设备信息，单独列出尚未复测项。
 
+旧 FP8 的默认扫描若报索引不一致，先查分片头。仅限同片 `.scale` 旧名与
+`.weight_scale_inv` 实名逐一匹配时，按 `docs/frameworks/vllm-ci-gates.md`
+的 `scale-index` 操作导出独立索引，禁止改原件或跳过重复张量。两端都用
+严格复检后的路径启动。区分 D 端纯解码窗口和直连预填充窗口，分别验图。
+
 双机先在 P、D 各运行 `python -S -m tools.vllm_pd_checkpoint scan "$MODEL" --full --workers 8`，
 分别保存 JSON，再运行 `python -S -m tools.vllm_pd_checkpoint compare p.json d.json`。
 共享盘带宽紧张时减小并发，默认单线程。两轮都要读完，保持逐文件摘要稳定，
