@@ -736,6 +736,30 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                         dict(default, graph_probes=[" 4", " 9"]), dict(default, verdict="FAIL")):
             self.assertEqual(suite.compare_graphs(r, changed)["verdict"], "FAIL")
 
+    def test_graph_probe_diagnostics_preserve_exact_parity(self):
+        eager = {"verdict": "PASS", "model_config_sha256": "a",
+                 "gates": dict.fromkeys(suite.GATES, "PASS"),
+                 "graph_probes": [" 3\n1", " 9\n9"],
+                 "responses": {k: {"usage": {"prompt_tokens": 7}, "choices": ["ok"]}
+                               for k in suite.GATES[1:]}}
+        default = dict(eager, graphs={"verdict": "PASS"})
+        self.assertEqual(suite.compare_graphs(eager, default)["probe_differences"], [])
+        for value, offset in [(" 9, ", 2), (" 9", 2), (" 8\n9", 1), ("9\n9", 0)]:
+            result = suite.compare_graphs(eager, dict(default, graph_probes=[" 3\n1", value]))
+            self.assertEqual(result["gates"]["G5-graph"], "FAIL")
+            self.assertEqual(result["probe_differences"], [
+                {"prompt": "4 + 5 =", "first_diff_char": offset,
+                 "eager": " 9\n9", "default": value}])
+        for invalid in (None, "39", [" ", "9"], ["3", None], ["3"], ["3", "9", ""]):
+            result = suite.compare_graphs(dict(eager, graph_probes=invalid),
+                                          dict(default, graph_probes=invalid))
+            self.assertFalse(result["probe_parity"])
+            self.assertIsNone(result["probe_differences"])
+            self.assertEqual(result["verdict"], "FAIL")
+        with patch.object(suite, "http_json", return_value={"choices": [{"text": " \n"}]}):
+            with self.assertRaises(suite.SuiteError):
+                suite.exercise_graphs("unused", "test")
+
     def test_missing_weights_emits_four_failed_gates(self):
         with tempfile.TemporaryDirectory() as temp:
             result = suite.run_case({"id": "missing", "path": "missing", "tp": 1},

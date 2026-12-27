@@ -26,6 +26,7 @@ from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_gro
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
+GRAPH_PROMPTS = ("1 + 2 =", "4 + 5 =")
 DEFAULT_CHAT_MAX_TOKENS = 128
 DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l2_models.json"
 
@@ -476,12 +477,12 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
 def exercise_graphs(base, name):
     """Use short prefills below the capture limit, with changing inputs."""
     outputs = []
-    for prompt in ("1 + 2 =", "4 + 5 ="):
+    for prompt in GRAPH_PROMPTS:
         response = http_json(base, "/v1/completions", {
             "model": name, "prompt": prompt, "temperature": 0, "max_tokens": 4,
         })
         choices = response.get("choices")
-        if not choices or not isinstance(choices[0].get("text"), str) or not choices[0]["text"]:
+        if not choices or not isinstance(choices[0].get("text"), str) or not choices[0]["text"].strip():
             raise SuiteError("missing completion on graph probe")
         outputs.append(choices[0]["text"])
     return outputs
@@ -548,13 +549,29 @@ def _paired_gates(first, second):
             if key in GATES or key in left or key in right}
 
 
+def _probe_differences(eager, default):
+    """Return None for incomplete evidence, [] for exact parity, or the mismatches."""
+    for values in (eager, default):
+        if (not isinstance(values, list) or len(values) != len(GRAPH_PROMPTS)
+                or not all(isinstance(text, str) and text.strip() for text in values)):
+            return None
+    differences = []
+    for prompt, left, right in zip(GRAPH_PROMPTS, eager, default):
+        if left != right:
+            offset = next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                          min(len(left), len(right)))
+            differences.append({"prompt": prompt, "first_diff_char": offset,
+                                "eager": left, "default": right})
+    return differences
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
     gates = _paired_gates(eager, default)
     same_config = bool(eager.get("model_config_sha256")) and (
         eager["model_config_sha256"] == default.get("model_config_sha256"))
-    probes = eager.get("graph_probes")
-    parity = bool(probes) and len(probes) == 2 and probes == default.get("graph_probes")
+    differences = _probe_differences(eager.get("graph_probes"), default.get("graph_probes"))
+    parity = differences == []
     evidence = default.get("graphs", {})
     matched = {}
     for gate in GATES[1:]:
@@ -566,7 +583,8 @@ def compare_graphs(eager, default):
     gates["G5-graph"] = "PASS" if (same_config and parity and evidence.get("verdict") == "PASS") else "FAIL"
     ok = eager["verdict"] == default["verdict"] == "PASS" and set(gates.values()) == {"PASS"}
     return {"gates": gates, "verdict": "PASS" if ok else "FAIL", "graphs": evidence,
-            "same_model_config": same_config, "probe_parity": parity, "identical_choices": matched}
+            "same_model_config": same_config, "probe_parity": parity,
+            "probe_differences": differences, "identical_choices": matched}
 
 
 def _declares_fp8(config):
