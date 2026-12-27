@@ -56,6 +56,11 @@ python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
 必须显式传入，不能写入清单默认值。保留默认结果和本轮结果，分别报告。
 对比补全时可以额外采集 `logprobs=5` 辅助定位，但仍按原始补全判定 G5。
 
+若开启思考后 G2、G3 或 G4 失败，检查 `result.json` 的 `errors`。
+截断会记录 `finish_reason=length` 和服务返回的 `completion_tokens`，
+缺失或非法计数显示为 `unknown`。保留原始判定，用相同模型和请求仅改变
+`max_tokens` 复现。失败原因不附带正文或思考过程。
+
 `parallel` 工作流在 TP2 和 EP2 后检查采样回传。普通作业运行 PP2。
 夜测预检三张卡，TP2 和 EP2 只用前两张，再在三张卡上运行以下命令。
 

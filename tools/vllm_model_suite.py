@@ -38,6 +38,12 @@ class SuiteError(ValueError):
 def completion_text(response):
     try:
         choice = response["choices"][0]
+        if choice["finish_reason"] == "length":
+            usage = response.get("usage")
+            count = usage.get("completion_tokens") if isinstance(usage, dict) else None
+            if type(count) is not int or count < 0:
+                count = "unknown"
+            raise SuiteError(f"truncated completion (finish_reason=length, completion_tokens={count})")
         text = choice["message"]["content"]
         if choice["finish_reason"] != "stop" or not isinstance(text, str) or not text.strip():
             raise SuiteError("empty, incomplete or non-text completion")
@@ -278,9 +284,12 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
         if (not isinstance(reasoning, str) or not reasoning.strip()
                 or "<think>" in final or "</think>" in final):
             raise SuiteError("reasoning was missing or mixed into the final answer")
-        # Persist the final answer for comparison, not the reasoning transcript.
-        message.pop("reasoning", None)
-        message.pop("reasoning_content", None)
+    # A server can emit reasoning fields even when thinking was not requested.
+    for choice in response.get("choices") or []:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if isinstance(message, dict):
+            message.pop("reasoning", None)
+            message.pop("reasoning_content", None)
     return response
 
 

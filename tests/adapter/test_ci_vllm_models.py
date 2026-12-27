@@ -224,6 +224,26 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 suite.completion_text(response)
         self.assertEqual(suite.completion_text(self.response()), "4")
 
+    def test_truncation_reports_token_count_without_response_text(self):
+        for count, expected in ((2048, "2048"), (None, "unknown"), (True, "unknown"),
+                                (-1, "unknown"), ("private scratch", "unknown")):
+            response = self.response("private scratch", "length")
+            response["usage"] = {"completion_tokens": count}
+            with self.subTest(count=count), patch.object(suite, "http_json", return_value=response):
+                with self.assertRaises(suite.SuiteError) as caught:
+                    suite.chat("base", "model", "prompt", thinking=True, max_tokens=2048)
+                self.assertIn("finish_reason=length, completion_tokens=" + expected, str(caught.exception))
+                self.assertNotIn("private scratch", str(caught.exception))
+
+    def test_unrequested_reasoning_is_not_saved(self):
+        response = self.response()
+        response["choices"][0]["message"]["reasoning"] = "private scratch"
+        response["choices"].append({"message": {"reasoning_content": "private scratch"}})
+        with patch.object(suite, "http_json", return_value=response):
+            result = suite.chat("base", "test", "sum")
+        self.assertEqual(suite.completion_text(result), "4")
+        self.assertNotIn("private scratch", json.dumps(result))
+
     def test_arithmetic_rejects_equations_explanations_and_truncation(self):
         for text in ("4", "4.", "4!"):
             self.assertTrue(suite.arithmetic_answer_ok(self.response(text)))
@@ -895,6 +915,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual(result["verdict"], expected, result)
                 saved = json.loads((root/"out/result.json").read_text())
                 self.assertEqual(saved, result)
+                if mode == "truncated":
+                    self.assertIn("finish_reason=length", saved["error"])
                 if mode == "thinking":
                     self.assertEqual(saved["chat_options"], {"thinking": True, "max_tokens": 2048})
                     self.assertNotIn("private scratch", json.dumps(saved))
