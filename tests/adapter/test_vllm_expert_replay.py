@@ -16,8 +16,8 @@ import torch
 def test_core_expert_replay():
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("requires HCU")
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx938":
-        pytest.skip("only gfx938 has been qualified")
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in ("gfx936", "gfx938"):
+        pytest.skip("synthetic expert Graph replay requires gfx936 or gfx938")
     if importlib.metadata.version("vllm").split("+")[0] != "0.36.0":
         pytest.skip("the expert ABI is pinned to vLLM 0.36.0")
     env = dict(

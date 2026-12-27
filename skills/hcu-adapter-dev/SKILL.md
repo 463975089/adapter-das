@@ -358,6 +358,10 @@ Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再
 
 ### 复核 L1 和 L1.5
 
+- 跨机恢复环境时按目标机实际安装的包重建依赖链接。用 `find "$VENDOR" -xtype l` 核对失效链接，尤其是 Mooncake 和 DeepEP 的普通版与 SHCA 版。失效的 dist-info 链接仍可能被 Python 当作已安装的发行包。保留目标机的原始安装，在独立环境修正链接后重新跑完整分片。
+- LightOp C4 仅在 gfx938 跑四组数值与 Graph。其余四种已知架构用实际设备验证原生入口拒绝调用。报告须分列拒绝、数值、回放结果，不能将全跳过视为通过。
+- gfx936 和 gfx938 的 L1 均运行 `test_vllm_expert_replay.py`。使用合成张量检查 vLLM 0.36 的标准及 batched 专家、FP16 与 BF16 工作区和变输入回放。该项只验证算子，FP8 模型仍限 gfx938。
+
 - vLLM 0.36 的 `ci/vllm_host_lane.sh` 自动补两组原生契约。GLM 从安装包推导
   `VLLM_TARGET_ROOT`（含 `vllm/` 的目录），也可显式指定对应的 Core 源码根目录。
   它补跑 CPU 任务缺少上游源码时无法验证的 4 项。配置通过不能证明实际模型选择了该后端。

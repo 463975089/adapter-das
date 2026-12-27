@@ -138,6 +138,10 @@ xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可�
 发现额外入口时根据报错切换环境，保留带 Plugin 的集成环境。修改 `VLLM_PLUGINS`
 无法清除已安装入口。清单查询和 `--summary` 不依赖这项预检。
 
+LightOp C4 在 gfx938 上执行四组 FP8 数值、输出所有权和 Graph 回放验证。
+gfx928、gfx92a、gfx936 和 gfx946 以合法的张量描述验证原生入口确实拒绝未适配卡型，
+不运行 FP8 模型。拒绝验证单列，不能计作数值或 Graph 验收。未知卡型直接报错。
+
 ## L1.5
 
 `tests/manifests/vllm_l15_v036.json` 绑定官方 v0.36.0 commit `770a0d5eab903ce8c34f7fd24334cb190dabae94`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
@@ -181,7 +185,7 @@ HIP_VISIBLE_DEVICES=0 python -m tools.vllm_upstream_gate \
 
 `tests/kernels/test_vllm_grouped_fp8.py` 覆盖有符号输入、非连续 scale、
 空专家及空批次回放，对照 FP32 反量化并检查 padding 未写入。
-`tests/adapter/test_vllm_expert_replay.py` 在 gfx938 和 vLLM 0.33.0 下
+`tests/adapter/test_vllm_expert_replay.py` 在 gfx936 和 gfx938 上使用 vLLM 0.36.0，
 用独立子进程启用 Adapter 与 DeepGEMM 桥，执行真实 Core 的标准及
 batched 专家。每种工作区精度检查三种组合、每组连续三轮变输入回放。
 需要 DTK deepgemm，使用合成权重，不验证模型精度或通信。
