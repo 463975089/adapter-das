@@ -196,6 +196,13 @@ class OwnedServer:
             # installed entry points exactly as a clean CLI invocation would.
             self.env.pop("HCU_ADAPTER_HOST", None)
             self.env.pop("VLLM_PLUGINS", None)
+            if "--worker-extension-cls" in command:
+                idx = command.index("--worker-extension-cls") + 1
+                if list(command[idx:idx + 1]) == ["tools.vllm_graph_worker.GraphDispatchWorker"]:
+                    # A standalone CLI subprocess does not inherit python -m's sys.path.
+                    root = str(Path(__file__).resolve().parents[1])
+                    paths = self.env.get("PYTHONPATH", "").split(os.pathsep)
+                    self.env["PYTHONPATH"] = os.pathsep.join([root, *(p for p in paths if p and p != root)])
         self.process = None
         self.log = None
 

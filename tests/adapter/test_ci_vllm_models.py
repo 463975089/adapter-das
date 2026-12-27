@@ -359,6 +359,23 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(commands[0][commands[0].index("--tool-call-parser") + 1], "qwen3_coder")
         self.assertNotIn("--presence-penalty", commands[0])
 
+    def test_pp_mtp_standalone_rust_worker_can_import_probe(self):
+        observer = ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
+        root = str(Path(suite.__file__).resolve().parents[1])
+        for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
+            command = ["vllm", "serve", "checkpoint", *extension]
+            for original in ("", "vendor", os.pathsep.join([root, "vendor"])):
+                server = suite.OwnedServer(command, "unused", {"PYTHONPATH": original})
+                paths = server.env["PYTHONPATH"].split(os.pathsep)
+                if extension == observer:
+                    self.assertEqual(paths[0], root)
+                    self.assertEqual(paths.count(root), 1)
+                    self.assertNotIn("", paths)
+                    if original:
+                        self.assertIn("vendor", paths)
+                else:
+                    self.assertEqual(server.env["PYTHONPATH"], original)
+
     def test_pp_mtp_graph_observer_only_on_measured_rust_run(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))
         for case in cases:

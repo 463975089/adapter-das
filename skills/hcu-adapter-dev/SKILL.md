@@ -59,6 +59,8 @@ Mooncake Store 的两引擎内存回读、双节点 RDMA KV 传输、SSD 卸载�
 要求同权重、同设备的 eager 与默认图两次独立启动。默认图窗口中 FULL 和
 PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorker 并检查
 `source=worker_dispatch`，Python 使用 API 统计表。两种来源禁止混计，eager 不注入观测器。
+独立执行 `python -m tools.vllm_model_suite` 时同样检查 Rust worker 能加载观测器。
+测试器仅为带此扩展的子进程补充模块路径。日常服务无需设置 PYTHONPATH。
 仅当挂载位置不同于 L2 默认值时设置 Actions
 变量 `HCU_VLLM_MODEL_ROOT`。不要为普通 PR 标签自动申请四卡资源。
 
