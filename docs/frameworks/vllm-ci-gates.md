@@ -17,7 +17,11 @@ Adapter 仅在同步 PP、多级流水线、普通生成、未指定调度器且
 结果返回的步数，其他请求仍可进入流水线。保留 Core 的更晚截止步。
 
 在装好配套 wheel 的 Adapter 根目录，用两张空闲 HCU 运行以下命令。
-每次使用新输出目录。第二条真实模型命令使用 gfx938 的 E4M3 KV 配置。
+每次使用新输出目录。通用清单用 `"kv_cache_dtype": "fp8"`，运行器先按本轮
+设备掩码核对每个 rank，再按 Adapter 的 `FP8_KV_DTYPE` 生成明确的服务参数。
+gfx928 和 gfx936 用 E5M2，gfx92a、gfx938 和 gfx946 用 E4M3。查看 result.json
+中的 architectures、requested_kv_cache_dtype、kv_cache_dtype 和实际命令。
+专用格式用例保持原格式，分配卡型不兼容时在启动前失败。FP8 权重仍限 gfx938。
 
 ```bash
 python -m tools.vllm_pp_relay --pp 2 --out results/pp-check/relay.json

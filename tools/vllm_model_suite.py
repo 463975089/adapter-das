@@ -703,9 +703,7 @@ def has_fp8_weights(path, *, expected=None):
     return fp8
 
 
-def check_placement(path, env, workers, *, expected=None):
-    if not has_fp8_weights(path, expected=expected):
-        return False
+def _device_arches(env):
     # Match the serving process's device remapping and check every rank.
     probe = subprocess.run(
         [sys.executable, "-c",
@@ -714,8 +712,36 @@ def check_placement(path, env, workers, *, expected=None):
         env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
     )
     if probe.returncode or not probe.stdout.strip():
-        raise SuiteError(f"cannot verify FP8 weight placement: {probe.stderr[-500:]}")
+        raise SuiteError(f"cannot verify HCU placement: {probe.stderr[-500:]}")
     arches = json.loads(probe.stdout.splitlines()[-1])
+    if not isinstance(arches, list) or not all(isinstance(arch, str) for arch in arches):
+        raise SuiteError("invalid HCU device report")
+    return arches
+
+
+def resolve_fp8_kv(case, arches, workers):
+    """Resolve generic FP8 before building the CLI and checking the engine log."""
+    try:
+        from hcu_adapter.bridges.vllm_capabilities import FP8_KV_DTYPE
+    except ImportError as exc:
+        raise SuiteError("install the paired HCU Adapter to resolve FP8 KV") from exc
+
+    if len(arches) != workers or len(set(arches)) != 1 or arches[0] not in FP8_KV_DTYPE:
+        raise SuiteError(f"expected {workers} matching HCU devices for FP8 KV, found {arches}")
+    dtype = FP8_KV_DTYPE[arches[0]]
+    requested = case["kv_cache_dtype"]
+    if requested not in ("fp8", dtype):
+        raise SuiteError(f"{arches[0]} requires {dtype} KV, requested {requested}")
+    if dtype == "fp8_e5m2" and case.get("attention_backend") == "FLASHMLA_SPARSE":
+        raise SuiteError("packed sparse MLA does not encode E5M2")
+    return dict(case, kv_cache_dtype=dtype)
+
+
+def check_placement(path, env, workers, *, expected=None, arches=None):
+    if not has_fp8_weights(path, expected=expected):
+        return False
+    if arches is None:
+        arches = _device_arches(env)
     if arches != ["gfx938"] * workers:
         raise SuiteError(f"FP8 weights require gfx938 on all {workers} ranks, found {arches}")
     return True
@@ -738,6 +764,15 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         port = free_port() if port is None else port
         require_free_port(port)
         name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
+        visibility = ",".join(map(str, devices[:workers]))
+        env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
+               "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
+        arches = None
+        if case.get("kv_cache_dtype") in ("fp8", "fp8_e4m3", "fp8_e5m2"):
+            arches = _device_arches(env)
+            result.update(architectures=arches, requested_kv_cache_dtype=case["kv_cache_dtype"])
+            case = resolve_fp8_kv(case, arches, workers)
+            result["kv_cache_dtype"] = case["kv_cache_dtype"]
         command = _command_builder(case, path, port, name)
         if list(command[:2]) == ["vllm", "serve"]:
             result["executable"] = serve_entrypoint()
@@ -745,12 +780,9 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         result.update(tp=case["tp"], enable_expert_parallel=case.get("enable_expert_parallel", False))
         result.update(command=command, model_path=str(path), devices=devices[:workers], served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
-        visibility = ",".join(map(str, devices[:workers]))
-        env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
-               "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
         if list(command[:2]) == ["vllm", "serve"]:
             expected = case.get("expected_weight_format")
-            result["fp8_weights"] = check_placement(path, env, workers, expected=expected)
+            result["fp8_weights"] = check_placement(path, env, workers, expected=expected, arches=arches)
             if expected:
                 result["weight_format"] = expected
         if "rust" in case:
@@ -938,7 +970,7 @@ def load_models(path):
             ("linear_backend", ("auto", "boltops")),
             ("reasoning_parser", ("glm45", "glm47", "qwen3", "deepseek_r1")),
             ("weight_loading", WEIGHT_LOADING),
-            ("kv_cache_dtype", ("auto", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla")),
+            ("kv_cache_dtype", ("auto", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla")),
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")

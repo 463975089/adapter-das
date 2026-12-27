@@ -564,6 +564,38 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 suite.check_mtp(*args, before=before)
             self.assertEqual(wait.call_count, 2)
 
+    def test_general_fp8_cases_select_by_assigned_architecture(self):
+        cases = [case for name in ("vllm_hcu_v036.json", "vllm_frontends_v036.json")
+                 for case in suite.load_models(suite.DEFAULT_MANIFEST.with_name(name))
+                 if case.get("kv_cache_dtype")]
+        self.assertEqual({c["id"] for c in cases},
+                         {"q3-extensible-numa", "pp2-mtp3", "q3-17b-frontend"})
+        for case in cases:
+            n = suite.worker_count(case)
+            for arch in ("gfx928", "gfx936", "gfx92a", "gfx938", "gfx946"):
+                kv = "fp8_e5m2" if arch in ("gfx928", "gfx936") else "fp8_e4m3"
+                chosen = suite.resolve_fp8_kv(case, [arch] * n, n)
+                cmd = suite.server_argv(chosen, "local", 8000, "test")
+                self.assertEqual(cmd[cmd.index("--kv-cache-dtype") + 1], kv)
+                self.assertEqual(case["kv_cache_dtype"], "fp8")
+
+    def test_fp8_kv_placement_rejects_incompatible_requests_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "OwnedServer") as server, \
+                patch.object(suite.subprocess, "run") as probe:
+            root = Path(tmp)
+            (root / "config.json").write_text('{"dtype":"bfloat16"}')
+            case = {"id": "glm", "path": ".", "tp": 2, "kv_cache_dtype": "fp8_e4m3"}
+            for devices in (["gfx936"] * 2, ["gfx936", "gfx938"], ["gfx938"], ["gfx999"] * 2):
+                probe.return_value = subprocess.CompletedProcess([], 0, json.dumps(devices))
+                result = suite.run_case(case, root, root / "out", devices=[2, 3])
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertIn("KV", result["error"])
+                self.assertEqual(probe.call_args.kwargs["env"]["HIP_VISIBLE_DEVICES"], "2,3")
+            server.assert_not_called()
+        with self.assertRaisesRegex(suite.SuiteError, "packed sparse MLA"):
+            suite.resolve_fp8_kv(dict(case, kv_cache_dtype="fp8", attention_backend="FLASHMLA_SPARSE"),
+                                 ["gfx936"] * 2, 2)
+
     def test_fp8_weights_require_gfx938_before_serve(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "OwnedServer") as server, \
                 patch.object(suite, "serve_entrypoint", return_value="vllm"), patch.object(suite.subprocess, "run") as probe:

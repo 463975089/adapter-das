@@ -128,7 +128,16 @@ PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorke
 核对，必须同时查本次服务的 Mooncake 成功次数、外部 KV 命中和错误计数。
 
 用安装 PyYAML 的解释器执行 `python -m tools.vllm_evalscope`，不加 `-S`。
+跨卡型 L2 清单用 `kv_cache_dtype: fp8`，从实际可见设备解析后核对引擎日志。
+gfx928、gfx936 用 E5M2，gfx92a、gfx938、gfx946 用 E4M3。显式格式不匹配
+或多 rank 卡型不一致时启动前失败。FP8 权重仍限 gfx938，单独检查 fp8_ds_mla。
+报告同时写出模型、卡型、权重精度、实际 KV 格式和是否经过启动。
 双机正式窗口与短探针分开。按 `graphs.batches` 区分实际和补齐 token 数。
+使用配套 Plugin 时，DeepSeek V4.1 Flash 生产端先测
+`vllm serve "$MODEL" -pcp 8 --enable-expert-parallel --enable-layer-split --enforce-eager`，
+另加传输和推测参数。P、D 都不预设 `VLLM_HCU_DSV41_PCP_ATTENTION` 或
+`HCU_VLLM_PCP_IMPL`。仅在显式回退或旧包对照时指定。普通 PCP 和 D 端不加
+`--enable-layer-split`。测试总控关闭和显式 stock 时，分层缓存配置必须拒绝启动。
 每个进程单独保存日志。Core 只统计同一 API 进程的模式声明和对应的连续调度表，
 不能拼接 P 和 D 的日志，也不能把后续其他表格的同形行计入。对照修改前的单机
 双图、双机单图和后端降级日志，分别核对调度次数及判定。Rust 走独立的 worker 记录。
