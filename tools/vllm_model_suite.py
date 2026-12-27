@@ -437,6 +437,35 @@ def auto_fit_evidence(models, name, log):
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
 
 
+def _core_graph_rows(log):
+    """Only accept contiguous stats rows from a single API server."""
+    server = re.compile(r"\(APIServer(?:_\d+)? pid=(\d+)\)")
+    marker = "**CUDAGraph Stats:**"
+    pending = active = False
+    sources = set()
+    rows = []
+    for line in log.splitlines():
+        pid = server.search(line)
+        source = pid.group(1) if pid else None
+        if "- Mode: " in line:
+            sources.add(source)
+            pending, active = True, False
+        elif marker in line:
+            sources.add(source)
+            active, pending = pending, False
+        elif active:
+            # Core prefixes every line, including blank lines, with its logger.
+            body = line.rsplit("] ", 1)[-1].strip()
+            if body.startswith("|") and source in sources:
+                rows.append(body)
+            elif body:
+                active = False
+        if len(sources) > 1:
+            # Never combine a prefill table with another server's decode.
+            return []
+    return rows
+
+
 def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
     capture = "Graph capturing finished in "
@@ -464,7 +493,8 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     rows = re.findall(
         r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(-?\d+)\s*\|\s*"
         r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|",
-        log.partition("**CUDAGraph Stats:**")[2],
+        log.partition("**CUDAGraph Stats:**")[2] if worker_tables
+        else "\n".join(_core_graph_rows(log)),
     )
     batches = Counter()
     for actual, padded, padding, mode, count in rows:

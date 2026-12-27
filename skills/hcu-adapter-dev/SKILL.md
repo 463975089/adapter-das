@@ -129,6 +129,9 @@ PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorke
 
 用安装 PyYAML 的解释器执行 `python -m tools.vllm_evalscope`，不加 `-S`。
 双机正式窗口与短探针分开。按 `graphs.batches` 区分实际和补齐 token 数。
+每个进程单独保存日志。Core 只统计同一 API 进程的模式声明和对应的连续调度表，
+不能拼接 P 和 D 的日志，也不能把后续其他表格的同形行计入。对照修改前的单机
+双图、双机单图和后端降级日志，分别核对调度次数及判定。Rust 走独立的 worker 记录。
 即使只看到 DSpark5 的 6 token FULL 解码，也不能用直连预填充补齐评测窗口。
 两端退出后检查进程、显存和 nanobind 告警，退出码为零时也要保留告警来源。
 

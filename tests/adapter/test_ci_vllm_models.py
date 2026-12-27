@@ -726,6 +726,20 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
 
+    def test_graph_window_keeps_rows_with_their_server_and_table(self):
+        start = "Graph capturing finished in 2 secs\n"
+        prefix = "(APIServer pid=42) INFO 12-27 16:12:35 [cuda_graph.py:122] "
+        header = prefix + "- Mode: FULL_AND_PIECEWISE\r\n" + prefix + "**CUDAGraph Stats:**\r\n"
+        full = prefix + "| 6 | 6 | 0 | FULL | 23 |\r\n"
+        pw = prefix + "| 28 | 32 | 4 | PIECEWISE | 1 |\r\n"
+        window = start + header + prefix + "\r\n" + prefix + "| Unpadded Tokens |\r\n" + full
+        self.assertEqual(suite.graph_evidence(window + pw, previous_log=start)["verdict"], "PASS")
+        for tail in ("other statistics\n" + pw, pw.replace("pid=42", "pid=43"),
+                     header.replace("pid=42", "pid=43") + pw.replace("pid=42", "pid=43"),
+                     "**CUDAGraph Stats:**\n" + pw, pw.removeprefix(prefix)):
+            with self.subTest(tail=tail):
+                self.assertEqual(suite.graph_evidence(window + tail, previous_log=start)["verdict"], "FAIL")
+
     def test_graph_window_preserves_worker_backend_decision(self):
         warning = ("CUDAGraphMode.FULL_AND_PIECEWISE is not supported with Step5CSABackend "
                    "backend (support: AttentionCGSupport.NEVER); setting cudagraph_mode="
