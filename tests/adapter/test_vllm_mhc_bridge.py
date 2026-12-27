@@ -1019,6 +1019,35 @@ def test_gfx936_torch_post_uses_native_residual():
     assert op.forward_hip(*args) == args
 
 
+@pytest.mark.parametrize("tilelang_version,expected", [
+    ("0.1.15+dtk2610.torch2130.2612251929.gef9249", "aiter"),
+    ("0.1.15+dtk2610.torch2130", "aiter"),
+    ("0.1.15+dtk2604.torch2130", "stock"),
+    ("0.1.15", "stock"),
+    ("0.1.16+dtk2610.torch2130", "stock"),
+    (None, "stock"),
+])
+def test_v036_gfx938_delayed_mhc_tilelang_compatibility(monkeypatch, tilelang_version, expected):
+    _clean_mode_environment(monkeypatch)
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx938", "test"))
+    monkeypatch.setattr(host, "_installed_vllm_version", lambda: "0.36.0+dtk2610.torch2130")
+
+    def version(package):
+        assert package == "tilelang"
+        if tilelang_version is None:
+            raise module.metadata.PackageNotFoundError(package)
+        return tilelang_version
+
+    monkeypatch.setattr(module.metadata, "version", version)
+    assert module.selected_mode() == expected
+    for explicit in ("stock", "torch", "aiter"):
+        monkeypatch.setenv("HCU_VLLM_MHC_IMPL", explicit)
+        assert module.selected_mode() == explicit
+    monkeypatch.delenv("HCU_VLLM_MHC_IMPL")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_mhc")
+    assert module.selected_mode() == "stock"
+
+
 @pytest.mark.parametrize("arch,expected", [
     ("gfx936", "torch"), ("gfx938", "stock"), ("gfx928", "stock"),
     ("gfx92a", "stock"), ("gfx946", "stock"),
@@ -1027,6 +1056,7 @@ def test_v036_mhc_default_respects_target(monkeypatch, arch, expected):
     _clean_mode_environment(monkeypatch)
     monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "test"))
     monkeypatch.setattr(host, "_installed_vllm_version", lambda: "0.36.0+dtk2610")
+    monkeypatch.setattr(module.metadata, "version", lambda package: "0.1.16")
     assert module.selected_mode() == expected
     monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_mhc")
     assert module.selected_mode() == "stock"

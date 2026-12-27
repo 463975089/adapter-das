@@ -62,6 +62,16 @@ class _Publication:
     mega_requires_pcp: bool = False
 
 
+def _needs_delayed_mhc_workaround() -> bool:
+    """DTK 26.10 TileLang 0.1.15 rejects the delayed pre kernel's barrier."""
+    try:
+        version = Version(metadata.version("tilelang"))
+    except (metadata.PackageNotFoundError, ValueError):
+        return False
+    return (version.public == "0.1.15"
+            and (version.local or "").split(".", 1)[0] == "dtk2610")
+
+
 def selected_mode() -> str:
     if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return 'stock'
@@ -81,9 +91,14 @@ def selected_mode() -> str:
         version = Version(_installed_vllm_version() or '0')
         # v0.36 uses TileLang for mHC pre/fused when AITER cannot handle
         # the signature. Its packed BF16 conversion cannot compile on gfx936.
-        # Keep the native choice on architectures that support that opcode.
         if not version.epoch and version.release[:2] == (0, 36):
-            return 'torch' if detected.architecture == 'gfx936' else 'stock'
+            if detected.architecture == 'gfx936':
+                return 'torch'
+            # gfx938 supports the conversion, but this compiler rejects the
+            # non-uniform barrier in mhc_pre_delayed_tilelang during warmup.
+            if detected.architecture == 'gfx938' and _needs_delayed_mhc_workaround():
+                return 'aiter'
+            return 'stock'
         if version.epoch or version.release[:2] != (0, 33):
             return 'stock'
     return value

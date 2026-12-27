@@ -246,6 +246,12 @@ PD 分离和 KV 卸载的首选 CI 为 `vllm-mooncake`。用配套 wheel 及固�
 共享盘迟挂载时，宿主机和容器可能看到不同目录。先核实容器内实际文件和卡的使用者，
 启动期间有其他任务抢先占卡时撤下自己冲突的一端，待可用再启动。
 
+gfx938 + vLLM 0.36 + TileLang 0.1.15 的 DTK 26.10 构建上，Core 的
+`mhc_pre_delayed_tilelang` 在 P、D 两端都可能触发 ThreadSync。用缺省启动命令实测
+Adapter 现有 AITER 路径，验证双端实际预热、图分派、权重与 EvalScope 结果。
+升级 TileLang 后优先复验官方实现。显式 `stock`、`torch`、`aiter` 和总控优先级
+保持不变。禁止捕获任意编译错误后静默改路。
+
 gfx936 上复测 v0.36 的 mHC 时先不传 `HCU_VLLM_MHC_IMPL`。检查实际构造的
 `MHCPreDelayedOp` 的 HIP 分发，覆盖首层广播、后续层传递的 pre_mix、残差和
 归一化。即使已注册 Pre、Post 与 Head，延迟入口仍可能进入 TileLang 并在
