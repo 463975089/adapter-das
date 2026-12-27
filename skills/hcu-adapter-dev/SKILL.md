@@ -32,6 +32,20 @@ logits 类型，服务参数回显只能证明请求过该设置。
 核对引擎生效配置和实际 PIECEWISE 输入行数、补齐行数。该对照不修改解码捕获，
 也不将某道题的长度写入日常服务默认值。
 
+测量 W8A8 的算子影响时，每个前端先跑默认组，再把以下参数单独或一起加到
+`tools.vllm_model_suite --compare-graphs --probe-logprobs`。eager 和图组使用相同设置。
+诊断写入独立的 `diag-*` 子目录。核对引擎日志里的 IR 优先级与自定义算子列表。
+确认实际执行的内核还需设备跟踪，不能根据配置或短文本相同就修改全局默认值。
+
+```bash
+--kernel-config '{"ir_op_priority":{"rms_norm":["vllm_c"],"fused_add_rms_norm":["vllm_c"]}}'
+--compilation-config '{"custom_ops":["+silu_and_mul"]}'
+```
+
+当 Core 明确记录 PCP 与完整图不兼容时，核对实际 PCP 参数和同一服务的
+`graphs.pcp_restriction`。Python 和 Rust 均用原始调度表独立核对 PIECEWISE。
+此字段通过时双图 G5 仍失败。Hy4.1 Flash 的 DFly7 仍需实际调度两种图。
+
 五架构 FP8 KV 单卡手动任务使用 `vllm-kv-gfx928`、`vllm-kv-gfx92a`、
 `vllm-kv-gfx936`、`vllm-kv-gfx938` 和 `vllm-kv-gfx946`。仓库变量
 `HCU_VLLM_KV_RUNNERS` 可将完整任务名映射到已配置的单卡 runner 标签。
@@ -210,6 +224,25 @@ CPU 隔离规则指定 `--device` 与新的空 `--out` 目录。先只加
 例如 gfx936 的 Qwen3.6 MTP3 对 8,033 token 的输入可复用 7 个 1,088 token
 页，仍传输 416 token。混合注意力的发送字节降幅不能由 token 数直接推算。
 固定每题传输数只适用于无缓存命中且分片组数稳定的独立评测窗口。
+
+双机 8+8 的 PCP8/DP8、EP8、DSpark5 回归使用 `vllm-pd-evidence.yml`。
+P 端按层划分、eager、DeepEP 高吞吐，D 端 DeepEP 低延时，两端使用 DeepGEMM。
+先结束直连、代理和工具探针，再采集同一窗口的 32 条 EvalScope、两端 RDMA、
+图调度及每个解码引擎的外部 KV 与投机计数。每端记录宿主机标识摘要、实卡数量、
+部署版本和权重校验，PD 报告用 SHA256 绑定 EvalScope 原文件。将一对
+`*-PD*.json` 和 `EvalScope-*.json` 放入同仓运行产物 `vllm-mooncake-pd` 的根目录。
+手动或复用工作流时独立传入 run_id、arch、adapter_sha、plugin_sha、
+core_version、tools_sha。部署与采集工具的提交号分别填完整 40 位。
+
+```bash
+python -m ci.vllm_pd_report "$PD" "$EVAL" --arch "$ARCH" \
+  --adapter "$RUNTIME_ADAPTER" --plugin "$RUNTIME_PLUGIN" \
+  --core "$VLLM_VERSION" --adapter-tools "$TOOLS_COMMIT"
+```
+
+默认要求评测窗口同时调度 FULL 和 PIECEWISE。仅受控组加 `--capture-tokens 12`。
+有明确后端限制才独立跑 `--expected-graph-mode PIECEWISE`，不能代替双图组。
+历史报告仅可本地加 `--historical` 核查，退出码 2，不能计入本次通过数。
 
 工具调用分开验收冷缓存、复用前缀、auto、required 和具名选择。探针用
 `--host` 直连 P，用每条请求独立的 `--cache-salt` 排除缓存命中。

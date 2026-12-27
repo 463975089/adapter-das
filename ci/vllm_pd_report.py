@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check a paired PCP8/DP8 Mooncake DSpark5 run offline.
+
+python -m ci.vllm_pd_report PD.json EvalScope.json --arch gfx938 \
+  --adapter "$RUNTIME_ADAPTER" --plugin "$RUNTIME_PLUGIN" --core "$VLLM_VERSION"
+
+Pin the deployed commits independently of the checkout running this validator.
+Use --adapter-tools for a separate tools revision and --capture-tokens N only
+for the controlled arm. --historical checks legacy reports without qualifying CI.
+"""
+
+import argparse
+import ast
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+
+from tools import vllm_mooncake_probe as probe
+from tools.vllm_evalscope import TASKS
+from tools.vllm_pd_checkpoint import compare
+
+
+RANKS = set(map(str, range(8)))
+SIDES = ("prefill", "decode")
+WIDTH = 5
+
+
+def _require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _integer(value, minimum=0):
+    _require(type(value) is int and value >= minimum, f"expected integer >= {minimum}")
+    return value
+
+
+def _json(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        _require(len(obj) == len(pairs), "duplicate JSON field")
+        return obj
+
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def _identity(pd, args, digest):
+    _require(pd["architecture"] == args.arch, "wrong architecture")
+    runtime = pd["runtime"]
+    tools = args.adapter_tools or args.adapter
+    pattern = r"[0-9a-f]{7,40}" if args.historical else r"[0-9a-f]{40}"
+    for label, observed, expected in (
+        ("adapter", runtime["adapter"], args.adapter),
+        ("plugin", runtime["plugin"], args.plugin),
+        ("adapter_tools", pd["adapter_tools"], tools),
+    ):
+        _require(re.fullmatch(pattern, expected) and observed == expected, f"{label} revision mismatch")
+    _require(runtime["core"] == args.core and args.core.split("+")[0] == "0.36.0", "Core mismatch")
+    _require(pd["humaneval_file"] == args.evalscope.name, "EvalScope filename mismatch")
+    if not args.historical or "humaneval_sha256" in pd:
+        _require(pd["humaneval_sha256"] == digest, "EvalScope digest mismatch")
+    nodes = [pd[side] for side in SIDES]
+    if not args.historical or any("node_id" in node for node in nodes):
+        ids = {node["node_id"] for node in nodes}
+        _require(len(ids) == 2 and all(re.fullmatch(r"[0-9a-f]{64}", n) for n in ids),
+                 "expected distinct host identifiers")
+    for node in nodes:
+        if not args.historical or "device_count" in node:
+            _require(_integer(node["device_count"]) == 8, "expected eight devices per node")
+        if not args.historical or "runtime" in node:
+            _require(node["runtime"] == runtime, "mixed node runtime")
+    scans = [node.get("current_scan", node.get("ready")) for node in nodes]
+    compare(*scans)
+    if any("prior_full_scan" in node for node in nodes):
+        prior = [node["prior_full_scan"] for node in nodes]
+        compare(*prior)
+        _require(prior[0]["mode"] == "full", "missing full checkpoint scan")
+        for scan, full in zip(scans, prior):
+            _require(all(full[k] == v for k, v in scan.items() if k != "mode"),
+                     "current checkpoint differs from full scan")
+    elif scans[0]["mode"] != "full":
+        left, right = (node["shards_hash"] for node in nodes)
+        _require(left == right and re.fullmatch(r"[0-9a-f]{64}", left), "shard digest mismatch")
+
+
+def _launch(node, side, model, served, hca, capture):
+    # Read the actual invocation. Never execute saved commands or expand shell variables.
+    cmd = node["command"]
+    argv = shlex.split(cmd) if isinstance(cmd, str) else cmd
+    i = argv.index("vllm")
+    _require(argv[i + 1] == "serve" and (argv[i + 2] == "$MODEL"
+             or Path(argv[i + 2]).name == model), f"{side} checkpoint mismatch")
+    tokens = []
+    flags = {"--enforce-eager", "--enable-expert-parallel", "--enable-layer-split", "--cudagraph-metrics"}
+    for token in argv[i + 3:]:
+        if not token.startswith("-"):
+            tokens.append(token)
+            continue
+        name, sep, value = token.partition("=")
+        name = name.replace("_", "-")
+        if name in flags:
+            _require(not sep and name not in tokens, f"invalid {name} flag")
+        _require(not name.startswith("--no-") or "--" + name[5:] not in flags,
+                 f"contradictory flag {name}")
+        _require(not name.startswith(("-cc.", "--compilation-config.", "--kv-transfer-config.",
+                                      "-sc.", "--speculative-config.", "--max-cudagraph-",
+                                      "--optimization-level", "-O"))
+                 and ("cudagraph" not in name or name == "--cudagraph-metrics"),
+                 "unaccounted configuration override")
+        tokens.append(name)
+        if sep:
+            tokens.append(value)
+
+    def option(*names, default=None):
+        indices = [j for j, t in enumerate(tokens) if t in names]
+        _require(len(indices) <= 1, f"duplicate {names[0]}")
+        return tokens[indices[0] + 1] if indices else default
+
+    producer = side == "prefill"
+    _require(option("--served-model-name") == served and "--enable-expert-parallel" in tokens,
+             f"{side} served model or EP mismatch")
+    expected_a2a = "deepep_high_throughput" if producer else "deepep_low_latency"
+    _require(option("--all2all-backend") == expected_a2a
+             and option("--moe-backend") == "deep_gemm", f"wrong {side} EP or MoE backend")
+    for axis, name in (("pcp", "prefill-context"), ("dp", "data"), ("tp", "tensor"),
+                       ("pp", "pipeline"), ("dcp", "decode-context")):
+        expected = "8" if axis == ("pcp" if producer else "dp") else "1"
+        _require(option(f"-{axis}", f"--{name}-parallel-size", default="1") == expected,
+                 f"wrong {side} {axis} size")
+    _require(("--enforce-eager" in tokens) == producer, "unexpected graph policy")
+    _require(("--enable-layer-split" in tokens) == producer, "unexpected layer split policy")
+    if not producer:
+        _require("--cudagraph-metrics" in tokens, "missing decode graph metrics")
+    spec = _json(option("--speculative-config", "-sc"))
+    _require(spec["method"] == "dspark" and _integer(spec["num_speculative_tokens"]) == WIDTH,
+             f"wrong {side} speculative config")
+    kv = _json(option("--kv-transfer-config"))
+    extra = kv["kv_connector_extra_config"]
+    _require(kv["kv_connector"] == "HcuLayerSplitMooncakeConnector"
+             and kv["kv_connector_module_path"] == "hcu_vllm_das.mooncake_layer_split"
+             and kv["kv_role"] == ("kv_producer" if producer else "kv_consumer")
+             and extra["hcu_dspark_context"] is True and extra["device_name"] == hca,
+             f"{side} connector mismatch")
+    cc = option("-cc", "--compilation-config")
+    if producer or capture is None:
+        _require(cc is None, "capture override in default arm")
+    else:
+        config = _json(cc)
+        _require(set(config) == {"max_decode_cudagraph_capture_tokens"}
+                 and _integer(config["max_decode_cudagraph_capture_tokens"], 1) == capture,
+                 "capture override mismatch")
+
+
+def _topology(pd, served, args):
+    topology = pd["topology"]
+    _require(topology["prefill"] == "PCP8 EP8 DSpark5 eager"
+             and topology["decode"] == f"DP8 EP8 DSpark5 {args.expected_graph_mode}"
+             and topology["connector"] == "HcuLayerSplitMooncakeConnector"
+             and topology["transport"] == "Mooncake RDMA", "unexpected P/D topology")
+    _require(isinstance(topology["hca"], list), "missing HCA list")
+    for side, hca in zip(SIDES, topology["hca"], strict=True):
+        _require(isinstance(hca, str) and hca.strip(), "missing HCA")
+        _launch(pd[side], side, pd["model"], served, hca, args.capture_tokens)
+    # P metrics are aggregated under one engine. Verify the eight actual owners separately.
+    for name in ("source_owners", "swa_owners"):
+        owners = pd["prefill"][name]
+        _require(set(owners) == RANKS, f"missing {name} ranks")
+        layers = []
+        for row in owners.values():
+            values = ast.literal_eval(row) if isinstance(row, str) else row
+            _require(isinstance(values, list), f"invalid {name}")
+            if name == "source_owners":
+                _require(all(type(v) is int and v >= 0 for v in values), "invalid source layer")
+            else:
+                _require(values and all(isinstance(v, str) and v.strip() for v in values),
+                         "missing SWA owner")
+            layers.extend(values)
+        _require(layers and len(set(layers)) == len(layers), f"missing or repeated {name}")
+
+
+def _transfers(window, model, requests):
+    engines = window["engines_checked"]
+    _require(window["model_name"] == model and set(engines) == set(SIDES)
+             and [_integer(engines[side]) for side in SIDES] == [1, 8],
+             "unexpected Mooncake engine set or model")
+    # Reuse the producer's invariants on the recorded deltas. Raw before/after
+    # snapshots, including idle checks, remain the responsibility of vllm_evalscope.
+    before = {side: dict.fromkeys(probe.TRANSFER_COUNTERS, 0) for side in SIDES}
+    for side in SIDES:
+        for name in probe.TRANSFER_COUNTERS:
+            _integer(window[side][name])
+    totals = probe.transfer_deltas(before, window)
+    _require(totals["prefill"][probe.TRANSFERS] == requests * 8, "wrong producer transfer count")
+    for key, side, counter in (("rdma", "decode", "port_rcv_data"),
+                               ("rdma_tx", "prefill", "port_xmit_data")):
+        if requests == 1 and key == "rdma_tx":
+            continue
+        port = window[key]
+        _require(port["side"] == side, "RDMA side mismatch")
+        if requests > 1:
+            _require(port["counter"] == counter and port["scope"] == "port-wide", "wrong RDMA counter")
+        probe.rdma_delta_bytes(0, _integer(port["counter_bytes"]), totals)
+    zero = dict.fromkeys(probe.SPEC_COUNTERS, 0)
+    for name in zero:
+        _integer(window["speculative"][name])
+    probe.speculative_deltas(zero, window["speculative"], WIDTH)
+    if requests > 1:
+        rows = window["decode_activity"]
+        _require(set(rows) == RANKS, "incomplete decode activity")
+        for row in rows.values():
+            _integer(row[probe.EXTERNAL], 1)
+            probe.speculative_deltas(zero, row, WIDTH)
+        for name in (probe.EXTERNAL, *probe.SPEC_COUNTERS):
+            total = totals["decode"] if name == probe.EXTERNAL else window["speculative"]
+            _require(sum(_integer(row[name]) for row in rows.values()) == total[name],
+                     f"decode aggregate mismatch: {name}")
+
+
+def _evaluation(ev):
+    n = len(TASKS)
+    _require(_integer(ev["passed"]) == _integer(ev["total"]) == n and all(
+        ev[key] == [] for key in ("truncated", "empty_answers", "repeated_tail")), "HumanEval gate failed")
+    _require(len(ev["results"]) == n and {r["task_id"] for r in ev["results"]} == set(TASKS),
+             "missing or duplicate tasks")
+    for row in ev["results"]:
+        _require(row["passed"] is True and row["stop"] == "stop"
+                 and _integer(row["output_tokens"], 1) > _integer(row["reasoning_tokens"], 1)
+                 and _integer(row["reasoning_chars"], 1), "incomplete HumanEval response")
+    window = ev["chat_window"]
+    _require(window["verdict"] == "PASS" and all(_integer(window[key]) == n
+             for key in ("expected", "requests", "successful_chat")), "wrong evaluation window")
+
+
+def _graphs(graph, mode, capture):
+    counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
+    for row in graph["batches"]:
+        padded = _integer(row["padded"], 1)
+        _require(padded >= _integer(row["tokens"], 1), "invalid graph padding")
+        if capture is not None and row["mode"] == "FULL":
+            _require(padded <= capture, "FULL graph exceeds capture limit")
+        counts[row["mode"]] += _integer(row["count"], 1)
+    _require(graph["captured"] is True and graph["verdict"] == "PASS" and graph["modes"] == [mode]
+             and graph["dispatches"] == counts and counts["PIECEWISE"] > 0
+             and all(type(v) is int for v in graph["dispatches"].values())
+             and all(row["resolved"] == mode for row in graph.get("worker_adjustments", []))
+             and (counts["FULL"] > 0) == (mode == "FULL_AND_PIECEWISE"), "graph evidence mismatch")
+    return counts
+
+
+def validate(args):
+    pd = _json(args.pd.read_bytes())
+    raw = args.evalscope.read_bytes()
+    ev = _json(raw)
+    _identity(pd, args, hashlib.sha256(raw).hexdigest())
+    model = ev["model"]
+    _require(isinstance(model, str) and model.strip(), "missing served model")
+    _topology(pd, model, args)
+    direct = pd["probe"]["probe"]
+    _require(direct["direct_decode_reference"] is True and direct["model"] == model
+             and isinstance(direct["answer"], str) and direct["answer"].strip()
+             and direct["answer"] == direct["reference"], "direct/proxy mismatch")
+    _transfers(direct["deltas"], model, 1)
+    _evaluation(ev)
+    _require(ev["mooncake"] == pd["mooncake"] and ev["graphs"] == pd["graphs"]["isolated_humaneval"],
+             "PD and EvalScope windows differ")
+    _transfers(ev["mooncake"], model, len(TASKS))
+    counts = _graphs(ev["graphs"], args.expected_graph_mode, args.capture_tokens)
+    return dict(verdict="HISTORICAL" if args.historical else "PASS",
+                arm="default" if args.capture_tokens is None else "controlled",
+                capture_tokens=args.capture_tokens, architecture=args.arch, model=model,
+                runtime={k: pd["runtime"][k] for k in ("adapter", "plugin", "core")},
+                adapter_tools=pd["adapter_tools"], dispatches=counts,
+                passed=ev["passed"], transfers=pd["mooncake"]["prefill"][probe.TRANSFERS])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("pd", type=Path)
+    parser.add_argument("evalscope", type=Path)
+    parser.add_argument("--arch", required=True)
+    parser.add_argument("--adapter", required=True)
+    parser.add_argument("--plugin", required=True)
+    parser.add_argument("--core", required=True)
+    parser.add_argument("--adapter-tools")
+    parser.add_argument("--expected-graph-mode", choices=("FULL_AND_PIECEWISE", "PIECEWISE"),
+                        default="FULL_AND_PIECEWISE")
+    parser.add_argument("--capture-tokens", type=int)
+    parser.add_argument("--historical", action="store_true", help="audit older evidence only (exit 2)")
+    args = parser.parse_args(argv)
+    try:
+        report = validate(args)
+    except (AttributeError, IndexError, KeyError, OSError, SyntaxError, TypeError, ValueError) as exc:
+        report = {"verdict": "FAIL", "error": str(exc)}
+    print(json.dumps(report))
+    return {"PASS": 0, "FAIL": 1, "HISTORICAL": 2}[report["verdict"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import Counter
 import hashlib
 import importlib.metadata
@@ -30,6 +31,8 @@ from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_gro
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
 GRAPH_PROMPTS = ("1 + 2 =", "4 + 5 =")
+RMS_KERNEL = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": ["vllm_c"]}}
+SILU_CONFIG = {"custom_ops": ["+silu_and_mul"]}
 DEFAULT_CHAT_MAX_TOKENS = 128
 DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l2_models.json"
 
@@ -133,12 +136,16 @@ def server_argv(case, path, port, model_name):
     if case.get("hf_overrides"):
         # Keep the output projection identical across both launches.
         command.extend(["--hf-overrides", json.dumps(case["hf_overrides"])])
+    if case.get("kernel_config"):
+        command.extend(["--kernel-config", json.dumps(case["kernel_config"])])
+    if case.get("compilation_config") == SILU_CONFIG:
+        command.extend(["--compilation-config", json.dumps(SILU_CONFIG)])
     if case.get("eager"):
         command.append("--enforce-eager")
     elif case.get("verify_graphs"):
         # Let Core resolve graph mode even when isolating the compiler backend.
         command.append("--cudagraph-metrics")
-        if case.get("compilation_config"):
+        if case.get("compilation_config") and case["compilation_config"] != SILU_CONFIG:
             command.extend(["--compilation-config", json.dumps(case["compilation_config"])])
         if case.get("rust"):
             # Rust does not emit the Python API server's periodic graph table.
@@ -308,7 +315,7 @@ PREFILL_SIZES = "prefill_cudagraph_capture_token_sizes"
 
 
 def _graph_diagnostic(config):
-    if config in ({"backend": "eager"}, {"backend": "inductor"}):
+    if config in ({"backend": "eager"}, {"backend": "inductor"}, SILU_CONFIG):
         return True
     if not isinstance(config, dict) or set(config) != {PREFILL_SIZES}:
         return False
@@ -318,15 +325,15 @@ def _graph_diagnostic(config):
             and sizes == sorted(set(sizes)))
 
 
-def _confirms_prefill_sizes(line, sizes):
+def _compilation_list(line, field):
     # Core's repr includes enums such as <CompilationMode.VLLM_COMPILE: 3>.
-    # Tokenize the outer dict, decoding only the requested list as JSON.
+    # Tokenize the outer dict, decoding only the requested list literal.
     marker = re.search(r"\bcompilation_config=(?=\{)", line)
     if not marker:
-        return False
+        return None
     config = line[marker.end():]
     depth = 0
-    found = False
+    found = None
     try:
         for token in tokenize.generate_tokens(io.StringIO(config).readline):
             if token.string in ("{", "(", "["):
@@ -334,15 +341,35 @@ def _confirms_prefill_sizes(line, sizes):
             elif token.string in ("}", ")", "]"):
                 depth -= 1
                 if depth == 0:
-                    return found and token.string == "}"
-            elif depth == 1 and token.string in (f"'{PREFILL_SIZES}'", f'"{PREFILL_SIZES}"'):
-                match = re.match(r"\s*:\s*(\[[0-9,\s]*\])\s*[,}]", config[token.end[1]:])
-                if found or not match or json.loads(match[1]) != sizes:
-                    return False
-                found = True
-    except (tokenize.TokenError, ValueError):
-        return False
-    return False
+                    return found if token.string == "}" else None
+            elif depth == 1 and token.string in (f"'{field}'", f'"{field}"'):
+                match = re.match(r"\s*:\s*(\[[^\[\]]*\])\s*[,}]", config[token.end[1]:])
+                if found is not None or not match:
+                    return None
+                found = ast.literal_eval(match[1])
+    except (tokenize.TokenError, ValueError, SyntaxError):
+        return None
+    return None
+
+
+def _rms_priority(line):
+    # Core appends the platform fallback after the requested implementation.
+    policy = re.findall(r"\bkernel_config=KernelConfig\(ir_op_priority=IrOpPriorityConfig\(([^()]*)\)", line)
+    if len(policy) != 1:
+        raise SuiteError("missing engine IR op priority")
+    result = {}
+    for op in RMS_KERNEL["ir_op_priority"]:
+        entries = re.findall(rf"(?:^|,\s*){op}=(\[[^\]]*\])(?=,|$)", policy[0])
+        if len(entries) != 1:
+            raise SuiteError(f"missing engine priority for {op}")
+        try:
+            order = ast.literal_eval(entries[0])
+        except (ValueError, SyntaxError) as exc:
+            raise SuiteError(f"invalid engine priority for {op}") from exc
+        if order not in (["vllm_c"], ["vllm_c", "native"]):
+            raise SuiteError(f"engine did not prioritize vllm_c for {op}")
+        result[op] = order
+    return result
 
 
 def runtime_evidence(case, log, model_config):
@@ -350,13 +377,28 @@ def runtime_evidence(case, log, model_config):
     evidence = {}
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
-    compiler = None if case.get("eager") else case.get("compilation_config")
-    if expected or kv != "auto" or compiler:
+    compiler = case.get("compilation_config")
+    if case.get("eager") and compiler != SILU_CONFIG:
+        compiler = None
+    if expected or kv != "auto" or compiler or case.get("kernel_config"):
         configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
         if not configs:
             raise SuiteError("missing engine configuration evidence")
-        if compiler and PREFILL_SIZES in compiler:
-            if not all(_confirms_prefill_sizes(line, compiler[PREFILL_SIZES]) for line in configs):
+        if case.get("kernel_config"):
+            priorities = [_rms_priority(line) for line in configs]
+            if any(item != priorities[0] for item in priorities):
+                raise SuiteError("inconsistent engine IR op priorities")
+            evidence["ir_op_priority"] = priorities[0]
+        if compiler == SILU_CONFIG:
+            ops = [_compilation_list(line, "custom_ops") for line in configs]
+            if any(not entry or not all(isinstance(op, str) for op in entry)
+                   or entry.count("+silu_and_mul") != 1 or "-silu_and_mul" in entry
+                   or entry != ops[0] for entry in ops):
+                raise SuiteError("engine did not confirm +silu_and_mul")
+            evidence["custom_ops"] = ops[0]
+        elif compiler and PREFILL_SIZES in compiler:
+            sizes = [_compilation_list(line, PREFILL_SIZES) for line in configs]
+            if any(row != compiler[PREFILL_SIZES] or not all(type(x) is int for x in row) for row in sizes):
                 raise SuiteError("engine did not confirm prefill capture sizes")
             evidence[PREFILL_SIZES] = compiler[PREFILL_SIZES]
         elif compiler:
@@ -675,12 +717,45 @@ def exercise_sampling(base, name):
     return evidence
 
 
+def _pcp_restriction(log, command):
+    """Explain Core's PCP override without changing the required graph modes."""
+    flag = "--prefill-context-parallel-size"
+    if not isinstance(command, (list, tuple)) or command.count(flag) != 1:
+        return None
+    index = command.index(flag) + 1
+    if index >= len(command) or not re.fullmatch(r"[1-9]\d*", str(command[index])) or int(command[index]) < 2:
+        return None
+    reason = ("Prefill context parallel (PCP) is enabled, which is incompatible with full CUDA graphs. "
+              "Overriding cudagraph_mode to PIECEWISE.")
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    server = r"\(APIServer(?:_\d+)? pid=(\d+)\) "
+    # Rust emits the decision from MainProcess and the dispatch table from
+    # the worker extension. These are different processes by design.
+    worker_stats = "tools.vllm_graph_worker.GraphDispatchWorker" in command
+    logger = r"\(MainProcess pid=(\d+)\) " if worker_stats else server
+    warnings = set(re.findall(
+        rf"^(?:{logger})?WARNING .*\[rocm\.py:\d+\] {re.escape(reason)}\s*$", clean, re.MULTILINE))
+    tables = set(re.findall(rf"^{server}.*\*\*CUDAGraph Stats:\*\*", clean, re.MULTILINE))
+    if worker_stats and (tables or "HCU worker dispatch " not in clean):
+        return None
+    if len(warnings) != 1 or (tables and warnings != tables):
+        return None
+    # Check the same immutable snapshot with Core's narrower expectation.
+    piecewise = graph_evidence(log, expected_mode="PIECEWISE")
+    return {"pcp": int(command[index]), "source": "rocm.py", "reason": reason,
+            "resolved": "PIECEWISE", "verdict": piecewise["verdict"]}
+
+
 def wait_graph_metrics(log_file, process, timeout=30):
     deadline = time.monotonic() + timeout
     while True:
-        evidence = graph_evidence(log_file.read_text(errors="replace"))
+        log = log_file.read_text(errors="replace")
+        evidence = graph_evidence(log)
         if (evidence["verdict"] == "PASS" or time.monotonic() >= deadline
                 or process.poll() is not None):
+            restriction = _pcp_restriction(log, getattr(process, "args", None))
+            if restriction:
+                evidence["pcp_restriction"] = restriction
             return evidence
         time.sleep(1)
 
@@ -965,7 +1040,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     case.get("weight_loading", "default"), ready,
                 )
             if ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
-                    or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config"))):
+                    or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
+                                                 "kernel_config"))):
                 result["runtime"] = runtime_evidence(
                     case, (output/"server.log").read_text(errors="replace"),
                     json.loads((path/"config.json").read_text()),
@@ -1076,7 +1152,7 @@ def load_models(path):
     data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
-        if {"hf_overrides", "compilation_config", "probe_logprobs"} & model.keys():
+        if {"hf_overrides", "compilation_config", "kernel_config", "probe_logprobs"} & model.keys():
             raise SuiteError("graph diagnostics must be requested explicitly on the command line")
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
@@ -1202,7 +1278,9 @@ def main(argv=None):
                         help="repeat the same case using Core's synchronous scheduler")
     diagnostic = parser.add_mutually_exclusive_group()
     diagnostic.add_argument("--compilation-config", type=json.loads, default=argparse.SUPPRESS,
-                        help="graph-side diagnostic: backend (eager/inductor) or prefill_cudagraph_capture_token_sizes")
+                            help="graph backend or prefill sizes, or paired +silu_and_mul")
+    parser.add_argument("--kernel-config", type=json.loads, default=argparse.SUPPRESS,
+                        help="paired vllm_c priority for rms_norm and fused_add_rms_norm")
     diagnostic.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
                             help='paired --compare-graphs diagnostic, head_dtype float32 or model')
     parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
@@ -1226,6 +1304,13 @@ def main(argv=None):
         not args.compare_graphs or not _graph_diagnostic(args.compilation_config)
     ):
         parser.error("--compilation-config requires --compare-graphs and one supported diagnostic")
+    silu = getattr(args, "compilation_config", None) == SILU_CONFIG
+    rms = hasattr(args, "kernel_config")
+    if rms and (not args.compare_graphs or args.kernel_config != RMS_KERNEL or hasattr(args, "hf_overrides")
+                or (hasattr(args, "compilation_config") and not silu)):
+        parser.error("--kernel-config requires paired vllm_c RMS priority, optionally with +silu_and_mul")
+    if rms or silu:
+        args.out /= "diag-" + "-".join(name for name, active in (("rms-vllm-c", rms), ("silu", silu)) if active)
     if args.gsm8k and not args.observe:
         parser.error("--gsm8k requires --observe")
     if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
@@ -1257,8 +1342,11 @@ def main(argv=None):
                 overrides = {}
                 if args.probe_logprobs:
                     overrides["probe_logprobs"] = True
+                if rms:
+                    overrides["kernel_config"] = args.kernel_config
                 if hasattr(args, "compilation_config"):
-                    graph_name = "graph-" + args.compilation_config.get("backend", "prefill-sizes")
+                    if not silu:
+                        graph_name = "graph-" + args.compilation_config.get("backend", "prefill-sizes")
                     overrides["compilation_config"] = args.compilation_config
                 elif hasattr(args, "hf_overrides"):
                     suffix = "-head-" + args.hf_overrides["head_dtype"]

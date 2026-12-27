@@ -891,6 +891,49 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.subTest(tail=tail):
                 self.assertEqual(suite.graph_evidence(window + tail, previous_log=start)["verdict"], "FAIL")
 
+    def test_graph_pcp_restriction_requires_core_warning_and_live_topology(self):
+        prefix = "(APIServer pid=42) INFO 12-27 22:01:09 [cuda_graph.py:121] "
+        warning = ("(APIServer pid=42) WARNING 12-27 21:59:29 [rocm.py:1188] Prefill context parallel (PCP) "
+                   "is enabled, which is incompatible with full CUDA graphs. "
+                   "Overriding cudagraph_mode to PIECEWISE.\n")
+        capture = "Graph capturing finished in 2 secs\n"
+        table = (prefix + "- Mode: PIECEWISE\n" + prefix + "**CUDAGraph Stats:**\n"
+                 + prefix + "| 4 | 4 | 0 | PIECEWISE | 94 |\n")
+        log = warning + capture + table
+
+        def observe(text, pcp=2, rust=False):
+            command = suite.server_argv(dict(tp=1, pcp=pcp, rust=rust, verify_graphs=True), "/m", 1, "m")
+            source = MagicMock()
+            source.read_text.return_value = text
+            return suite.wait_graph_metrics(source, MagicMock(args=command), timeout=0)
+
+        evidence = observe(log)
+        diagnostic = evidence.pop("pcp_restriction")
+        self.assertEqual(evidence, suite.graph_evidence(log))
+        self.assertEqual(evidence["verdict"], "FAIL")
+        self.assertEqual(diagnostic["verdict"], "PASS")
+        self.assertEqual(diagnostic["pcp"], 2)
+        self.assertIn("incompatible with full CUDA graphs", diagnostic["reason"])
+        self.assertEqual(evidence["dispatches"], {"FULL": 0, "PIECEWISE": 94, "NONE": 0})
+        self.assertNotIn("pcp_restriction", observe(log, pcp=1))
+        worker = ("(Worker_PCP0_EP0 pid=61) INFO [vllm_graph_worker.py:46] HCU worker dispatch "
+                  "dp=0 rank=0 - Mode: PIECEWISE **CUDAGraph Stats:** | 4 | 4 | 0 | PIECEWISE | 1 |\n")
+        rust_log = warning.replace("APIServer", "MainProcess") + capture + worker
+        self.assertNotIn("pcp_restriction", observe(rust_log))
+        self.assertNotIn("pcp_restriction", observe(log, rust=True))
+        with self.assertRaisesRegex(suite.SuiteError, "mixed"):
+            observe(rust_log + table, rust=True)
+        self.assertEqual(observe(rust_log, rust=True)["pcp_restriction"]["verdict"], "PASS")
+        self.assertEqual(observe(rust_log, rust=True)["verdict"], "FAIL")
+        for bad in (capture + table, log.replace("rocm.py", "other.py"),
+                    log.replace("to PIECEWISE.", "to NONE."), log.replace("pid=42", "pid=43", 1)):
+            with self.subTest(log=bad):
+                self.assertNotIn("pcp_restriction", observe(bad))
+        for bad in (warning + table, warning + capture, log + prefix + "| 1 | 1 | 0 | FULL | 1 |\n",
+                    log.replace("Mode: PIECEWISE", "Mode: FULL_AND_PIECEWISE")):
+            with self.subTest(log=bad):
+                self.assertEqual(observe(bad)["pcp_restriction"]["verdict"], "FAIL")
+
     def test_graph_window_preserves_worker_backend_decision(self):
         warning = ("CUDAGraphMode.FULL_AND_PIECEWISE is not supported with Step5CSABackend "
                    "backend (support: AttentionCGSupport.NEVER); setting cudagraph_mode="
@@ -975,11 +1018,95 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaises(suite.SuiteError):
                 suite.runtime_evidence(case, invalid, {})
 
+    def test_graph_operator_diagnostics_pair_launches_and_keep_default_results(self):
+        case = {"id": "demo", "tp": 1, "path": "demo"}
+        rms = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": ["vllm_c"]}}
+        silu = {"custom_ops": ["+silu_and_mul"]}
+        for label, options in (
+            ("rms-vllm-c", {"kernel_config": rms}),
+            ("silu", {"compilation_config": silu}),
+            ("rms-vllm-c-silu", {"kernel_config": rms, "compilation_config": silu}),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(suite, "load_models", return_value=[case]), \
+                    patch.object(suite.importlib.metadata, "version", return_value="test"), \
+                    patch.object(suite, "run_case", return_value={}) as run, \
+                    patch.object(suite, "compare_graphs", return_value={"verdict": "FAIL",
+                                                                       "gates": {"G5-graph": "FAIL"}}):
+                original = Path(tmp) / "summary.json"
+                original.write_text("baseline")
+                args = ["--compare-graphs", "--probe-logprobs", "--out", tmp]
+                for key, value in options.items():
+                    args.extend(["--" + key.replace("_", "-"), json.dumps(value)])
+                self.assertEqual(suite.main(args), 1)
+                self.assertEqual(original.read_text(), "baseline")
+                out = Path(tmp) / ("diag-" + label)
+                self.assertEqual(run.call_count, 2)
+                for name, call in zip(("eager", "default"), run.call_args_list):
+                    self.assertEqual(call.args[2], out / "demo" / name)
+                    cmd = suite.server_argv(call.args[0], "/m", 1, "m")
+                    self.assertEqual("--enforce-eager" in cmd, name == "eager")
+                    self.assertEqual("--cudagraph-metrics" in cmd, name == "default")
+                    for key in ("kernel_config", "compilation_config"):
+                        flag = "--" + key.replace("_", "-")
+                        self.assertEqual(cmd.count(flag), int(key in options))
+                        if key in options:
+                            self.assertEqual(json.loads(cmd[cmd.index(flag) + 1]), options[key])
+                for path in (out / "summary.json", out / "demo/result.json"):
+                    report = json.loads(path.read_text())
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertTrue(report["probe_logprobs"])
+                    for key in options:
+                        self.assertEqual(report[key], options[key])
+
+    def test_graph_operator_diagnostics_reject_mixed_or_partial_settings(self):
+        kernel = ["--kernel-config", json.dumps(suite.RMS_KERNEL)]
+        compile_arg = "--compilation-config"
+        paired = ["--compare-graphs"]
+        for args in (
+            kernel, ["--compare-frontends", *kernel], [compile_arg, json.dumps(suite.SILU_CONFIG)],
+            [*paired, *kernel, compile_arg, '{"backend":"inductor"}'],
+            [*paired, *kernel, compile_arg, json.dumps({suite.PREFILL_SIZES: [1, 2]})],
+            [*paired, *kernel, "--hf-overrides", '{"head_dtype":"float32"}'],
+            [*paired, "--kernel-config", '{"ir_op_priority":{"rms_norm":["vllm_c"]}}'],
+            [*paired, "--kernel-config", json.dumps(suite.RMS_KERNEL).replace("vllm_c", "native")],
+            [*paired, compile_arg, '{"custom_ops":["+silu_and_mul","all"]}'],
+            [*paired, compile_arg, '{"custom_ops":["+silu_and_mul"],"backend":"inductor"}'],
+        ):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                suite.main(args)
+
+    def test_graph_operator_evidence_requires_engine_priorities_and_top_level_custom_ops(self):
+        header = "Initializing a V1 LLM engine (v0.36.0) with config: "
+        order = "['vllm_c', 'native']"
+        policy = (f"kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm={order}, "
+                  f"fused_add_rms_norm={order}, rotary_embedding=['native']), moe_backend='auto')")
+        for eager in (True, False):
+            case = dict(eager=eager, kernel_config=suite.RMS_KERNEL, compilation_config=suite.SILU_CONFIG)
+            ops = ["+silu_and_mul", "+sparse_attn_indexer", "all" if eager else "none"]
+            line = (header + "compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, "
+                    f"'custom_ops': {ops}, 'other': {{}}}}, " + policy)
+            evidence = suite.runtime_evidence(case, line, {})
+            self.assertEqual(evidence["custom_ops"], ops)
+            self.assertEqual(evidence["ir_op_priority"], {
+                "rms_norm": ["vllm_c", "native"], "fused_add_rms_norm": ["vllm_c", "native"]})
+            for bad in (
+                line.removeprefix(header), line.replace(policy, ""), line.replace("kernel_config=", "other="),
+                line.replace(order, "['native', 'vllm_c']", 1),
+                line.replace("fused_add_rms_norm=" + order, "fused_add_rms_norm=['native']"),
+                line.replace("rms_norm=", "other=", 1),
+                line.replace(repr(ops), repr(ops[1:])), line.replace(repr(ops), repr(ops + ["-silu_and_mul"])),
+                line.replace("'custom_ops': " + repr(ops), "'nested': " + repr({"custom_ops": ops})),
+                line + "\n" + line.replace("+silu_and_mul", "+silu_and_mul_extra"),
+            ):
+                with self.subTest(eager=eager, bad=bad), self.assertRaises(suite.SuiteError):
+                    suite.runtime_evidence(case, bad, {})
+
     def test_output_head_override_applies_to_both_launches_only_by_explicit_request(self):
         case = {"id": "demo", "tp": 1, "path": "demo"}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cases.json"
-            for key in ("hf_overrides", "compilation_config", "probe_logprobs"):
+            for key in ("hf_overrides", "compilation_config", "kernel_config", "probe_logprobs"):
                 path.write_text(json.dumps({"schema_version": 1, "defaults": {key: {}}, "models": [case]}))
                 with self.assertRaises(suite.SuiteError):
                     suite.load_models(path)
