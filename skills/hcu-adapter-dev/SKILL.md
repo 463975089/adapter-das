@@ -98,6 +98,24 @@ TP8+EP 单副本只有一个解码引擎。按 DP 副本数填写引擎数，不
 按引擎核对每位验证数与草稿轮数、接受数与总数，再检查七个位置都有实际接受。
 短请求只证明算子路径可用，不能代替评分窗口。该选项仅用于有逐位指标的定宽草稿验收。
 
+Hy4.1 Flash 的 TP8+EP、DFly7 验收需再检查完整矩阵。按 W4A8 和 W8A8 分别使用
+`hy41-w4` 和 `hy41-w8` 作为服务别名。将 `EVAL_ROOT` 指向四个独立 EvalScope
+结果目录的父目录，`LOG_ROOT` 指向同名日志目录的父目录。每个日志目录内保留
+`evalgraph.before`、`evalgraph.after`、`eval.before` 和 `eval.after`。
+在 Adapter 根目录执行下列命令，等号右侧换为本轮四个不同的目录名。
+
+```bash
+python -B -m tools.vllm_evalscope_matrix \
+  --manifest tests/manifests/vllm_hy41_dfly7_v036.json \
+  --eval-root "$EVAL_ROOT" --log-root "$LOG_ROOT" \
+  --run w4-python=hy1325 --run w4-rust=hy1320 \
+  --run w8-python=hy1326 --run w8-rust=hy1323 >hy41-matrix.json
+```
+
+CI 只在退出码为 0 时收录该轮。四组均须通过原始窗口复核，实际调度 FULL 和
+PIECEWISE，且每组均达到 32/32。权重路径、TP8+EP、上游回移版本和工具探针
+仍需由启动记录独立确认。其他定宽草稿模型使用单独的清单，沿用双前端验收入口。
+
 Rust 前端首次生成前可能只暴露总数。先用真实生成预热各解码引擎，等服务空闲，
 再保存 `metrics.before`。在提交 32 题前检查模型、引擎、空闲状态和逐位指标。
 缺失时重新预热并重新取样，禁止补零。预检不计入精度或接受率。多引擎服务的预检

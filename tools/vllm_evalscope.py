@@ -398,7 +398,7 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
     return delta
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--model", required=True)
@@ -448,7 +448,7 @@ def main():
                              "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if bool(args.graph_logs) != bool(args.expected_graph_mode):
         parser.error("--graph-logs and --expected-graph-mode must be supplied together")
     if args.verify_chat_window and not args.graph_logs:
@@ -480,6 +480,11 @@ def main():
         parser.error("--rdma-rx-counters requires --mooncake-metrics and --expected-decode-engines")
     if args.require_active_decode_engines and args.expected_decode_engines is None:
         parser.error("--require-active-decode-engines requires --expected-decode-engines")
+    return args
+
+
+def validate(args):
+    """Read a single window. Keep the report available even when a gate fails."""
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
@@ -526,14 +531,23 @@ def main():
                     before, after, expected_requests=result["total"],
                     expected_decode_engines=args.expected_decode_engines,
                 )
-    print(json.dumps(result, indent=2))
+    return result
+
+
+def passed(args, result):
     if "unverified_graphs" in result:
         raise ValueError(f"Unverified chat window: {result['chat_window']}")
     if args.graph_logs and result["graphs"]["verdict"] != "PASS":
         raise ValueError(f"Unexpected graph dispatches: {result['graphs']['dispatches']}")
-    if result["truncated"] or result["empty_answers"] or (
-        args.minimum_passed is not None and result["passed"] < args.minimum_passed
-    ):
+    return (not result["truncated"] and not result["empty_answers"]
+            and (args.minimum_passed is None or result["passed"] >= args.minimum_passed))
+
+
+def main():
+    args = parse_args()
+    result = validate(args)
+    print(json.dumps(result, indent=2))
+    if not passed(args, result):
         raise SystemExit(1)
 
 

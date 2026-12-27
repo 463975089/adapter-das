@@ -62,20 +62,28 @@ def test_eval_graph_window_requires_explicit_mode(monkeypatch, options):
     assert exc.value.code == 2
 
 
-def make_run(root, fault=None):
+def make_run(root, fault=None, *, model="/models/model", complete=False):
+    folder = Path(model).name
     for name in ("reports", "predictions", "reviews"):
-        (root / name / "model").mkdir(parents=True)
+        (root / name / folder).mkdir(parents=True)
+    perfect = complete and fault != "low_score"
     metric = dict(identity=dict(name="accuracy", aggregation="pass_at_k", dimensions={"k": 1}),
-                  num=32, score=1.0 if fault == "metric" else 0.9688)
-    (root / "reports/model/humaneval.json").write_text(json.dumps(dict(
-        dataset_name="humaneval", num=32, model_name="model", metrics=[metric])))
+                  num=32, score=1.0 if perfect or fault == "metric" else 0.9688)
+    (root / "reports" / folder / "humaneval.json").write_text(json.dumps(dict(
+        dataset_name="humaneval", num=32, model_name=folder, metrics=[metric])))
     preds, reviews = [], []
     for i in range(32):
         meta = {"task_id": f"HumanEval/{i}"}
         usage = dict(reasoning_tokens=0 if fault == "thinking" else 2, output_tokens=3)
-        output = dict(usage=usage, choices=[dict(stop_reason="stop" if i else "max_tokens")])
-        preds.append(dict(index=i, model="/models/model", metadata=meta, model_output=output))
-        score = dict(status="success", metadata=meta, value=dict(acc=i > 0))
+        choice = dict(stop_reason="stop" if complete or i else "max_tokens")
+        if complete:
+            parts = [dict(type="text", text="answer")]
+            if fault != "reasoning":
+                parts.insert(0, dict(type="reasoning", reasoning="private"))
+            choice["message"] = {"content": parts}
+        output = dict(usage=usage, choices=[choice])
+        preds.append(dict(index=i, model=model, metadata=meta, model_output=output))
+        score = dict(status="success", metadata=meta, value=dict(acc=perfect or i > 0))
         reviews.append(dict(index=i, sample_score=dict(score=score)))
     if fault == "duplicate":
         reviews[3] = reviews[2]
@@ -90,7 +98,7 @@ def make_run(root, fault=None):
     if fault == "transport":
         preds[3]["model_output"]["error"] = "timeout"
     for name, rows in (("predictions", preds), ("reviews", reviews[::-1])):
-        (root / name / "model/humaneval_openai_humaneval.jsonl").write_text(
+        (root / name / folder / "humaneval_openai_humaneval.jsonl").write_text(
             "".join(json.dumps(r) + "\n" for r in rows))
 
 
@@ -1185,6 +1193,99 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
     assert result["chat_window"]["frontend"] == frontend
     assert result["graphs"]["verdict"] == ("FAIL" if missing else "PASS")
     assert result["speculative"]["accepted_by_position"] == [7, 6, 5, 4, 3, 2, 1]
+
+
+HY41_MANIFEST = Path(__file__).resolve().parents[1] / "manifests/vllm_hy41_dfly7_v036.json"
+
+
+def test_hy41_dfly_profile():
+    profile = json.loads(HY41_MANIFEST.read_bytes())
+    assert profile["served_model_names"] == {"w4": "hy41-w4", "w8": "hy41-w8"}
+    assert profile["draft_width"] == 7
+
+
+@pytest.mark.parametrize("change", [
+    None, {"schema_version": True}, {"schema_version": 1.0}, {"schema_version": 2},
+    {"unexpected": True}, {"generation": {}},
+    {"served_model_names": {}}, {"served_model_names": {"w4": "same", "w8": "same"}},
+    {"draft_width": True}, {"draft_width": 0}, {"draft_width": -1},
+])
+def test_evalscope_matrix_rejects_invalid_profile(change):
+    from tools.vllm_evalscope_matrix import _cases
+
+    with pytest.raises(ValueError):
+        _cases(None if change is None else json.loads(HY41_MANIFEST.read_bytes()) | change)
+
+
+def test_evalscope_matrix_cli_duplicate_slot(tmp_path, monkeypatch, capsys):
+    from tools import vllm_evalscope_matrix as matrix
+
+    monkeypatch.setattr("sys.argv", [
+        "check", "--manifest", str(HY41_MANIFEST), "--eval-root", str(tmp_path),
+        "--log-root", str(tmp_path), "--run", "w4-rust=first", "--run", "w4-rust=second",
+    ])
+    with patch.object(matrix, "check_matrix") as check, pytest.raises(SystemExit) as exc:
+        matrix.main()
+    assert exc.value.code == 2
+    assert "w4-rust" in capsys.readouterr().err
+    check.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing", "duplicate", "reused_log", "frontend", "FULL", "PIECEWISE",
+    "last_acceptance", "low_score", "thinking", "reasoning", "generation",
+])
+def test_hy41_dfly_matrix(tmp_path, fault):
+    from tools.vllm_evalscope_matrix import check_matrix
+
+    eval_root, log_root = tmp_path / "eval", tmp_path / "logs"
+    runs = {"w4-python": "hy1325", "w4-rust": "hy1320", "w8-python": "hy1326", "w8-rust": "hy1323"}
+    for index, (slot, run) in enumerate(runs.items(), 1):
+        weight, frontend = slot.split("-")
+        # A bad final window must fail even if the first three are valid.
+        defect = fault if slot == "w8-rust" else None
+        samples = SpeculativeWindowTests()
+        samples.model = "hy41-" + weight
+        root = eval_root / run
+        make_run(root, defect if defect in ("low_score", "thinking", "reasoning") else None,
+                 model=samples.model, complete=True)
+        template = dict(reasoning_effort="high", enable_thinking=True)
+        generation = dict(max_tokens=14336, temperature=0.9, top_p=1, seed=int(defect == "generation"),
+                          batch_size=32, timeout=3600, retries=0, extra_body=dict(chat_template_kwargs=template))
+        (root / "configs").mkdir()
+        (root / "configs/task_config.yaml").write_text(json.dumps(dict(generation_config=generation)))
+        startup, access, rows = _frontend_logs("python" if defect == "frontend" else frontend)
+        if defect in ("FULL", "PIECEWISE"):
+            rows = "".join(line for line in rows.splitlines(keepends=True) if f"| {defect} |" not in line)
+        directory = log_root / run
+        directory.mkdir(parents=True)
+        # Reusing both snapshots keeps their prefix and frontend valid.
+        log_id = runs["w4-rust"] if defect == "reused_log" else run
+        startup = f"run={log_id}\n" + startup
+        (directory / "evalgraph.before").write_text(startup)
+        (directory / "evalgraph.after").write_text(startup + access * 32 + rows)
+        (directory / "eval.before").write_text(samples.positions(drafts=index, accepted=(0,) * 7))
+        accepted = (7, 6, 5, 4, 3, 2, 0 if defect == "last_acceptance" else 1)
+        (directory / "eval.after").write_text(samples.positions(drafts=index + 7, accepted=accepted))
+    if fault == "missing":
+        del runs["w8-rust"]
+    if fault == "duplicate":
+        runs["w8-rust"] = runs["w8-python"]
+    if fault:
+        errors = {"duplicate": "independent run directory", "reused_log": "reused graph window"}
+        with pytest.raises(ValueError, match=errors.get(fault)):
+            check_matrix(HY41_MANIFEST, eval_root, log_root, runs)
+        return
+    windows = check_matrix(HY41_MANIFEST, eval_root, log_root, runs)["windows"]
+    assert set(windows) == set(runs)
+    for slot, report in windows.items():
+        weight, frontend = slot.split("-")
+        assert report["model"] == "hy41-" + weight and report["passed"] == 32
+        assert report["generation"]["reasoning_effort"] == "high"
+        assert all(row["reasoning_chars"] > 0 for row in report["results"])
+        assert report["chat_window"]["frontend"] == frontend
+        assert report["graphs"]["verdict"] == "PASS"
+        assert report["speculative"]["accepted_by_position"] == [7, 6, 5, 4, 3, 2, 1]
 
 
 @pytest.mark.parametrize("frontend", ["python", "rust"])
