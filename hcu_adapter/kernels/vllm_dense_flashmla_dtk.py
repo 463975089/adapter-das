@@ -100,9 +100,15 @@ class DenseDecodeMetadata(MLACommonDecodeMetadata):
     num_splits: torch.Tensor
 
 
+# The DTK dense scheduler rejects a 1024-row launch during DCP graph
+# warmup. Bound each invocation, not Core's capture sizes or request count.
+_BF16_ROWS_PER_LAUNCH = 512
+
+
 @dataclass
 class DenseBF16DecodeMetadata(MLACommonDecodeMetadata):
     scheduler_metadata: FlashMLASchedMeta
+    extra_schedulers: tuple[FlashMLASchedMeta, ...] = ()
 
 
 class DenseBF16MetadataBuilder(
@@ -124,11 +130,18 @@ class DenseBF16MetadataBuilder(
     ):
         # DTK schedules BF16 from the live lengths on the first layer.
         scheduler_metadata, _ = get_mla_metadata()
+        # DCP can expand to one row per verification token after this call.
+        # Reserve separate, lazily initialized schedules for each slice.
+        extra_schedulers = tuple(
+            get_mla_metadata()[0]
+            for _ in range(_BF16_ROWS_PER_LAUNCH, num_decode_tokens, _BF16_ROWS_PER_LAUNCH)
+        )
         return DenseBF16DecodeMetadata(
             block_table=block_table_tensor,
             seq_lens=seq_lens_device,
             dcp_tot_seq_lens=dcp_tot_seq_lens_device,
             scheduler_metadata=scheduler_metadata,
+            extra_schedulers=extra_schedulers,
         )
 
 
@@ -281,13 +294,31 @@ class DenseBF16Impl(MLACommonImpl[MLACommonMetadata[DenseBF16DecodeMetadata]]):
         if isinstance(q, tuple):
             q = torch.cat(q, dim=-1)
         query = reshape_query_for_spec_decode(q, attn_metadata.num_decodes)
+        cache = kv_c_and_k_pe_cache.unsqueeze(-2)
+        if query.size(0) <= _BF16_ROWS_PER_LAUNCH:
+            return self._decode_rows(query, cache, decode.block_table,
+                                     decode.seq_lens, decode.scheduler_metadata)
+
+        # Keep every query of a request together. Only batch dimensions
+        # change. The DCP reducer still sees one token-major output and LSE.
+        parts = []
+        for i, chunk in enumerate(query.split(_BF16_ROWS_PER_LAUNCH)):
+            start = i * _BF16_ROWS_PER_LAUNCH
+            rows = slice(start, start + chunk.size(0))
+            scheduler = decode.scheduler_metadata if i == 0 else decode.extra_schedulers[i - 1]
+            parts.append(self._decode_rows(chunk, cache, decode.block_table[rows],
+                                           decode.seq_lens[rows], scheduler))
+        outputs, lses = zip(*parts)
+        return torch.cat(outputs), torch.cat(lses)
+
+    def _decode_rows(self, query, cache, blocks, lengths, scheduler):
         output, lse = flash_mla_with_kvcache(
             q=query,
-            k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),
-            block_table=decode.block_table,
-            cache_seqlens=decode.seq_lens,
+            k_cache=cache,
+            block_table=blocks,
+            cache_seqlens=lengths,
             head_dim_v=self.kv_lora_rank,
-            tile_scheduler_metadata=decode.scheduler_metadata,
+            tile_scheduler_metadata=scheduler,
             softmax_scale=self.scale,
             causal=True,
             is_fp8_kvcache=False,

@@ -758,6 +758,62 @@ def test_dense_bf16_flashmla_uses_native_causal_decode(
     assert call['causal'] is True and call['is_fp8_kvcache'] is False
 
 
+def test_dense_bf16_flashmla_splits_expanded_dcp_rows(monkeypatch, make_dense_flashmla_impl):
+    import torch
+
+    from hcu_adapter.bridges.vllm_dcp_mtp import _verification_rows
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    # Scheduler allocation precedes DCP expansion: 128 MTP3 requests and one
+    # single-token request become 513 rows, not 129.
+    starts = torch.arange(130, dtype=torch.int32) * 4
+    starts[-1] = 513
+    blocks = (torch.arange(129, dtype=torch.int32) % 7).view(-1, 1)
+    lengths = torch.arange(129, dtype=torch.int32) % 61 + 4
+    schedulers = []
+
+    def schedule():
+        schedulers.append(object())
+        return schedulers[-1], None
+
+    monkeypatch.setattr(dense, 'get_mla_metadata', schedule)
+    builder = object.__new__(dense.DenseBF16MetadataBuilder)
+    decode = builder._build_decode(blocks, lengths, 64, starts, starts, 513, 4, lengths * 2)
+    assert len(schedulers) == 2
+    assert decode.scheduler_metadata is schedulers[0]
+    assert decode.extra_schedulers == (schedulers[1],)
+    metadata = dense.MLACommonMetadata(
+        num_reqs=129, max_query_len=4, max_seq_len=128, num_actual_tokens=513,
+        query_start_loc=starts, slot_mapping=torch.arange(513), num_decodes=129,
+        num_decode_tokens=513, num_prefills=0, decode=decode,
+    )
+    metadata = _verification_rows(metadata, world_size=2, rank=0, interleave=1)
+    assert metadata.num_decodes == 513
+    q = torch.randn((513, 16, 576), generator=torch.Generator().manual_seed(5)).bfloat16()
+    cache = torch.zeros((7, 64, 576), dtype=torch.bfloat16)
+    calls = []
+
+    def vendor(**kwargs):
+        part = len(calls) % 2
+        rows = slice(0, 512) if part == 0 else slice(512, 513)
+        assert kwargs['tile_scheduler_metadata'] is schedulers[part]
+        assert kwargs['k_cache'].data_ptr() == cache.data_ptr()
+        assert torch.equal(kwargs['q'], q[rows].unsqueeze(1))
+        assert torch.equal(kwargs['block_table'], metadata.decode.block_table[rows])
+        assert torch.equal(kwargs['cache_seqlens'], metadata.decode.seq_lens[rows])
+        calls.append(kwargs['q'].size(0))
+        return kwargs['q'][..., :512], kwargs['q'][..., -1].float().transpose(1, 2)
+
+    monkeypatch.setattr(dense, 'flash_mla_with_kvcache', vendor)
+    for _ in range(2):  # Distinct layers must reuse both first-layer schedules.
+        impl = make_dense_flashmla_impl(dense.DenseBF16Impl, 'auto')
+        out, lse = impl.forward_mqa(q, cache, metadata, None)
+        assert torch.equal(out, q[..., :512])
+        assert lse.is_contiguous() and torch.equal(lse, q[..., -1].float())
+    assert calls == [512, 1, 512, 1]
+    assert len(schedulers) == 2
+
+
 def _flashmla_device(*architectures):
     import torch
 
@@ -834,6 +890,59 @@ def test_dense_bf16_flashmla_graph_reads_live_kv(
     torch.testing.assert_close(replay, eager)
     torch.testing.assert_close(replay_lse, eager_lse)
     check_reference(replay, replay_lse)
+
+
+def test_dense_bf16_flashmla_split_graph_reads_live_rows(
+    bf16_flashmla_device, make_dense_flashmla_impl,
+):
+    import torch
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    device = bf16_flashmla_device
+    rng = torch.Generator(device=device).manual_seed(71)
+    rows = torch.arange(1024, dtype=torch.int32, device=device)
+    q = (torch.randn((1024, 16, 576), device=device, generator=rng) * 0.25).bfloat16()
+    cache = torch.randn((13, 64, 576), device=device, generator=rng).bfloat16()
+    blocks = (rows % 13).view(-1, 1)
+    lengths = rows % 31 + 1
+    starts = torch.arange(1025, dtype=torch.int32)
+    starts_device = starts.to(device)
+    builder = object.__new__(dense.DenseBF16MetadataBuilder)
+    impl = make_dense_flashmla_impl(dense.DenseBF16Impl, 'auto')
+
+    def build():
+        decode = builder._build_decode(blocks, lengths, 31, starts, starts_device,
+                                       1024, 1, None)
+        assert len(decode.extra_schedulers) == 1
+        assert decode.scheduler_metadata is not decode.extra_schedulers[0]
+        return SimpleNamespace(decode=decode, num_decodes=1024)
+
+    def check_reference(out, lse):
+        keys = cache[blocks[:, 0].long(), :31].float()
+        scores = torch.bmm(q.float(), keys.transpose(1, 2)) * impl.scale
+        padding = torch.arange(31, device=device)[None, :] >= lengths[:, None]
+        scores.masked_fill_(padding[:, None, :], -torch.inf)
+        expected = torch.bmm(scores.softmax(-1), keys[..., :512])
+        torch.testing.assert_close(out.float(), expected, atol=0.025, rtol=0.025)
+        assert lse.is_contiguous()
+        torch.testing.assert_close(lse, scores.logsumexp(-1), atol=0.002, rtol=0.001)
+
+    eager = impl.forward_mqa(q, cache, build(), None)
+    check_reference(*eager)
+    graph = torch.cuda.CUDAGraph()
+    metadata = build()
+    with torch.cuda.graph(graph):
+        replay = impl.forward_mqa(q, cache, metadata, None)
+    graph.replay()
+    torch.testing.assert_close(replay, eager)
+
+    q.copy_(q.roll(1, dims=0))
+    blocks.copy_(blocks.flip(0))
+    lengths.copy_(lengths.roll(9))
+    graph.replay()
+    torch.testing.assert_close(replay, impl.forward_mqa(q, cache, build(), None))
+    check_reference(*replay)
 
 
 def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_impl):
