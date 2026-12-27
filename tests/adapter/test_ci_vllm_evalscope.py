@@ -1289,6 +1289,34 @@ def test_frontend_binding_checks_all_output_workers():
                 _check_frontend("rust", before, delta, window, stats)
 
 
+def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, capsys):
+    from tools import vllm_evalscope, vllm_mooncake_probe
+
+    before, after = tmp_path / "before", tmp_path / "after"
+    start, access, rows = _frontend_logs("python")
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    summary = dict(total=32, passed=32, truncated=[], empty_answers=[])
+    monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=summary))
+    monkeypatch.setattr(vllm_evalscope, "inspect_mooncake", Mock(return_value={}))
+    receipts = Mock(return_value={"requests": 32})
+    monkeypatch.setattr(vllm_mooncake_probe, "dspark_receipt_window", receipts, raising=False)
+    flags = ["check", ".", "--model", "served", "--verify-dspark-receipts",
+             "--graph-logs", str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE",
+             "--mooncake-metrics", "p0", "p1", "d0", "d1", "--draft-width", "5",
+             "--verify-chat-window", "--expected-decode-engines", "8"]
+    monkeypatch.setattr("sys.argv", flags)
+    vllm_evalscope.main()
+    assert json.loads(capsys.readouterr().out)["mooncake"]["dspark_receipts"] == {"requests": 32}
+    receipts.assert_called_once_with(start, start + access * 32 + rows,
+                                     expected_requests=32, expected_decode_engines=8)
+    for trim in (2, 3, 5):
+        monkeypatch.setattr("sys.argv", flags[:-trim])
+        with pytest.raises(SystemExit):
+            vllm_evalscope.main()
+        assert "--verify-dspark-receipts requires" in capsys.readouterr().err
+
+
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):
     from tools.vllm_evalscope import main
 

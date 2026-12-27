@@ -440,6 +440,9 @@ def main():
     parser.add_argument("--verify-chat-window", action="store_true",
                         help="Require one logged HTTP 200 chat request per task and "
                              "no extra generation requests in the graph window")
+    parser.add_argument("--verify-dspark-receipts", action="store_true",
+                        help="Verify one DSpark receive per scored request on the decode workers "
+                             "in addition to the independent producer transfer count")
     parser.add_argument("--expected-frontend", choices=("python", "rust"),
                         help="Bind --verify-chat-window to the selected frontend, "
                              "its startup records and the expected graph source")
@@ -452,6 +455,10 @@ def main():
         parser.error("--verify-chat-window requires --graph-logs")
     if args.expected_frontend and not args.verify_chat_window:
         parser.error("--expected-frontend requires --verify-chat-window")
+    if args.verify_dspark_receipts and not (args.verify_chat_window and args.mooncake_metrics
+                                          and args.draft_width and args.expected_decode_engines):
+        parser.error("--verify-dspark-receipts requires --verify-chat-window, --mooncake-metrics, "
+                     "--draft-width and --expected-decode-engines")
     has_metrics = args.mooncake_metrics or args.speculative_metrics
     if args.speculative_metrics and args.draft_width is None:
         parser.error("--speculative-metrics requires --draft-width")
@@ -512,6 +519,13 @@ def main():
             result["chat_window"] = window
             if window["verdict"] != "PASS":
                 result["unverified_graphs"] = result.pop("graphs")
+            elif args.verify_dspark_receipts:
+                from tools.vllm_mooncake_probe import dspark_receipt_window
+
+                result["mooncake"]["dspark_receipts"] = dspark_receipt_window(
+                    before, after, expected_requests=result["total"],
+                    expected_decode_engines=args.expected_decode_engines,
+                )
     print(json.dumps(result, indent=2))
     if "unverified_graphs" in result:
         raise ValueError(f"Unverified chat window: {result['chat_window']}")

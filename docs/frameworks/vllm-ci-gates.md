@@ -93,8 +93,10 @@ token，汇总时逐项重算。缺文件、次序错、返回不全或进程失
 
 在独占评测窗口内，预热结束且指标刷新后保存两端的 `/metrics` 快照。执行
 HumanEval 前 32 题，待服务空闲且指标刷新后再保存一次。下例适用于
-DeepSeek V4.1 Flash 的 PCP8 + Layer Split 与 DP8 + DSpark5 组合。这里一次
-请求产生 8 次传输，其他连接器按实际传输协议设置，不能从 DP 数推导。
+DeepSeek V4.1 Flash 的 PCP8 + Layer Split 与 DP8 + DSpark5 组合。这个严格用例
+预期每题 8 次独立提交。其他连接器按实际传输协议设置，不能从 DP 数推导。
+在评分前后分别将同一份 D 端完整服务日志复制到 `graph.before` 和 `graph.after`。
+日志要含启动时的 worker 与缓存组记录。下例要求在评分期间实际使用两种图。
 
 ```bash
 python -m tools.vllm_evalscope "$RUN" --model "$SERVED_MODEL" \
@@ -102,8 +104,28 @@ python -m tools.vllm_evalscope "$RUN" --model "$SERVED_MODEL" \
   --mooncake-metrics "$RUN/p.before" "$RUN/p.after" "$RUN/d.before" "$RUN/d.after" \
   --transfers-per-task 8 --draft-width 5 --expected-decode-engines 8 \
   --require-active-decode-engines \
+  --graph-logs "$RUN/graph.before" "$RUN/graph.after" \
+  --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window --verify-dspark-receipts \
   --rdma-rx-counters "$RUN/rdma.before" "$RUN/rdma.after" \
   --rdma-tx-counters "$RUN/tx.before" "$RUN/tx.after"
+```
+
+P 端的传输计数按提交批次统计。D 端按请求核对独立回执、工作进程、草稿组与字节数。
+同一批可包含多个请求，两种计数需要分别保留。若提交次数不足，即使 32 题完成，
+该窗口也不通过严格验收。用下列命令单独诊断 D 端，汇总结果不含请求 ID。
+
+```bash
+python - "$RUN/graph.before" "$RUN/graph.after" <<'PY'
+import json
+import sys
+from pathlib import Path
+from tools.vllm_mooncake_probe import dspark_receipt_window
+
+before, after = (Path(p).read_text(encoding="utf-8", errors="replace") for p in sys.argv[1:])
+print(json.dumps(dspark_receipt_window(
+    before, after, expected_requests=32, expected_decode_engines=8
+), indent=2))
+PY
 ```
 
 同一台 D 机器同一 HCA 端口的 `port_rcv_data` 原始整数分别保存在

@@ -209,6 +209,22 @@ def _topology(pd, served, args):
         _require(layers and len(set(layers)) == len(layers), f"missing or repeated {name}")
 
 
+def _receipts(receipt, requests):
+    """Reconcile optional decode evidence independently of the producer's counters."""
+    _require(receipt["verdict"] == "PASS" and _integer(receipt["requests"]) == requests
+             and _integer(receipt["unique_transfers"]) == requests
+             and _integer(receipt["decode_engines"]) == len(RANKS), "wrong DSpark receipt count")
+    for label, expected in (("requests_per_engine", requests),
+                            ("draft_bytes_per_engine", _integer(receipt["draft_bytes"], 1))):
+        values = receipt[label]
+        _require(set(values) == RANKS and sum(_integer(values[k], 1) for k in RANKS) == expected,
+                 f"DSpark {label} mismatch")
+    groups = [str(_integer(i)) for i in receipt["draft_groups"]]
+    pages = receipt["draft_pages"]
+    _require(groups and len(set(groups)) == len(groups) and set(groups) == set(pages)
+             and all(_integer(v, 1) >= requests for v in pages.values()), "invalid DSpark draft pages")
+
+
 def _transfers(window, model, requests, *, historical=False):
     engines = window["engines_checked"]
     _require(window["model_name"] == model and set(engines) == set(SIDES)
@@ -222,6 +238,8 @@ def _transfers(window, model, requests, *, historical=False):
             _integer(window[side][name])
     totals = probe.transfer_deltas(before, window)
     _require(totals["prefill"][probe.TRANSFERS] == requests * 8, "wrong producer transfer count")
+    if "dspark_receipts" in window:
+        _receipts(window["dspark_receipts"], requests)
     for key, side, counter in (("rdma", "decode", "port_rcv_data"),
                                ("rdma_tx", "prefill", "port_xmit_data")):
         if requests == 1 and key == "rdma_tx":

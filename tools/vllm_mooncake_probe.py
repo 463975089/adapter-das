@@ -34,6 +34,79 @@ class EngineBusyError(ValueError):
     """All required scheduler gauges exist, but the service has not drained."""
 
 
+_DSPARK_WORKER = (
+    r"\(Worker_DP(?P<dp>0|[1-9][0-9]*)_EP(?P=dp) pid=(?P<pid>[1-9][0-9]*)\) "
+    r"INFO [0-9:., -]+\[mooncake_layer_split\.py:[0-9]+\] DSpark Mooncake "
+)
+_DSPARK_LAYOUT = re.compile(
+    _DSPARK_WORKER + r"groups producer=False rank=0 draft=\(([0-9, ]+)\) main=\(([0-9, ]+)\)"
+)
+_DSPARK_RECEIPT = re.compile(
+    _DSPARK_WORKER + r"received req=chatcmpl-(?P<key>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+    r"-[0-9a-f]{8} transfer=xfer-(?P=key) draft_pages=\{(?P<pages>[0-9:, ]+)\} bytes=(?P<size>[1-9][0-9]*)"
+)
+
+
+def dspark_receipt_window(before: str, after: str, *, expected_requests: int, expected_decode_engines: int):
+    """Check completed D-side requests independently of producer RDMA submissions."""
+    if (type(expected_requests) is not int or type(expected_decode_engines) is not int
+            or not 0 < expected_decode_engines <= expected_requests):
+        raise ValueError("expected positive request and active decode engine counts")
+    if not before.endswith("\n") or not after.startswith(before) or not after.endswith("\n"):
+        raise ValueError("expected complete, append-only DSpark log snapshots")
+    delta = re.sub(r"\x1b\[[0-9;]*m", "", after[len(before):])
+    baseline = re.sub(r"\x1b\[[0-9;]*m", "", before)
+    workers, layout = {}, None
+    for line in baseline.splitlines():
+        if "DSpark Mooncake groups" not in line:
+            continue
+        match = _DSPARK_LAYOUT.fullmatch(line.strip())
+        if not match or match["dp"] in workers or match["pid"] in workers.values():
+            raise ValueError("missing or ambiguous DSpark decode worker")
+        workers[match["dp"]] = match["pid"]
+        draft, main = (tuple(map(int, s.rstrip(",").split(","))) for s in match.groups()[-2:])
+        if (sorted(draft + main) != list(range(len(draft) + len(main)))
+                or layout is not None and layout != (draft, main)):
+            raise ValueError("inconsistent DSpark cache group layout")
+        layout = draft, main
+    if set(workers) != set(map(str, range(expected_decode_engines))):
+        raise ValueError("incomplete DSpark decode engine set")
+
+    # The proxy's transfer UUID is the external chat request ID. Core adds
+    # an eight-hex suffix to its internal request ID. Never publish either.
+    previous = set(re.findall(r"DSpark Mooncake received req=\S+ transfer=xfer-(\S+)", baseline))
+    seen = set()
+    pages = dict.fromkeys(map(str, layout[0]), 0)
+    counts, sizes = dict.fromkeys(workers, 0), dict.fromkeys(workers, 0)
+    for line in delta.splitlines():
+        if "DSpark Mooncake groups" in line:
+            raise ValueError("DSpark worker re-registered in the scoring window")
+        if "DSpark Mooncake received" not in line:
+            continue
+        match = _DSPARK_RECEIPT.fullmatch(line.strip())
+        if not match or workers.get(match["dp"]) != match["pid"]:
+            raise ValueError("invalid DSpark receipt or worker identity")
+        if match["key"] in previous or match["key"] in seen:
+            raise ValueError("duplicate DSpark request or transfer")
+        seen.add(match["key"])
+        groups = set()
+        for pair in match["pages"].split(","):
+            item = re.fullmatch(r"\s*([0-9]+):\s*([1-9][0-9]*)", pair)
+            if not item or item[1] not in pages or item[1] in groups:
+                raise ValueError("invalid DSpark draft group or page count")
+            groups.add(item[1])
+            pages[item[1]] += int(item[2])
+        if groups != pages.keys():
+            raise ValueError("missing DSpark draft groups")
+        counts[match["dp"]] += 1
+        sizes[match["dp"]] += int(match["size"])
+    if len(seen) != expected_requests or not all(counts.values()):
+        raise ValueError("unexpected DSpark request count or inactive decode engine")
+    return dict(verdict="PASS", requests=sum(counts.values()), unique_transfers=len(seen),
+                decode_engines=len(workers), draft_groups=list(layout[0]), draft_pages=pages,
+                draft_bytes=sum(sizes.values()), requests_per_engine=counts, draft_bytes_per_engine=sizes)
+
+
 class _Snapshot(dict):
     """Keep the existing totals API and the series behind each scrape."""
 

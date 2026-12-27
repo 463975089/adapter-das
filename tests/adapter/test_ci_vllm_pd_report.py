@@ -87,6 +87,27 @@ def _pair():
 
 
 class TestPDReport(unittest.TestCase):
+    def test_decode_receipts_cannot_substitute_for_transfer_counts(self):
+        receipt = dict(verdict="PASS", requests=32, unique_transfers=32, decode_engines=8,
+                       draft_groups=[5, 7, 9], draft_pages={"5": 40, "7": 40, "9": 40},
+                       draft_bytes=512, requests_per_engine=dict.fromkeys(gate.RANKS, 4),
+                       draft_bytes_per_engine=dict.fromkeys(gate.RANKS, 64))
+        data = _metrics(32)
+        data["dspark_receipts"] = receipt
+        gate._transfers(data, "served", 32)
+        for field, value in (
+            ("verdict", "FAIL"), ("unique_transfers", 31), ("requests", 33),
+            ("decode_engines", 7), ("draft_groups", [5, 5, 9]),
+            ("draft_pages", {"5": 40, "7": 40}), ("draft_bytes", 511),
+            ("draft_bytes", True), ("draft_bytes_per_engine", {"0": 512}),
+            ("requests_per_engine", {**receipt["requests_per_engine"], "2": 3}),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                gate._transfers(dict(data, dspark_receipts={**receipt, field: value}), "served", 32)
+        data["prefill"][probe.TRANSFERS] = 248
+        with self.assertRaisesRegex(ValueError, "transfer count"):
+            gate._transfers(data, "served", 32)
+
     def check(self, pd, ev, *extra, rc=1, bind=True):
         raw = json.dumps(ev).encode()
         if bind:

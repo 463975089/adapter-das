@@ -14,6 +14,97 @@ PROBE = ["probe", "--model", "fixture", "--prefill", "8000", "--decode", "8001",
          "--proxy", "8002"]
 
 
+def _worker(dp, line):
+    return (f"(Worker_DP{dp}_EP{dp} pid={100 + dp}) INFO 12-28 03:27:32 "
+            f"[mooncake_layer_split.py:{line}] DSpark Mooncake ")
+
+
+def _startup(engines=2):
+    return "".join(_worker(dp, 562) + "groups producer=False rank=0 draft=(5, 7, 9) "
+                   "main=(0, 1, 2, 3, 4, 6, 8, 10, 11, 12, 13)\n" for dp in range(engines))
+
+
+def _receipt(dp, index):
+    key = f"656bc562-d0f4-4880-995f-{index:012x}"
+    return (_worker(dp, 639) + f"received req=chatcmpl-{key}-b71de859 transfer=xfer-{key} "
+            "draft_pages={5: 5, 7: 5, 9: 5} bytes=280320\n")
+
+
+def test_dspark_receipts_use_only_appended_logs_without_publishing_ids():
+    before = _startup(8) + _receipt(0, 99) + "warmup done\n"
+    delta = "".join(_receipt(i % 8, i) for i in range(32))
+    delta = delta.replace("5: 5, 7: 5, 9: 5", "9: 4, 5: 4, 7: 4", 1).replace("280320", "224256", 1)
+    delta = delta.replace("INFO", "\x1b[32mINFO\x1b[0m")
+    result = probe.dspark_receipt_window(before, before + delta, expected_requests=32, expected_decode_engines=8)
+    assert result["verdict"] == "PASS" and result["requests"] == result["unique_transfers"] == 32
+    assert result["decode_engines"] == 8 and result["draft_groups"] == [5, 7, 9]
+    assert result["draft_pages"] == {"5": 159, "7": 159, "9": 159}
+    assert result["requests_per_engine"] == {str(i): 4 for i in range(8)}
+    assert result["draft_bytes"] == 31 * 280320 + 224256
+    assert result["draft_bytes_per_engine"]["0"] == 3 * 280320 + 224256
+    assert "656bc562" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("DP1_EP1", "DP1_EP0"), ("DP1_EP1", "DP2_EP2"), ("pid=101", "pid=300"),
+    ("transfer=xfer-65", "transfer=xfer-75"), ("chatcmpl-", "cmpl-"),
+    ("b71de859", "truncated"), ("9: 5", "8: 5"), ("9: 5", "7: 5"), (", 9: 5", ""),
+    ("7: 5", "7: 0"), ("7: 5", "7: -1"), ("7: 5", "7: 1.5"), ("7: 5", "7: True"),
+    ("bytes=280320", "bytes=0"), ("bytes=280320", "bytes=-1"), ("bytes=280320", "bytes=1.5"),
+    ("mooncake_layer_split.py", "unrelated.py"), ("bytes=280320", "bytes=280320 extra"),
+])
+def test_dspark_rejects_misbound_or_malformed_receipts(old, new):
+    before = _startup()
+    after = before + _receipt(0, 0) + _receipt(1, 1).replace(old, new)
+    with pytest.raises(ValueError) as error:
+        probe.dspark_receipt_window(before, after, expected_requests=2, expected_decode_engines=2)
+    assert "656bc562" not in str(error.value)
+
+
+@pytest.mark.parametrize("fault", [
+    "rotated", "partial-before", "partial-after", "absent-layout", "worker-restart", "duplicate-layout",
+    "repeated-pid", "different-groups", "missing-main-group", "producer", "old-receipt", "duplicate-transfer",
+    "duplicate-request", "extra", "missing", "inactive", "boolean-count", "no-engines",
+])
+def test_dspark_requires_isolated_window_and_all_decode_engines(fault):
+    before = _startup()
+    delta = _receipt(0, 0) + _receipt(1, 1)
+    if fault == "partial-before":
+        before = before.rstrip()
+    elif fault == "absent-layout":
+        before = _startup(1)
+    elif fault == "worker-restart":
+        delta += _startup()
+    elif fault == "duplicate-layout":
+        before += _startup(1)
+    elif fault == "repeated-pid":
+        before = before.replace("pid=101", "pid=100")
+    elif fault == "different-groups":
+        before = before.replace("5, 7, 9", "5, 7, 10", 1).replace("8, 10,", "8, 9,", 1)
+    elif fault == "missing-main-group":
+        before = before.replace("6, 8,", "6,")
+    elif fault == "producer":
+        before = before.replace("producer=False", "producer=True")
+    elif fault == "old-receipt":
+        before += _receipt(1, 0)
+    elif fault.startswith("duplicate-"):
+        delta = _receipt(0, 1) + _receipt(1, 1)
+        if fault == "duplicate-transfer":
+            delta = delta.replace("b71de859", "a71de859", 1)
+    elif fault == "extra":
+        delta += _receipt(1, 2)
+    elif fault == "missing":
+        delta = _receipt(0, 0)
+    elif fault == "inactive":
+        delta = _receipt(0, 0) + _receipt(0, 1)
+    elif fault == "partial-after":
+        delta = delta.rstrip()
+    after = ("rotated\n" if fault == "rotated" else "") + before + delta
+    with pytest.raises(ValueError):
+        probe.dspark_receipt_window(before, after, expected_requests=True if fault == "boolean-count" else 2,
+                                    expected_decode_engines=0 if fault == "no-engines" else 2)
+
+
 @pytest.fixture
 def counters():
     fields = (probe.BYTES, probe.TRANSFERS, probe.EXTERNAL, *probe.ERRORS)
