@@ -28,7 +28,9 @@ def _metrics(requests):
     summary.update(model_name="served", engines_checked={"prefill": 1, "decode": 8},
                    speculative={probe.DRAFTS: 8, probe.DRAFT_TOKENS: 40, probe.ACCEPTED: 17},
                    rdma=dict(side="decode", counter_bytes=2048))
-    if requests > 1:
+    if requests == 1:
+        summary["rdma"].update(device="nic", port=1)
+    else:
         summary["rdma"].update(counter="port_rcv_data", scope="port-wide")
         summary["rdma_tx"] = dict(side="prefill", counter="port_xmit_data",
                                   scope="port-wide", counter_bytes=1024)
@@ -75,7 +77,7 @@ def _pair():
                             connector="HcuLayerSplitMooncakeConnector", transport="Mooncake RDMA",
                             hca=["nic", "nic"]),
               probe=dict(probe=dict(direct_decode_reference=True, model="served",
-                                    reference="4242", answer="4242", deltas=_metrics(1))),
+                                    reference="14321", answer="14321", deltas=_metrics(1))),
               mooncake=ev["mooncake"], graphs=dict(isolated_humaneval=graph))
     pd["prefill"].update(source_owners={str(i): str([i]) for i in range(8)},
                          swa_owners={str(i): str([f"layer.{i}"]) for i in range(8)})
@@ -148,11 +150,63 @@ class TestPDReport(unittest.TestCase):
             ("decode", "--max-cudagraph-capture-size 12"), ("decode", "-O0"),
             ("decode", "--compilation-config.cudagraph_mode=NONE"),
             ("decode", "--kv-transfer-config.kv_role=kv_both"),
+            ("decode", "--config graph.yaml"), ("decode", "--config=graph.yaml"),
+            ("decode", """--compilation-confi '{"max_decode_cudagraph_capture_tokens":12}'"""),
+            ("decode", "--moe-backen auto"), ("decode", "--tensor-parallel-siz 2"),
+            ("decode", "--spec-method ngram"), ("decode", "--spec-tokens 3"),
+            ("decode", "--spec-model other"), ("decode", "--model other"),
+            ("prefill", "--load-format dummy"), ("decode", "--load_format=DUMMY"),
+            ("decode", "--load-format $FORMAT"), ("prefill", "-ep"),
+            ("decode", "--load-format dummy --load-format auto"),
+            ("decode", "--help"), ("decode", "-dp 8"), ("decode", "--host"),
+            ("decode", "&& echo done"),
         ):
             with self.subTest(flag=flag):
                 pd, ev = _pair()
                 pd[side]["command"] += " " + flag
                 self.check(pd, ev)
+
+    def test_launch_forms_and_legacy_placeholder(self):
+        pd, ev = _pair()
+        cmd = pd["decode"]["command"].replace("--speculative-config", "-sc")
+        cmd = cmd.replace("--data-parallel-size=8", "-dp 8").replace("--enable-expert-parallel", "-ep")
+        cmd = ('VLLM_HOST_IP="$D_IP" exec ' + cmd
+               + " --dtype bfloat16 --load-format safetensors --max_model_len -1")
+        pd["decode"]["command"] = cmd
+        self.check(pd, ev, rc=0)
+        pd["decode"]["command"] = "echo " + cmd
+        self.check(pd, ev)
+        pd["decode"]["command"] = cmd.replace("/decode/weights", '"$MODEL"')
+        self.check(pd, ev)
+        self.check(pd, ev, "--historical", rc=2)
+
+    def test_probe_receipt_and_rx_endpoint(self):
+        pd, ev = _pair()
+        direct = pd["probe"]["probe"]
+        for answer in ("10000", "99999"):
+            direct.update(reference=answer, answer=answer)
+            self.check(pd, ev, rc=0)
+        for answer in ("ERROR", "1234", "01234", "100000", "12345 ", 12345):
+            with self.subTest(answer=answer):
+                direct.update(reference=answer, answer=answer)
+                self.check(pd, ev)
+        for change in ({"device": "wrong"}, {"port": 0}, {"port": True}, {"port": "1"}):
+            with self.subTest(change=change):
+                pd, ev = _pair()
+                pd["probe"]["probe"]["deltas"]["rdma"].update(change)
+                self.check(pd, ev)
+        for field in ("port", "device"):
+            pd, ev = _pair()
+            del pd["probe"]["probe"]["deltas"]["rdma"][field]
+            self.check(pd, ev)
+
+    def test_installed_core_matches_deployment(self):
+        for side in gate.SIDES:
+            pd, ev = _pair()
+            pd[side]["packages"] = {"vllm": CORE}
+            self.check(pd, ev, rc=0)
+            pd[side]["packages"]["vllm"] = "0.33.0"
+            self.check(pd, ev)
 
     def test_digest_and_isolated_window(self):
         pd, ev = _pair()

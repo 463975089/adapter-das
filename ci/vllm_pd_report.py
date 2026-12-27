@@ -25,6 +25,8 @@ from tools.vllm_pd_checkpoint import compare
 RANKS = set(map(str, range(8)))
 SIDES = ("prefill", "decode")
 WIDTH = 5
+AXES = {"pcp": "prefill-context", "dp": "data", "tp": "tensor",
+        "pp": "pipeline", "dcp": "decode-context"}
 
 
 def _require(condition, reason):
@@ -71,6 +73,8 @@ def _identity(pd, args, digest):
             _require(_integer(node["device_count"]) == 8, "expected eight devices per node")
         if not args.historical or "runtime" in node:
             _require(node["runtime"] == runtime, "mixed node runtime")
+        if "packages" in node:
+            _require(node["packages"]["vllm"] == runtime["core"], "installed vLLM mismatch")
     scans = [node.get("current_scan", node.get("ready")) for node in nodes]
     compare(*scans)
     if any("prior_full_scan" in node for node in nodes):
@@ -85,65 +89,89 @@ def _identity(pd, args, digest):
         _require(left == right and re.fullmatch(r"[0-9a-f]{64}", left), "shard digest mismatch")
 
 
-def _launch(node, side, model, served, hca, capture):
+def _serve_options(argv):
+    # Only accept complete option names for this profile. Core accepts unique
+    # abbreviations, YAML and dotted overrides that cannot safely be ignored.
+    aliases = {f"-{axis}": f"--{name}-parallel-size" for axis, name in AXES.items()}
+    aliases.update({"-ep": "--enable-expert-parallel", "-sc": "--speculative-config", "-cc": "--compilation-config",
+                    "-q": "--quantization", "-asc": "--api-server-count"})
+    flags = {
+        "--enforce-eager", "--enable-expert-parallel", "--enable-layer-split", "--cudagraph-metrics",
+        "--language-model-only", "--enable-auto-tool-choice", "--trust-remote-code", "--numa-bind",
+        "--enable-prefix-caching", "--no-enable-prefix-caching", "--disable-custom-all-reduce",
+        "--enable-log-requests", "--no-enable-log-requests",
+        "--async-scheduling", "--no-async-scheduling", "--enable-chunked-prefill", "--no-enable-chunked-prefill",
+    }
+    values = set(aliases.values()) | {
+        "--served-model-name", "--all2all-backend", "--moe-backend", "--kv-transfer-config",
+        "--host", "--port", "--tool-call-parser", "--reasoning-parser", "--engram-config",
+        "--max-model-len", "--max-num-seqs", "--max-num-batched-tokens", "--kv-cache-memory-bytes",
+        "--kv-cache-dtype", "--dtype", "--gpu-memory-utilization", "--seed", "--block-size",
+        "--load-format", "--model-loader-extra-config", "--safetensors-load-strategy",
+        "--safetensors-prefetch-num-threads",
+        "--safetensors-prefetch-block-size", "--distributed-executor-backend",
+        "--attention-backend", "--attention-config", "--tokenizer", "--tokenizer-mode",
+    }
+    options = {}
+    args = iter(argv)
+    for token in args:
+        name, sep, value = token.partition("=")
+        name = aliases.get(name, name.replace("_", "-"))
+        _require(name not in options, f"duplicate {name}")
+        if name in flags:
+            _require(not sep, f"invalid {name} flag")
+            options[name] = True
+        else:
+            _require(name in values, f"unverified serve option: {name}")
+            if not sep:
+                value = next(args, "")
+            _require(value and (not value.startswith("-") or value == "-1"), f"missing value for {name}")
+            options[name] = value
+    load_format = options.get("--load-format", "auto")
+    _require(re.fullmatch(r"[A-Za-z0-9_-]+", load_format) and load_format.lower() != "dummy",
+             "unverified weight format")
+    return options
+
+
+def _launch(node, side, model, served, hca, capture, *, historical):
     # Read the actual invocation. Never execute saved commands or expand shell variables.
     cmd = node["command"]
     argv = shlex.split(cmd) if isinstance(cmd, str) else cmd
     i = argv.index("vllm")
-    _require(argv[i + 1] == "serve" and (argv[i + 2] == "$MODEL"
+    prefix = argv[:i]
+    if prefix and prefix[-1] == "exec":
+        prefix = prefix[:-1]
+    _require(all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^;&|<>\s]+", arg) for arg in prefix),
+             f"unexpected {side} launch prefix")
+    _require(argv[i + 1] == "serve" and ((historical and argv[i + 2] == "$MODEL")
              or Path(argv[i + 2]).name == model), f"{side} checkpoint mismatch")
-    tokens = []
-    flags = {"--enforce-eager", "--enable-expert-parallel", "--enable-layer-split", "--cudagraph-metrics"}
-    for token in argv[i + 3:]:
-        if not token.startswith("-"):
-            tokens.append(token)
-            continue
-        name, sep, value = token.partition("=")
-        name = name.replace("_", "-")
-        if name in flags:
-            _require(not sep and name not in tokens, f"invalid {name} flag")
-        _require(not name.startswith("--no-") or "--" + name[5:] not in flags,
-                 f"contradictory flag {name}")
-        _require(not name.startswith(("-cc.", "--compilation-config.", "--kv-transfer-config.",
-                                      "-sc.", "--speculative-config.", "--max-cudagraph-",
-                                      "--optimization-level", "-O"))
-                 and ("cudagraph" not in name or name == "--cudagraph-metrics"),
-                 "unaccounted configuration override")
-        tokens.append(name)
-        if sep:
-            tokens.append(value)
-
-    def option(*names, default=None):
-        indices = [j for j, t in enumerate(tokens) if t in names]
-        _require(len(indices) <= 1, f"duplicate {names[0]}")
-        return tokens[indices[0] + 1] if indices else default
+    options = _serve_options(argv[i + 3:])
 
     producer = side == "prefill"
-    _require(option("--served-model-name") == served and "--enable-expert-parallel" in tokens,
+    _require(options["--served-model-name"] == served and "--enable-expert-parallel" in options,
              f"{side} served model or EP mismatch")
     expected_a2a = "deepep_high_throughput" if producer else "deepep_low_latency"
-    _require(option("--all2all-backend") == expected_a2a
-             and option("--moe-backend") == "deep_gemm", f"wrong {side} EP or MoE backend")
-    for axis, name in (("pcp", "prefill-context"), ("dp", "data"), ("tp", "tensor"),
-                       ("pp", "pipeline"), ("dcp", "decode-context")):
+    _require(options["--all2all-backend"] == expected_a2a
+             and options["--moe-backend"] == "deep_gemm", f"wrong {side} EP or MoE backend")
+    for axis, name in AXES.items():
         expected = "8" if axis == ("pcp" if producer else "dp") else "1"
-        _require(option(f"-{axis}", f"--{name}-parallel-size", default="1") == expected,
+        _require(options.get(f"--{name}-parallel-size", "1") == expected,
                  f"wrong {side} {axis} size")
-    _require(("--enforce-eager" in tokens) == producer, "unexpected graph policy")
-    _require(("--enable-layer-split" in tokens) == producer, "unexpected layer split policy")
+    _require(("--enforce-eager" in options) == producer, "unexpected graph policy")
+    _require(("--enable-layer-split" in options) == producer, "unexpected layer split policy")
     if not producer:
-        _require("--cudagraph-metrics" in tokens, "missing decode graph metrics")
-    spec = _json(option("--speculative-config", "-sc"))
+        _require("--cudagraph-metrics" in options, "missing decode graph metrics")
+    spec = _json(options["--speculative-config"])
     _require(spec["method"] == "dspark" and _integer(spec["num_speculative_tokens"]) == WIDTH,
              f"wrong {side} speculative config")
-    kv = _json(option("--kv-transfer-config"))
+    kv = _json(options["--kv-transfer-config"])
     extra = kv["kv_connector_extra_config"]
     _require(kv["kv_connector"] == "HcuLayerSplitMooncakeConnector"
              and kv["kv_connector_module_path"] == "hcu_vllm_das.mooncake_layer_split"
              and kv["kv_role"] == ("kv_producer" if producer else "kv_consumer")
              and extra["hcu_dspark_context"] is True and extra["device_name"] == hca,
              f"{side} connector mismatch")
-    cc = option("-cc", "--compilation-config")
+    cc = options.get("--compilation-config")
     if producer or capture is None:
         _require(cc is None, "capture override in default arm")
     else:
@@ -162,7 +190,8 @@ def _topology(pd, served, args):
     _require(isinstance(topology["hca"], list), "missing HCA list")
     for side, hca in zip(SIDES, topology["hca"], strict=True):
         _require(isinstance(hca, str) and hca.strip(), "missing HCA")
-        _launch(pd[side], side, pd["model"], served, hca, args.capture_tokens)
+        _launch(pd[side], side, pd["model"], served, hca, args.capture_tokens,
+                historical=args.historical)
     # P metrics are aggregated under one engine. Verify the eight actual owners separately.
     for name in ("source_owners", "swa_owners"):
         owners = pd["prefill"][name]
@@ -259,8 +288,11 @@ def validate(args):
     _topology(pd, model, args)
     direct = pd["probe"]["probe"]
     _require(direct["direct_decode_reference"] is True and direct["model"] == model
-             and isinstance(direct["answer"], str) and direct["answer"].strip()
+             and re.fullmatch(r"[1-9][0-9]{4}", direct["answer"])
              and direct["answer"] == direct["reference"], "direct/proxy mismatch")
+    rx = direct["deltas"]["rdma"]
+    _require(rx["device"] == pd["topology"]["hca"][1] and _integer(rx["port"], 1),
+             "probe RDMA endpoint mismatch")
     _transfers(direct["deltas"], model, 1)
     _evaluation(ev)
     _require(ev["mooncake"] == pd["mooncake"] and ev["graphs"] == pd["graphs"]["isolated_humaneval"],

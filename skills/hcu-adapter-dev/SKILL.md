@@ -234,6 +234,24 @@ P 端按层划分、eager、DeepEP 高吞吐，D 端 DeepEP 低延时，两端�
 手动或复用工作流时独立传入 run_id、arch、adapter_sha、plugin_sha、
 core_version、tools_sha。部署与采集工具的提交号分别填完整 40 位。
 
+双端节点摘要取自各自采集记录，至少包含实际 command、node_id、device_count、
+runtime、权重校验，P 端还需 source_owners 和 swa_owners。节点标识取自宿主机。
+工具结果按 D 直连、代理顺序提供。用新目录打包，再将该目录内的两个 JSON
+作为同一个产物上传。严格验收失败时保留证据和失败状态。采集服务仅接受能解析的
+完整参数与已登记的官方短参数，禁止外部配置文件、未登记的缩写或假权重。
+
+```bash
+python -m tools.vllm_pd_bundle --prefill p.json --decode d.json \
+  --direct receipt.json --tools direct-tool.json proxy-tool.json \
+  --evalscope "$EVAL" --arch "$ARCH" --model "$CHECKPOINT_NAME" \
+  --hca "$P_HCA" "$D_HCA" --ports "$P_PORT" "$D_PORT" \
+  --adapter "$RUNTIME_ADAPTER" --plugin "$RUNTIME_PLUGIN" \
+  --core "$VLLM_VERSION" --adapter-tools "$TOOLS_COMMIT" \
+  --expected-graph-mode FULL_AND_PIECEWISE --out "$NEW_BUNDLE"
+```
+
+已归档的原始报告可直接复核。
+
 ```bash
 python -m ci.vllm_pd_report "$PD" "$EVAL" --arch "$ARCH" \
   --adapter "$RUNTIME_ADAPTER" --plugin "$RUNTIME_PLUGIN" \
