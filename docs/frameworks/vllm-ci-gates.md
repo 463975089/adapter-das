@@ -342,6 +342,11 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 用 `--compare-graphs` 顺序执行 eager 和默认图模式。两次启动均要求 G1–G4、两个 PP
 阶段和预热后 G2–G4 窗口内的 MTP3 草稿、接受总数与逐位置增量通过。
 G5 要求默认图模式实际分派 FULL 和 PIECEWISE，并核对两次短输入响应。
+两次启动还要通过 `tools` 检查。用清单中的 Qwen3.6-35B-A3B 通用思考参数，
+分别请求普通和流式自动工具调用。每次都要求思考用量有效、生成一次工具起始标记、
+解析一次正确调用。起始标记 ID 来自当前权重的 `tokenizer.json`。
+只记录计数和检查结果，不输出 token 序列、思考文本或函数参数。
+工具请求安排在图和 MTP 计量窗口之后，避免将工具流量计入已有指标。
 在任务附件的 `workflow-summary.json` 和对应模型的 `eager/result.json`、
 `default/result.json` 查看结果。这是 L2 冒烟测试，HumanEval 32 题精度需独立验收。
 

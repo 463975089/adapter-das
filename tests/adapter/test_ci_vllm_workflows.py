@@ -129,9 +129,15 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(weights=precision), tempfile.TemporaryDirectory() as tmp:
                 root, lane = Path(tmp), "vllm-pp-mtp-" + precision
                 mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
-                gates = dict.fromkeys((*GATES, "MTP", "G5-graph"), "PASS")
+                gates = dict.fromkeys((*GATES, "MTP", "G5-graph", "tools"), "PASS")
+                settings = json.loads((ROOT / "tests/manifests/vllm_pp_mtp_v036.json").read_text())
+                config = next(m["tool_probe"] for m in settings["models"] if m["id"] == mid)
+                receipt = dict(tool_choice="auto", tool_ok=True, structured_ok=True, reasoning_usage_ok=True,
+                               tool_call_count=1, matching_call_count=1, generated_tool_starts=1,
+                               finish_reason="tool_calls", presence_penalty=1.5, has_reasoning=True)
                 summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}}
                 case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=precision == "fp8",
+                            tool_probe=config, tools=dict(normal=receipt, stream=dict(receipt, stream=True)),
                             model_path="/models/q36", model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
                             verdict="PASS", runtime={"dtype": "bfloat16"}, gates=gates,
                             speculation=dict(pp_ranks=[0, 1], drafts=4, draft_tokens=12,
@@ -141,11 +147,19 @@ class WorkflowTests(unittest.TestCase):
                     path = root / mid / mode / "result.json"
                     path.parent.mkdir(parents=True)
                     self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
-                    case["command"] = ["--enforce-eager" if mode == "eager" else "--cudagraph-metrics"]
+                    case["command"] = ["--enforce-eager" if mode == "eager" else "--cudagraph-metrics",
+                                       "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"]
                     case["served_model_name"] = "ci-" + mode
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
                 for faults in ({"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
+                               {"tools": {"normal": receipt}},
+                               {"tools": {"normal": receipt, "stream": receipt}},
+                               {"tools": dict(case["tools"], normal=dict(receipt, generated_tool_starts=2))},
+                               {"tools": dict(case["tools"], normal=dict(receipt, tool_call_count=True))},
+                               {"tools": dict(case["tools"], normal=dict(receipt, presence_penalty=0))},
+                               {"tools": dict(case["tools"], normal=dict(receipt, parallel_tool_calls=False))},
+                               {"tool_probe": dict(config, seed=123)},
                                {"command": ["--enforce-eager"]}, {"served_model_name": "ci-eager"},
                                {"model_config_sha256": "b" * 64}, {"devices": [1, 2, 3, 4]},
                                {"speculation": dict(case["speculation"], accepted_by_position=[3, 2, True])},

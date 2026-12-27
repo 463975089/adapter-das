@@ -44,13 +44,35 @@ def validate(report):
     return report
 
 
+def _tool_evidence(run, config):
+    command = run["command"]
+    if (run["tool_probe"] != config or "--enable-auto-tool-choice" not in command
+            or command.count("--tool-call-parser") != 1
+            or command[command.index("--tool-call-parser") + 1:][:1] != [config["parser"]]):
+        return False
+    for mode in ("normal", "stream"):
+        receipt = run["tools"][mode]
+        if (not isinstance(receipt, dict) or receipt.get("stream", False) is not (mode == "stream")
+                or receipt.get("parallel_tool_calls", True) is not True
+                or receipt["tool_choice"] != "auto" or receipt["finish_reason"] != "tool_calls"
+                or receipt["presence_penalty"] != config["presence_penalty"]
+                or not all(receipt[key] is True for key in (
+                    "tool_ok", "structured_ok", "has_reasoning", "reasoning_usage_ok"))
+                or not all(type(receipt[key]) is int and receipt[key] == 1 for key in (
+                    "tool_call_count", "matching_call_count", "generated_tool_starts"))):
+            return False
+    return True
+
+
 def validate_pp_mtp(report, root, suite):
     """Bind a paired L2 result to the requested weight format and both runs."""
     precision = suite.rsplit("-", 1)[-1]
     mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
-    checks = (*GATES, "MTP", "G5-graph")
+    checks = (*GATES, "MTP", "G5-graph", "tools")
     problems = []
     try:
+        manifest = json.loads(MANIFEST.with_name("vllm_pp_mtp_v036.json").read_text(encoding="utf-8"))
+        config = {case["id"]: case["tool_probe"] for case in manifest["models"]}[mid]
         if (report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
@@ -73,6 +95,8 @@ def validate_pp_mtp(report, root, suite):
                     or run["runtime"]["dtype"] != "bfloat16"
                     or any(run["gates"][key] != "PASS" for key in (*GATES, "MTP"))):
                 problems.append(f"{mode} configuration or gates")
+            if run["gates"]["tools"] != "PASS" or not _tool_evidence(run, config):
+                problems.append(f"{mode} tool calls")
             spec = run["speculation"]
             positions = spec["accepted_by_position"]
             counts = (spec["drafts"], spec["draft_tokens"], spec["accepted_tokens"], *positions)

@@ -147,6 +147,8 @@ def server_argv(case, path, port, model_name):
         command.extend(["--kv-cache-memory-bytes", str(case["kv_cache_memory_bytes"])])
     if case.get("enable_expert_parallel"):
         command.append("--enable-expert-parallel")
+    if "tool_probe" in case:
+        command.extend(["--enable-auto-tool-choice", "--tool-call-parser", case["tool_probe"]["parser"]])
     return command
 
 
@@ -500,10 +502,32 @@ def wait_graph_metrics(log_file, process, timeout=30):
         time.sleep(1)
 
 
+def exercise_tools(config, path, port, name):
+    """Require both transports to produce one call with the checkpoint's own marker."""
+    from tools.vllm_tool_probe import run_probe
+
+    tokenizer = json.loads((path / "tokenizer.json").read_text(encoding="utf-8"))
+    ids = [t.get("id") for t in tokenizer.get("added_tokens", [])
+           if isinstance(t, dict) and t.get("content") == config["start_token"]]
+    if len(ids) != 1 or type(ids[0]) is not int or ids[0] < 0:
+        raise SuiteError("expected a unique tool start token in the installed checkpoint")
+    options = [str(port), name, "--compute-order", "--require-reasoning-usage",
+               "--tool-start-token-id", str(ids[0])]
+    for key in ("temperature", "top_p", "top_k", "presence_penalty", "seed", "max_tokens"):
+        options.extend(["--" + key.replace("_", "-"), str(config[key])])
+    evidence = {}
+    for mode, args in (("normal", []), ("stream", ["--stream"])):
+        try:
+            evidence[mode] = run_probe(options + args)
+        except (OSError, ValueError) as exc:
+            evidence[mode] = {"tool_ok": False, "error": type(exc).__name__}
+    return evidence
+
+
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     return {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-            for key in (*GATES, "MTP", "sampling")
+            for key in (*GATES, "MTP", "sampling", "tools")
             if key in GATES or key in left or key in right}
 
 
@@ -665,6 +689,13 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 if not case.get("eager"):
                     result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
                     result["gates"]["G5-graph"] = result["graphs"]["verdict"]
+            if "tool_probe" in case:
+                result["gates"]["tools"] = "FAIL"
+                result["tool_probe"] = case["tool_probe"]
+                evidence = exercise_tools(case["tool_probe"], path, port, name)
+                result["tools"] = evidence
+                if all(evidence[key]["tool_ok"] is True for key in ("normal", "stream")):
+                    result["gates"]["tools"] = "PASS"
             if observe:
                 from tools import vllm_observation
 
@@ -722,6 +753,19 @@ def load_models(path):
             limit = model["chat_max_tokens"]
             if type(limit) is not int or limit < 1 or (length != -1 and limit >= length):
                 raise SuiteError(f"invalid chat_max_tokens: {mid}")
+        if "tool_probe" in model:
+            probe = model["tool_probe"]
+            if (not isinstance(probe, dict) or not model.get("reasoning_parser")
+                    or not all(isinstance(probe.get(k), str) and probe[k].strip()
+                               for k in ("parser", "start_token"))
+                    or not re.fullmatch(r"[a-z0-9_]+", probe["parser"])
+                    or not all(type(probe.get(k)) is int for k in ("top_k", "seed", "max_tokens"))
+                    or not all(type(probe.get(k)) in (int, float)
+                               for k in ("temperature", "top_p", "presence_penalty"))
+                    or not 0 <= probe["temperature"] < float("inf") or not 0 < probe["top_p"] <= 1
+                    or not -2 <= probe["presence_penalty"] <= 2 or probe["top_k"] < -1
+                    or probe["max_tokens"] < 1 or (length != -1 and probe["max_tokens"] >= length)):
+                raise SuiteError(f"invalid tool_probe: {mid}")
         if "kv_cache_memory_bytes" in model:
             budget = model["kv_cache_memory_bytes"]
             if type(budget) is not int or budget <= 0:

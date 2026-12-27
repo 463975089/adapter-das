@@ -180,7 +180,8 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
     return result
 
 
-def main():
+def run_probe(argv=None):
+    """Run one CLI or model-suite request and return only the safe receipt."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int)
     parser.add_argument("model")
@@ -208,7 +209,7 @@ def main():
                         help="Require a positive reasoning token count within the completion length")
     parser.add_argument("--compute-order", action="store_true",
                         help="Derive the ID before making the same structured call")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.cache_salt == "":
         parser.error("--cache-salt must be a non-empty string")
     if args.presence_penalty is not None and not -2 <= args.presence_penalty <= 2:
@@ -275,7 +276,7 @@ def main():
         try:
             reply = stream_reply(response, markers=markers) if args.stream else json.load(response)
         except (ValueError, TypeError, IncompleteRead):
-            raise SystemExit("invalid or incomplete SSE response" if args.stream
+            raise ValueError("invalid or incomplete SSE response" if args.stream
                              else "empty or invalid JSON response") from None
     result = check_call(reply, require_thinking=not args.without_thinking,
                         tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
@@ -294,6 +295,14 @@ def main():
         result["stream"] = True
     if args.no_parallel_tool_calls:
         result["parallel_tool_calls"] = False
+    return result
+
+
+def main():
+    try:
+        result = run_probe()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     print(json.dumps(result))
     if not result["tool_ok"]:
         raise SystemExit(1)

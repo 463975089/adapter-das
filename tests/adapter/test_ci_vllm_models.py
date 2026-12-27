@@ -349,6 +349,37 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertNotIn("--enforce-eager", commands[0])
         self.assertEqual(bf16["chat_max_tokens"], fp8["chat_max_tokens"])
         self.assertEqual(bf16["mtp"], 3)
+        self.assertIn("--enable-auto-tool-choice", commands[0])
+        self.assertEqual(commands[0][commands[0].index("--tool-call-parser") + 1], "qwen3_coder")
+        self.assertNotIn("--presence-penalty", commands[0])
+
+    def test_tool_gate_uses_checkpoint_marker_and_checks_both_transports(self):
+        case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            data = {"added_tokens": [{"id": 12345, "content": "<tool_call>"}]}
+            (path / "tokenizer.json").write_text(json.dumps(data))
+            with patch("tools.vllm_tool_probe.run_probe", side_effect=[
+                {"tool_ok": False}, {"tool_ok": True},
+            ]) as probe:
+                evidence = suite.exercise_tools(case["tool_probe"], path, 8000, "ci-model")
+            self.assertFalse(evidence["normal"]["tool_ok"])
+            self.assertTrue(evidence["stream"]["tool_ok"])
+            self.assertEqual(probe.call_count, 2)
+            for stream, call in enumerate(probe.call_args_list):
+                argv = call.args[0]
+                self.assertEqual(argv[:2], ["8000", "ci-model"])
+                self.assertEqual("--stream" in argv, bool(stream))
+                self.assertNotIn("--no-parallel-tool-calls", argv)
+                for key, value in (("--tool-start-token-id", "12345"), ("--presence-penalty", "1.5"),
+                                   ("--top-p", "0.95"), ("--top-k", "20"), ("--seed", "0")):
+                    self.assertEqual(argv[argv.index(key) + 1], value)
+            data["added_tokens"].append({"id": 56789, "content": "<tool_call>"})
+            (path / "tokenizer.json").write_text(json.dumps(data))
+            with self.assertRaises(suite.SuiteError):
+                suite.exercise_tools(case["tool_probe"], path, 8000, "ci-model")
+        failed = suite._paired_gates({"gates": {"tools": "PASS"}}, {"gates": {}})
+        self.assertEqual(failed["tools"], "FAIL")
 
     @staticmethod
     def _mtp_metrics(drafts=6, positions=(5, 3, 1), name="ci-test"):
