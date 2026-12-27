@@ -94,7 +94,11 @@ L2 对比 eager 和默认图时先看 `graphs.dispatches`，再看 `probe_differ
 并核对首次解析配置的原始字节。只扫头部时不能宣称权重内容一致。
 
 HumanEval 按独占窗口采集。预热、直连和工具请求结束，等指标刷新并确认空闲后
-保存 before。32 题结束再等空闲保存 after。单服务用 `--speculative-metrics D0 D1`，
+再取快照。端口复用时先核验本轮进程、启动日志及服务名，然后检查健康端点。
+直连 Python API 的图评测保留访问日志并传 `--verify-chat-window`，要求窗口内
+恰好有 32 次成功的 chat 请求。额外探针或缺失请求会阻断图验收，逐题评分仍保留。
+计数只能检查数量和状态码，仍须排除并发的其他流量。无访问日志的链路另验传输计数。
+评测前保存 before。32 题结束再等空闲保存 after。单服务用 `--speculative-metrics D0 D1`，
 双机用 `--mooncake-metrics P0 P1 D0 D1`，明确传 `--model` 的服务名和
 `--expected-decode-engines`（DP8 为 8），按配方填写 `--draft-width` 和双机的
 `--transfers-per-task`。拒绝缺失引擎、混合服务名、计数回退和非空闲窗口。

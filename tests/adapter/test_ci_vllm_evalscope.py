@@ -48,6 +48,7 @@ def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
 
 @pytest.mark.parametrize("options", [
     ["--expected-graph-mode", "PIECEWISE"], ["--graph-logs", "a", "b"],
+    ["--verify-chat-window"],
 ])
 def test_eval_graph_window_requires_explicit_mode(monkeypatch, options):
     from tools.vllm_evalscope import main
@@ -904,6 +905,44 @@ def test_activity_cli_requires_engine_count(tmp_path, monkeypatch, capsys):
         suite.main()
     assert error.value.code == 2
     assert "--require-active-decode-engines requires --expected-decode-engines" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("count,extra,passed", [
+    (32, "", True), (0, "", False), (31, "", False), (34, "", False),
+    (31, '"POST /v1/chat/completions HTTP/1.1" 500', False),
+    (32, '"POST /v1/completions HTTP/1.1" 200', False),
+    (32, '"POST /v1/responses HTTP/1.1" 200', False),
+])
+def test_eval_chat_window(tmp_path, monkeypatch, capsys, count, extra, passed):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    before, after = tmp_path / "before", tmp_path / "after"
+    request = 'INFO: 127.0.0.1:4123 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
+    old = "Graph capturing finished in 4 secs\n" + request * 2
+    before.write_text(old)
+    after.write_text(old + request * count + extra + '\n"GET /health HTTP/1.1" 200 OK\n'
+                     "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                     "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
+        "--expected-graph-mode", "FULL_AND_PIECEWISE", "--verify-chat-window",
+    ])
+    if passed:
+        # The fixture deliberately contains a truncated answer. A clean
+        # traffic window cannot turn that into a successful accuracy check.
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+    else:
+        with pytest.raises(ValueError, match="Unverified chat window"):
+            main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["chat_window"]["requests"] == count + bool(extra)
+    assert result["chat_window"]["verdict"] == ("PASS" if passed else "FAIL")
+    assert ("graphs" in result) is passed
+    assert ("unverified_graphs" in result) is not passed
+    assert result["total"] == 32
 
 
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):

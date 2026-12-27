@@ -4,9 +4,20 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
+
+
+def _chat_window(log_delta, expected):
+    """Check Uvicorn access records separately from generated answers."""
+    posts = re.findall(
+        r'"POST (/v1/(?:chat/completions|completions|responses))/?(?:\?[^"\s]*)?'
+        r' HTTP/[\d.]+"\s+([0-9]{3})\b', log_delta)
+    successful = posts.count(("/v1/chat/completions", "200"))
+    return {"expected": expected, "requests": len(posts), "successful_chat": successful,
+            "verdict": "PASS" if len(posts) == successful == expected else "FAIL"}
 
 
 def _one(root, pattern):
@@ -314,11 +325,16 @@ def main():
                         help="Verify the observed decode draft width from metrics")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="Snapshots of one server log around the isolated requests")
+    parser.add_argument("--verify-chat-window", action="store_true",
+                        help="Require one logged HTTP 200 chat request per task and "
+                             "no extra generation requests in the graph window")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
     args = parser.parse_args()
     if bool(args.graph_logs) != bool(args.expected_graph_mode):
         parser.error("--graph-logs and --expected-graph-mode must be supplied together")
+    if args.verify_chat_window and not args.graph_logs:
+        parser.error("--verify-chat-window requires --graph-logs")
     has_metrics = args.mooncake_metrics or args.speculative_metrics
     if args.speculative_metrics and args.draft_width is None:
         parser.error("--speculative-metrics requires --draft-width")
@@ -363,7 +379,14 @@ def main():
                          for path in args.graph_logs)
         result["graphs"] = graph_evidence(after, previous_log=before,
                                           expected_mode=args.expected_graph_mode)
+        if args.verify_chat_window:
+            window = _chat_window(after[len(before):], result["total"])
+            result["chat_window"] = window
+            if window["verdict"] != "PASS":
+                result["unverified_graphs"] = result.pop("graphs")
     print(json.dumps(result, indent=2))
+    if "unverified_graphs" in result:
+        raise ValueError(f"Unverified chat window: {result['chat_window']}")
     if args.graph_logs and result["graphs"]["verdict"] != "PASS":
         raise ValueError(f"Unexpected graph dispatches: {result['graphs']['dispatches']}")
     if result["truncated"] or result["empty_answers"] or (
