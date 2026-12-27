@@ -41,6 +41,7 @@ _OFFLINE_VLLM_CPU_FILES = {
     "test_vllm_deep_gemm.py",
     "test_vllm_kv_cache.py",
     "test_vllm_mhc_bridge.py",
+    "test_vllm_pp_scheduler.py",
     "test_vllm_scaled_mm_bridge.py",
     "test_vllm_scaled_mm_failed_shapes.py",
 }

@@ -223,8 +223,12 @@ jobs:
         if: inputs.suite == 'parallel'
         continue-on-error: ${{ inputs.nightly }}
         run: |
+          status=0
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" \
-            --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
+            --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel || status=1
+          unset HCU_ADAPTER_HOST VLLM_PLUGINS
+          timeout 600 python3 -m tools.vllm_pp_relay --pp 2 --out results/vllm-parallel/relay.json || status=1
+          exit "$status"
       - name: Summarize validation
         id: summary
         if: always()
@@ -258,8 +262,8 @@ jobs:
               if suite == 'upstream' and gate != 'success':
                   value['verdict'] = 'FAIL'
           if suite == 'parallel':
-              from ci.vllm_parallel_report import validate
-              value = validate(value)
+              from ci.vllm_parallel_report import validate_pair
+              value = validate_pair(value, path.parent)
           if suite.startswith('vllm-pp-mtp-'):
               from ci.vllm_parallel_report import validate_pp_mtp
               value = validate_pp_mtp(value, path.parent, suite)

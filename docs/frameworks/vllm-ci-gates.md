@@ -2,6 +2,35 @@
 
 入口全部归 Adapter，不修改 Core、Plugin 或上游测试。L1 宿主契约、L1.5 组件数值、L2 真实模型分别留证。
 
+### 同步流水线逐 token 验收
+
+0.36 的同步 PP 在采样结果到达前可能已收到草稿，导致只含草稿的行进入解码。
+参考上游 [#52179](https://github.com/vllm-project/vllm/pull/52179)
+和 [#72920](https://github.com/vllm-project/vllm/pull/72920)。
+Adapter 仅在同步 PP、多级流水线、普通生成、未指定调度器且总开关启用时
+选择 SyncPPScheduler。Core 完成分块判定后，只将本轮需要采样的请求推迟到
+结果返回的步数，其他请求仍可进入流水线。保留 Core 的更晚截止步。
+
+在装好配套 wheel 的 Adapter 根目录，用两张空闲 HCU 运行以下命令。
+每次使用新输出目录。第二条真实模型命令使用 gfx938 的 E4M3 KV 配置。
+
+```bash
+python -m tools.vllm_pp_relay --pp 2 --out results/pp-check/relay.json
+python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
+  --manifest tests/manifests/vllm_hcu_v036.json --out results/pp-check/sync \
+  --compare-graphs --no-async-scheduling pp2-mtp3
+python -m tools.vllm_model_suite --devices 0,1 --model-root /llm-models \
+  --manifest tests/manifests/vllm_hcu_v036.json --out results/pp-check/default \
+  --compare-graphs pp2-mtp3
+```
+
+`parallel` 工作流在 TP2 和 EP2 后运行第一个检查。临时构造 BF16 Llama 权重，
+用残差保留输入，令词表中每个 ID 的后继为 `(id + 7) % 128`。先发单请求，
+再发长度 1、67、12、80 的混合批次，预填充预算每步 64。五个请求各生成八个
+token，汇总时逐项重算。缺文件、次序错、返回不全或进程失败都判失败。
+这个 eager 检查只覆盖 token 传递。真实模型还要核对 MTP 计数、图调度和
+完整补全。仅首个数字相同仍按 G5 失败处理。
+
 ### EvalScope 的 DP 引擎覆盖
 
 在独占评测窗口内，预热结束且指标刷新后保存两端的 `/metrics` 快照。执行

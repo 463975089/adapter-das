@@ -82,6 +82,7 @@ class WorkflowTests(unittest.TestCase):
         parallel = next(s for s in soft if s["id"] == "parallel")
         self.assertIn('--devices "$HIP_VISIBLE_DEVICES"', parallel["run"])
         self.assertIn("vllm_parallel_models.json", parallel["run"])
+        self.assertIn("tools.vllm_pp_relay --pp 2 --out results/vllm-parallel/relay.json", parallel["run"])
         self.assertTrue(any("--devices 0 --out results/vllm-l2" in s.get("run", "") for s in job["steps"]))
 
     def test_pp_mtp_only_on_explicit_four_device_dispatch(self):
@@ -502,12 +503,25 @@ class WorkflowTests(unittest.TestCase):
 
     def test_parallel_workflow_and_card_require_all_manifest_evidence(self):
         from ci import feishu_notify as notify
+        from tools.vllm_pp_relay import BATCHES, expected
 
         steps = self.validation_steps()
         mid = "q3-30b-a3b-ep2"
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "results/vllm-parallel/summary.json"
             path.parent.mkdir(parents=True)
+            relay = path.with_name("relay.json")
+            tokens = [[expected(length) for length in batch] for batch in BATCHES]
+            path.write_text(json.dumps(self.parallel_report()))
+            for bad in (None, "{", {"pp": 3, "tokens": tokens}, {"pp": 2, "tokens": tokens[:1]},
+                        {"pp": 2, "tokens": [tokens[0], tokens[1][::-1]]}):
+                if bad is not None:
+                    relay.write_text(bad if isinstance(bad, str) else json.dumps(bad))
+                outputs = self.summarize(steps, temp, "parallel", "success")
+                result = json.loads(outputs["summary"])
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertEqual(result["items"]["sync-pp2"], "FAIL")
+            relay.write_text(json.dumps({"pp": 2, "tokens": tokens}))
             for missing in (None, "item", "model", "G4-long", "invalid", "failed", "models"):
                 with self.subTest(missing=missing):
                     report = self.parallel_report()

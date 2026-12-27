@@ -44,6 +44,24 @@ def validate(report):
     return report
 
 
+def validate_pair(report, root):
+    """Require token IDs from this attempt alongside real TP and EP model checks."""
+    from tools.vllm_pp_relay import check
+
+    report = validate(report)
+    try:
+        relay = json.loads((root / "relay.json").read_text(encoding="utf-8"))
+        if relay["pp"] != 2:
+            raise ValueError("expected PP2")
+        check(relay["tokens"])
+    except (OSError, ValueError, KeyError, TypeError):
+        report["items"]["sync-pp2"] = "FAIL"
+        report["verdict"] = "FAIL"
+    else:
+        report["items"]["sync-pp2"] = "PASS"
+    return report
+
+
 def _tool_evidence(run, config):
     command = run["command"]
     if (not isinstance(command, list) or run["tool_probe"] != config or "--enable-auto-tool-choice" not in command

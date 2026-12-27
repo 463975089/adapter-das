@@ -174,6 +174,7 @@
   "tests/adapter/test_vllm_deep_gemm.py",
   "tests/adapter/test_vllm_kv_cache.py",
   "tests/adapter/test_vllm_mhc_bridge.py",
+  "tests/adapter/test_vllm_pp_scheduler.py",
   "tests/adapter/test_vllm_scaled_mm_bridge.py",
   "tests/adapter/test_vllm_scaled_mm_failed_shapes.py",
   "tests/adapter/test_wna16_channel_moe.py",

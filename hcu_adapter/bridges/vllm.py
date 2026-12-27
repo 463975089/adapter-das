@@ -424,6 +424,17 @@ def _configure_v41_graph_default(config):
 
 def _configure_036_defaults(config):
     """Apply only measured HCU limits, before Core resolves its worker."""
+    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
+        from hcu_adapter.infra import hcu_env
+
+        scheduler = config.scheduler_config
+        if (scheduler.async_scheduling is False
+                and scheduler.scheduler_cls is None
+                and config.model_config.runner_type == "generate"
+                and not config.model_config.is_diffusion
+                and hcu_env.vllm_custom_ops_allowed()):
+            scheduler.scheduler_cls = "hcu_adapter.bridges.vllm_pp_scheduler.SyncPPScheduler"
+
     if getattr(config.parallel_config, "decode_context_parallel_size", 1) <= 1:
         return
     spec = getattr(config, "speculative_config", None)

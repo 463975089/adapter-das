@@ -7,6 +7,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+同步 PP 升级时先用 `python -m tools.vllm_pp_relay --pp 2 --out relay.json`
+核对独立请求、混合批次和分块预填充的 40 个 token，再按相同权重与 KV 格式
+比较默认调度和 `--no-async-scheduling` 下的 PP2+MTP3。保留默认服务参数。
+若看到 `num_scheduled_tokens_np >= num_logits` 断言，先检查草稿与采样
+token 到达的先后顺序，再查通信超时。禁止通过关闭图或把整条流水线串行化过关。
+升级 Core 时先复查上游 #52179 和 #72920，原生调度通过以上回归后移除
+0.36 的 SyncPPScheduler。自定义调度器、异步和总开关关闭时保留原行为。
+
 L1.5 的 PR 作业保留单卡。夜测用 `tools.vllm_upstream_matrix` 在四张已分配的卡上
 并行跑两个单卡分片和独立的 TP2 preload。按清单核对每个节点、回退开关、上游提交和
 运行环境。单组 observe 返回 0 也可能有失败，夜测按汇总的 verdict 判定。
