@@ -21,7 +21,32 @@ def _host(value):
     raise argparse.ArgumentTypeError("expected a hostname or IP address without a URL or port")
 
 
-def stream_reply(response):
+class _ToolMarkers:
+    """Count generated marker tokens without retaining or exporting token IDs."""
+
+    def __init__(self, marker):
+        self.marker = marker
+        self.total = self.starts = 0
+        self.valid = True
+
+    def observe(self, choice):
+        ids = choice.get("token_ids")
+        if ids is None:  # Role and finish chunks may have no generated tokens.
+            return
+        if not isinstance(ids, list) or any(type(i) is not int or i < 0 for i in ids):
+            self.valid = False
+            return
+        self.total += len(ids)
+        self.starts += ids.count(self.marker)
+
+    def count(self, usage):
+        expected = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        if self.valid and type(expected) is int and expected == self.total > 0:
+            return self.starts
+        return None
+
+
+def stream_reply(response, *, markers=None):
     """Reassemble one OpenAI chat stream without exporting assistant text."""
     reasoning, fragments = [], []
     finish = usage = None
@@ -51,6 +76,8 @@ def stream_reply(response):
         choice = choices[0]
         if not isinstance(choice, dict) or type(choice.get("index")) is not int or choice["index"] != 0:
             raise ValueError("unexpected choice index")
+        if markers is not None:
+            markers.observe(choice)
         delta = choice.get("delta")
         if not isinstance(delta, dict):
             raise ValueError("invalid stream delta")
@@ -166,6 +193,10 @@ def main():
     parser.add_argument("--temperature", type=float, default=0)
     parser.add_argument("--top-p", type=float)
     parser.add_argument("--top-k", type=int)
+    parser.add_argument("--presence-penalty", type=float,
+                        help="Use the model card's presence penalty for this request")
+    parser.add_argument("--tool-start-token-id", type=int,
+                        help="Require one generated tool start for single-token delimiters")
     parser.add_argument("--max-tokens", type=int, default=1536)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--effort", choices=("high", "xhigh", "low"))
@@ -180,6 +211,10 @@ def main():
     args = parser.parse_args()
     if args.cache_salt == "":
         parser.error("--cache-salt must be a non-empty string")
+    if args.presence_penalty is not None and not -2 <= args.presence_penalty <= 2:
+        parser.error("--presence-penalty must be in [-2, 2]")
+    if args.tool_start_token_id is not None and args.tool_start_token_id < 0:
+        parser.error("--tool-start-token-id must be nonnegative")
 
     payload = {
         "model": args.model,
@@ -221,6 +256,12 @@ def main():
         payload["top_p"] = args.top_p
     if args.top_k is not None:
         payload["top_k"] = args.top_k
+    if args.presence_penalty is not None:
+        payload["presence_penalty"] = args.presence_penalty
+    markers = None
+    if args.tool_start_token_id is not None:
+        markers = _ToolMarkers(args.tool_start_token_id)
+        payload["return_token_ids"] = True
     if args.effort:
         payload["chat_template_kwargs"] = {"reasoning_effort": args.effort}
     if args.stream:
@@ -232,13 +273,23 @@ def main():
     )
     with urllib.request.urlopen(request, timeout=420) as response:
         try:
-            reply = stream_reply(response) if args.stream else json.load(response)
+            reply = stream_reply(response, markers=markers) if args.stream else json.load(response)
         except (ValueError, TypeError, IncompleteRead):
             raise SystemExit("invalid or incomplete SSE response" if args.stream
                              else "empty or invalid JSON response") from None
     result = check_call(reply, require_thinking=not args.without_thinking,
                         tool_choice=args.tool_choice, require_reasoning_usage=args.require_reasoning_usage)
     result["tool_choice"] = args.tool_choice
+    if args.presence_penalty is not None:
+        result["presence_penalty"] = args.presence_penalty
+    if markers is not None:
+        if not args.stream and isinstance(reply, dict):
+            choices = reply.get("choices")
+            if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+                markers.observe(choices[0])
+        count = markers.count(result["tokens"])
+        result["generated_tool_starts"] = count
+        result["tool_ok"] = result["tool_ok"] and count == 1
     if args.stream:
         result["stream"] = True
     if args.no_parallel_tool_calls:

@@ -12,6 +12,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 单独对照请求参数 `parallel_tool_calls=false` 和温度 0，每次只改变一个条件。
 不要把这些诊断选项写进默认服务命令。只记录计数，不保存或执行返回的工具参数。
 
+检查当前权重的模型说明和 `generation_config.json`。二者可能有不同的采样设置。
+通用思考模式下，Qwen3.6-27B 和 35B-A3B 的 `presence_penalty` 推荐值分别为
+0 和 1.5。在请求中用 `--presence-penalty` 单独做对照，不修改服务全局默认值。
+如果 tokenizer 把每个工具调用的起始符编码为一个独立 token，可用
+`--tool-start-token-id` 核对原始生成次数和解析后的调用次数。先从当前权重
+确认 ID。只在返回 token 数和完成用量相等时读取 `generated_tool_starts`。
+该字段为空表示证据不足，不能算作零次调用。保留相同的种子、工具模式和图配置。
+
 按 vLLM 的 L1、L1.5、L2 清单和实际调用路径安排补测。仓库级 CPU 跳过清单
 覆盖多个框架，先将节点映射到 vLLM 用例。仅被 SGLang 调用的用例单独归档，
 不为消除这些跳过项安装依赖或占用 vLLM 的卡。共享算子从 vLLM 入口复现。

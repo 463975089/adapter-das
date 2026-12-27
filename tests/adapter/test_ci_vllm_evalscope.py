@@ -340,6 +340,7 @@ def test_tool_finish_matches_official_choice(monkeypatch, capsys, mode, finish, 
         expected = dict(type="function", function=dict(name="lookup_order")) if mode == "named" else mode
         payload = json.loads(request.data)
         assert request.full_url == "http://127.0.0.1:8000/v1/chat/completions"
+        assert "presence_penalty" not in payload and "return_token_ids" not in payload
         assert "cache_salt" not in payload
         assert payload["tool_choice"] == expected
         if single:
@@ -410,6 +411,21 @@ def test_tool_rejects_invalid_host_or_empty_salt_before_request(monkeypatch, cap
 
     monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("network"))
     monkeypatch.setattr(sys, "argv", ["probe", "8000", "model", option, value])
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code == 2 and option in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option,value", [
+    ("--presence-penalty", "nan"), ("--presence-penalty", "inf"),
+    ("--presence-penalty", "-2.1"), ("--presence-penalty", "2.1"),
+    ("--tool-start-token-id", "-1"),
+])
+def test_tool_sampling_validation(monkeypatch, capsys, option, value):
+    from tools import vllm_tool_probe as probe
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("network"))
+    monkeypatch.setattr("sys.argv", ["probe", "8000", "model", option, value])
     with pytest.raises(SystemExit) as exc:
         probe.main()
     assert exc.value.code == 2 and option in capsys.readouterr().err
@@ -569,6 +585,52 @@ def test_calculated_order_keeps_tool_schema_and_sampling(monkeypatch, capsys, op
     assert 'private' not in output
     result = json.loads(output)
     assert result['tool_ok'] and result['structured_ok'] and result['has_reasoning']
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ids,count", [
+    ([82783, 88321, 4], 1), ([88321, 88321, 4], 2), ([82783, 4, 4], 0),
+    ([88321, 4], None), (None, None), ([False, 88321, 4], None),
+])
+def test_tool_generated_markers(monkeypatch, capsys, stream, ids, count):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    events = _tool_events()
+    events[-1]["usage"] = {"completion_tokens": 3}
+
+    def reply(request, timeout):
+        body = json.loads(request.data)
+        assert body["presence_penalty"] == 1.5 and body["return_token_ids"] is True
+        assert "tool_start_token_id" not in body
+        if stream:
+            events[0]["prompt_token_ids"] = [88321]
+            if ids is not None:
+                events[1]["choices"][0]["token_ids"] = ids[:1]
+                events[2]["choices"][0]["token_ids"] = ids[1:]
+            return _tool_sse(events)
+        call = dict(type="function", function=dict(name="lookup_order", arguments='{"order_id":4731}'))
+        message = dict(tool_calls=[call], reasoning="private")
+        choice = dict(message=message, finish_reason="tool_calls", token_ids=ids)
+        return io.BytesIO(json.dumps(dict(choices=[choice], prompt_token_ids=[88321],
+                                          usage=events[-1]["usage"])).encode())
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", reply)
+    argv = ["probe", "8000", "model", "--presence-penalty", "1.5", "--tool-start-token-id", "88321"]
+    monkeypatch.setattr("sys.argv", argv + (["--stream"] if stream else []))
+    if count == 1:
+        probe.main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            probe.main()
+        assert exc.value.code == 1
+    captured = capsys.readouterr()
+    for private in ("82783", "88321", "private", "hidden", "thought"):
+        assert private not in captured.out + captured.err
+    result = json.loads(captured.out)
+    assert result["generated_tool_starts"] == count
+    assert result["presence_penalty"] == 1.5
+    assert result["structured_ok"] and result["tool_ok"] == (count == 1)
 
 
 class SpeculativeWindowTests(unittest.TestCase):
