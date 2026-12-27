@@ -25,6 +25,7 @@
   "tests/adapter/test_ci_vllm_pd_checkpoint.py",
   "tests/adapter/test_ci_vllm_simulation.py",
   "tests/adapter/test_ci_vllm_upstream.py",
+  "tests/adapter/test_ci_vllm_upstream_matrix.py",
   "tests/adapter/test_vllm_capabilities.py",
   "tests/adapter/test_ci_vllm_workflows.py",
   "tests/adapter/test_common_bridge.py",
