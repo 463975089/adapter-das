@@ -22,8 +22,7 @@ class TestPDBundle(unittest.TestCase):
         self.pd, self.ev = _pair()
         self.pd["prefill"]["command"] += " --port 12121"
         self.pd["decode"]["command"] = shlex.split(self.pd["decode"]["command"]) + ["--port=12122"]
-        self.tool = dict(tool_ok=True, structured_ok=True, finish_reason="tool_calls", tool_call_count=1,
-                         matching_call_count=1, tool_choice="auto")
+        self.tool = dict(self.pd["probe"]["tools"][0], tool_choice="auto")
 
     def package(self, *, out="out", mode="FULL_AND_PIECEWISE", extra=(), rc=0):
         def save(name, value):
@@ -82,6 +81,9 @@ class TestPDBundle(unittest.TestCase):
         node["architecture"] = "gfx936"
         self.assertFalse(self.package(rc=1).exists())
         del node["architecture"]
+        node["adapter_tools"] = ADAPTER
+        self.assertFalse(self.package(rc=1).exists())
+        del node["adapter_tools"]
         del self.pd["decode"]["runtime"]
         dest = self.package(rc=1)
         record = json.loads(next(dest.glob("*-PD*.json")).read_bytes())
@@ -97,6 +99,8 @@ class TestPDBundle(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in dest.iterdir()})
 
     def test_wrong_port_hca_and_bad_probe_do_not_create_qualifying_pairs(self):
+        first = str(self.root / "first.json")
+        self.assertFalse(self.package(extra=["--tools", first, first], rc=1).exists())
         self.assertFalse(self.package(extra=["--ports", "12122", "12121"], rc=1).exists())
         self.pd["decode"]["command"] = [x.replace('"nic"', '"other"') for x in self.pd["decode"]["command"]]
         self.assertFalse(self.package(rc=1).exists())

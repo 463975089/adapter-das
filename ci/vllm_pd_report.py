@@ -48,6 +48,22 @@ def _json(data):
     return json.loads(data, object_pairs_hook=unique)
 
 
+def _check_node_labels(node, arch, tools_sha):
+    # Older collectors recorded both labels only at the report root.
+    for field, expected in (("architecture", arch), ("adapter_tools", tools_sha)):
+        if field in node:
+            _require(node[field] == expected, f"node {field} mismatch")
+
+
+def _check_tool_probes(receipts):
+    _require(isinstance(receipts, list) and len(receipts) == 2, "expected direct and proxy tool probes")
+    for route, row in zip(("direct", "proxy"), receipts):
+        _require(isinstance(row, dict) and row.get("tool_ok") is True and row.get("structured_ok") is True
+                 and row.get("finish_reason") == "tool_calls"
+                 and _integer(row.get("tool_call_count")) == 1
+                 and _integer(row.get("matching_call_count")) == 1, f"invalid {route} tool probe")
+
+
 def _identity(pd, args, digest):
     _require(pd["architecture"] == args.arch, "wrong architecture")
     runtime = pd["runtime"]
@@ -69,6 +85,7 @@ def _identity(pd, args, digest):
         _require(len(ids) == 2 and all(re.fullmatch(r"[0-9a-f]{64}", n) for n in ids),
                  "expected distinct host identifiers")
     for node in nodes:
+        _check_node_labels(node, args.arch, tools)
         if not args.historical or "device_count" in node:
             _require(_integer(node["device_count"]) == 8, "expected eight devices per node")
         if not args.historical or "runtime" in node:
@@ -311,6 +328,8 @@ def validate(args):
     model = ev["model"]
     _require(isinstance(model, str) and model.strip(), "missing served model")
     _topology(pd, model, args)
+    if not args.historical or "tools" in pd["probe"]:
+        _check_tool_probes(pd["probe"].get("tools"))
     direct = pd["probe"]["probe"]
     _require(direct["direct_decode_reference"] is True and direct["model"] == model
              and re.fullmatch(r"[1-9][0-9]{4}", direct["answer"])

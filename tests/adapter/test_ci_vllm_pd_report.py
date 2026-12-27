@@ -76,7 +76,9 @@ def _pair():
               topology=dict(prefill="PCP8 EP8 DSpark5 eager", decode="DP8 EP8 DSpark5 FULL_AND_PIECEWISE",
                             connector="HcuLayerSplitMooncakeConnector", transport="Mooncake RDMA",
                             hca=["nic", "nic"]),
-              probe=dict(probe=dict(direct_decode_reference=True, model="served",
+              probe=dict(tools=[dict(tool_ok=True, structured_ok=True, finish_reason="tool_calls",
+                                     tool_call_count=1, matching_call_count=1) for _ in range(2)],
+                         probe=dict(direct_decode_reference=True, model="served",
                                     reference="14321", answer="14321", deltas=_metrics(1))),
               mooncake=ev["mooncake"], graphs=dict(isolated_humaneval=graph))
     pd["prefill"].update(source_owners={str(i): str([i]) for i in range(8)},
@@ -137,6 +139,7 @@ class TestPDReport(unittest.TestCase):
 
     def test_legacy_reports_never_qualify(self):
         pd, ev = _pair()
+        del pd["probe"]["tools"]
         for side in gate.SIDES:
             del pd[side]["node_id"]
             del pd[side]["device_count"]
@@ -177,6 +180,42 @@ class TestPDReport(unittest.TestCase):
                     pd, ev = _pair()
                     del pd[side][field]
                     self.check(pd, ev)
+
+    def test_node_labels_must_match_the_independent_expectations_when_present(self):
+        pd, ev = _pair()
+        for side in gate.SIDES:
+            pd[side].update(architecture="gfx938", adapter_tools=TOOLS)
+        self.check(pd, ev, rc=0)
+        for side in gate.SIDES:
+            for field, invalid in (("architecture", "gfx936"), ("adapter_tools", ADAPTER),
+                                   ("architecture", None), ("adapter_tools", TOOLS[:7])):
+                with self.subTest(side=side, field=field, invalid=invalid):
+                    pd, ev = _pair()
+                    pd[side][field] = invalid
+                    self.assertIn(f"node {field} mismatch", self.check(pd, ev)["error"])
+
+    def test_offline_gate_requires_both_successful_tool_probes(self):
+        pd, ev = _pair()
+        rows = pd["probe"].pop("tools")
+        self.check(pd, ev)
+        self.check(pd, ev, "--historical", rc=2)
+        for invalid in (None, [], rows[:1], rows + rows[:1], {"direct": rows[0], "proxy": rows[1]}):
+            with self.subTest(invalid=invalid):
+                pd["probe"]["tools"] = invalid
+                self.check(pd, ev)
+        for route in (0, 1):
+            for field, value in (("tool_ok", False), ("tool_ok", 1), ("structured_ok", False),
+                                 ("finish_reason", "stop"), ("tool_call_count", 2),
+                                 ("matching_call_count", 0), ("tool_call_count", True),
+                                 ("matching_call_count", 1.0)):
+                with self.subTest(route=route, field=field, value=value):
+                    pd, ev = _pair()
+                    pd["probe"]["tools"][route][field] = value
+                    self.check(pd, ev)
+            pd, ev = _pair()
+            del pd["probe"]["tools"][route]["matching_call_count"]
+            self.check(pd, ev)
+            self.check(pd, ev, "--historical")
 
     def test_wrong_transport_or_kernel_path(self):
         for side, original, other in (

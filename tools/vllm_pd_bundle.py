@@ -39,9 +39,7 @@ def _package(args):
     ev = gate._json(raw)
     nodes = [gate._json(path.read_bytes()) for path in (args.prefill, args.decode)]
     for node in nodes:
-        for field, value in (("architecture", args.arch), ("adapter_tools", args.adapter_tools)):
-            if field in node and node[field] != value:
-                raise ValueError(f"node {field} mismatch")
+        gate._check_node_labels(node, args.arch, args.adapter_tools)
     mode, = ev["graphs"]["modes"]
     launches = [_launch(nodes[0], "pcp", None), _launch(nodes[1], "dp", mode)]
     ports = [launch["port"] for launch in launches]
@@ -52,12 +50,9 @@ def _package(args):
         raise ValueError("HTTP ports differ from launch")
     direct = gate._json(args.direct.read_bytes())
     tools = [gate._json(path.read_bytes()) for path in args.tools]
-    if args.tools[0].samefile(args.tools[1]) or any(
-        row["tool_ok"] is not True or row["structured_ok"] is not True or row["finish_reason"] != "tool_calls"
-        or gate._integer(row["tool_call_count"]) != 1 or gate._integer(row["matching_call_count"]) != 1
-        for row in tools
-    ):
-        raise ValueError("expected two successful, independent tool probes")
+    if args.tools[0].samefile(args.tools[1]):
+        raise ValueError("expected separate direct and proxy tool files")
+    gate._check_tool_probes(tools)
     connector = launches[0]["connector"]
     rdma = "Mooncake" in connector and {"rdma", "rdma_tx"} <= ev["mooncake"].keys()
     topology = dict(prefill=launches[0]["label"], decode=launches[1]["label"],
