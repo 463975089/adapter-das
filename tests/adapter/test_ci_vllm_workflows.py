@@ -113,6 +113,127 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any('--devices "$HIP_VISIBLE_DEVICES" --out results/vllm-l2' in s.get("run", "")
                             for s in job["steps"]))
 
+    def test_preload_is_a_manual_reserved_pair(self):
+        import yaml
+
+        lane = "vllm-preload"
+        pr = (ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8")
+        nightly = (ROOT / ".github/workflows/hcu-nightly-test.yml").read_text(encoding="utf-8")
+        self.assertNotIn(lane, nightly)
+        self.assertIn(lane, pr.split("  workflow_dispatch:")[1].split("permissions:")[0])
+        self.assertIn(lane, pr.split("  vllm-extended:")[1])
+        job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
+        self.assertIn("inputs.suite == 'vllm-preload'", job["runs-on"])
+        self.assertIn("'hygon-bw1100-4card'", job["runs-on"])
+        for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            self.assertRegex(job["env"][key], r"inputs.suite == 'vllm-preload'[^)]*\) && '0,1'")
+        self.assertIn("inputs.suite == 'vllm-preload' && '/models'", job["env"]["HCU_VLLM_MODEL_ROOT"])
+        check = next(s for s in job["steps"] if s.get("name") == "Validate suite and reserved device")
+        self.assertIn('vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]]',
+                      check["run"])
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_preload_controller_consumes_preparation_and_preserves_failure(self):
+        stub = '''
+        python3() {
+          if [[ "$2" == tools.hcu_ci_preflight ]]; then return 0; fi
+          [[ "$2" == tools.vllm_preload_reuse && "$3" == --devices && "$4" == 2,3 ]]
+          [[ "$HIP_VISIBLE_DEVICES" == 2,3 && "$CUDA_VISIBLE_DEVICES" == 2,3 ]]
+          [[ -z "${HCU_ADAPTER_HOST:-}" && -z "${VLLM_PLUGINS:-}" ]]
+          [[ "$5" == --model && "$6" == "/mounted models/Qwen3-8B" ]]
+          [[ "$7" == --out && "$8" == "$OUTPUT_DIR/reuse" && -d "$8" && -z "$(ls -A "$8")" ]]
+          if [[ "$RESULT" == missing ]]; then return 0; fi
+          echo '{}' > "$8/summary.json"
+          return "$RESULT"
+        }
+        source "$0" "$@"
+        '''
+        argv = ["bash", "-c", stub, "ci/vllm_extended.sh", "vllm-preload"]
+        for result, expected in (("0", 0), ("23", 23), ("missing", 1)):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as temp:
+                env = dict(os.environ, OUTPUT_DIR=(Path(temp) / "trial").as_posix(),
+                           HCU_GPU_IDS="2,3", HIP_VISIBLE_DEVICES="2,3", CUDA_VISIBLE_DEVICES="2,3",
+                           HCU_VLLM_MODEL_ROOT="/mounted models", RESULT=result)
+
+                def run(mode):
+                    return subprocess.run([*argv, mode], cwd=ROOT, capture_output=True, env=env, timeout=10)
+
+                env["HIP_VISIBLE_DEVICES"] = "2"
+                self.assertNotEqual(run("--prepare").returncode, 0)
+                env["HIP_VISIBLE_DEVICES"] = "2,3"
+                self.assertEqual(run("--prepare").returncode, 0)
+                trial = run("--run-prepared")
+                self.assertEqual(trial.returncode, expected, trial.stderr)
+                self.assertNotEqual(run("--run-prepared").returncode, 0)
+
+    def test_preload_workflow_requires_both_native_ipc_clients_and_logs(self):
+        from ci.vllm_preload_report import validate_reuse
+
+        steps = self.validation_steps()
+        lane = "vllm-preload"
+        env = dict(HCU_VLLM_MODEL_ROOT="/models", HIP_VISIBLE_DEVICES="0,1")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "results" / lane
+            directory = root / "reuse"
+            directory.mkdir(parents=True)
+            sockets = ["/tmp/pc/a.sock", "/tmp/pc/b.sock"]
+            model = "/models/Qwen3-8B"
+            common = [model, "-tp", "2", "--dtype", "bfloat16"]
+            daemon = dict(command=["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", "/tmp/pc"],
+                          pid=100, exit_code=143, identities=[[1, 2, 3], [1, 3, 4]])
+            report = dict(tp=2, model=model, devices=["0", "1"], architectures=["gfx936"] * 2,
+                          verdict="PASS", sockets=sockets, daemon=daemon, clients=[])
+            (directory / "daemon.log").write_text("Weight cache daemon READY: node 0/1 serving 2 daemon(s)\n"
+                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets)))
+            for i in (1, 2):
+                name = f"ipc-pc-{i}"
+                ranks = {str(k): dict(pid=10*i+k, tensors=436) for k in (0, 1)}
+                command = ["vllm", "serve", *common, "--served-model-name", name, "--load-format", "ipc_cache",
+                           "--model-loader-extra-config", json.dumps({"socket_dir": "/tmp/pc", "fallback": False})]
+                report["clients"].append(dict(model=name, command=command, pid=100+i, exit_code=0,
+                                               ranks=ranks, answer="4"))
+                (directory / f"client{i}.log").write_text("".join(
+                    f"(Worker_TP{k} pid={10*i+k}) INFO Mapped 436 tensors from the weight cache daemon "
+                    "via zero-copy sharing\n" for k in (0, 1)))
+            child = directory / "summary.json"
+            child.write_text(json.dumps(report))
+            summary = self.summarize(steps, temp, lane, "success", **env)
+            self.assertEqual(json.loads(summary["summary"])["items"], {"preload-tp2-reuse": "PASS"})
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, lane, "failure", **env)
+            for fault in ("fallback", "wrong-rank", "missing-client", "wrong-devices", "wrong-answer",
+                          "duplicate-daemon-socket", "bad-identity", "wrong-dtype", "failed-exit", "missing-summary"):
+                bad = json.loads(json.dumps(report))
+                second = bad["clients"][1]
+                if fault == "fallback":
+                    second["command"][-1] = json.dumps({"socket_dir": "/tmp/pc", "fallback": True})
+                elif fault == "wrong-rank":
+                    second["ranks"]["1"]["pid"] = 10
+                elif fault == "missing-client":
+                    bad["clients"].pop()
+                elif fault == "wrong-devices":
+                    bad["devices"] = ["1", "2"]
+                elif fault == "wrong-answer":
+                    second["answer"] = "5"
+                elif fault == "duplicate-daemon-socket":
+                    bad["sockets"][1] = sockets[0]
+                elif fault == "bad-identity":
+                    bad["daemon"]["identities"][1] = [1, 2, 5]
+                elif fault == "wrong-dtype":
+                    second["command"][second["command"].index("--dtype") + 1] = "float16"
+                elif fault == "failed-exit":
+                    bad["daemon"]["exit_code"] = 1
+                child.write_text(json.dumps(bad))
+                if fault == "missing-summary":
+                    child.unlink()
+                with self.subTest(fault=fault):
+                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+            child.write_text(json.dumps(report))
+            (directory / "client2.log").unlink()
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, lane, "success", **env)
+            self.assertEqual(json.loads((root / "workflow-summary.json").read_text())["verdict"], "FAIL")
+
     def test_pp_mtp_only_on_explicit_four_device_dispatch(self):
         pr = (ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8")
         validation = (ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")
@@ -613,7 +734,8 @@ class WorkflowTests(unittest.TestCase):
         import yaml
 
         job = yaml.safe_load((ROOT / ".github/workflows/vllm-validation.yml").read_text())["jobs"]["validate"]
-        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models'",
+        self.assertIn("vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models')"
+                      " || '/public/opendas/DL_DATA/llm-models'",
                       job["env"]["HCU_VLLM_MODEL_ROOT"])
         steps = {s["id"]: s for s in job["steps"] if "id" in s}
         models = next(s for s in job["steps"] if s.get("if") == "inputs.suite == 'models'")

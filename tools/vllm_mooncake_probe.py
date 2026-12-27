@@ -30,6 +30,10 @@ _GAUGES = ("num_requests_running", "num_requests_waiting")
 _LABEL = re.compile(r'\s*([A-Za-z_]\w*)\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:,|$)')
 
 
+class EngineBusyError(ValueError):
+    """All required scheduler gauges exist, but the service has not drained."""
+
+
 class _Snapshot(dict):
     """Keep the existing totals API and the series behind each scrape."""
 
@@ -127,13 +131,16 @@ def check_engines(before, after, *, side="decode", expected_engines=None,
     if side == "decode" and {idx for _, idx in start} != set(map(str, range(len(start)))):
         raise ValueError(f"{side} engine IDs must be 0..{len(start) - 1}")
     if require_idle:
+        busy = None
         for name, scrape in (("before", start), ("after", end)):
             for identity, series in scrape.items():
                 for gauge in _GAUGES:
                     if gauge not in series:
                         raise ValueError(f"missing metric {side} {identity} {gauge} {name}")
-                    if series[gauge]:
-                        raise ValueError(f"no idle {side} {name}: {identity} {gauge}={series[gauge]}")
+                    if series[gauge] and busy is None:
+                        busy = f"no idle {side} {name}: {identity} {gauge}={series[gauge]}"
+        if busy:
+            raise EngineBusyError(busy)
     return model
 
 

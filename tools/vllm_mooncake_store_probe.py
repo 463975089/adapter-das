@@ -6,7 +6,9 @@ import math
 import secrets
 import time
 
-from tools.vllm_mooncake_probe import EXTERNAL, _labels, check_engines, metrics, request
+from tools.vllm_mooncake_probe import (
+    EXTERNAL, EngineBusyError, _labels, check_engines, metrics, request,
+)
 
 PREFIX = "vllm:mooncake_store_operation_"
 FIELDS = ("total", "keys_total", "bytes_total", "failed_keys_total")
@@ -92,6 +94,9 @@ def changes(before, after):
     # Either counter can arrive first. phase() waits for both before passing.
     if loads and external and loads != external:
         raise ValueError("load_get and external KV belong to different engines")
+    # Check ownership, monotonicity and operation failures before retrying
+    # a busy endpoint. A later scrape must never hide malformed evidence.
+    check_engines(before, after, side="store", require_idle=True)
     return delta
 
 
@@ -122,13 +127,20 @@ def run(model, writer, reader, timeout=60):
     def phase(port, operation):
         base = f"http://127.0.0.1:{port}"
         before = snapshot(request(base + "/metrics"), expected_model=model)
+        check_engines(before, before, side="store", require_idle=True)
         result = json.loads(request(base + "/v1/chat/completions", body))
         choice = result["choices"][0]
         if choice["finish_reason"] != "stop":
             raise ValueError("incomplete generation")
         deadline = time.monotonic() + timeout
         while True:
-            delta = changes(before, snapshot(request(base + "/metrics")))
+            try:
+                delta = changes(before, snapshot(request(base + "/metrics")))
+            except EngineBusyError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
+                continue
             if delta[operation] and (operation == "save_put" or delta["external"]):
                 return delta, choice["message"]["content"].strip()
             if time.monotonic() >= deadline:

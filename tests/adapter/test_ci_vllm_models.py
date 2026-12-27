@@ -1039,10 +1039,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         case = {"id": "demo", "tp": 1, "path": "demo"}
         rms = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": ["vllm_c"]}}
         silu = {"custom_ops": ["+silu_and_mul"]}
+        silu_rope = {"custom_ops": ["+silu_and_mul", "+rotary_embedding"]}
         for label, options in (
             ("rms-vllm-c", {"kernel_config": rms}),
             ("silu", {"compilation_config": silu}),
             ("rms-vllm-c-silu", {"kernel_config": rms, "compilation_config": silu}),
+            ("silu-rope", {"compilation_config": silu_rope}),
+            ("rms-vllm-c-silu-rope", {"kernel_config": rms, "compilation_config": silu_rope}),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(suite, "load_models", return_value=[case]), \
@@ -1089,6 +1092,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             [*paired, "--kernel-config", json.dumps(suite.RMS_KERNEL).replace("vllm_c", "native")],
             [*paired, compile_arg, '{"custom_ops":["+silu_and_mul","all"]}'],
             [*paired, compile_arg, '{"custom_ops":["+silu_and_mul"],"backend":"inductor"}'],
+            [compile_arg, json.dumps(suite.SILU_ROPE_CONFIG)],
+            [*paired, *kernel, compile_arg, '{"custom_ops":["+rotary_embedding"]}'],
+            [*paired, *kernel, compile_arg, '{"custom_ops":["+rotary_embedding","+silu_and_mul"]}'],
+            [*paired, *kernel, compile_arg, '{"custom_ops":["+silu_and_mul","-rotary_embedding"]}'],
+            [*paired, *kernel, compile_arg, '{"custom_ops":["+silu_and_mul","+rotary_embedding","all"]}'],
+            [*paired, *kernel, compile_arg, json.dumps({**suite.SILU_ROPE_CONFIG, "backend": "inductor"})],
+            [*paired, *kernel, compile_arg, json.dumps(suite.SILU_ROPE_CONFIG),
+             "--hf-overrides", '{"head_dtype":"float32"}'],
         ):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 suite.main(args)
@@ -1115,6 +1126,35 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 line.replace(repr(ops), repr(ops[1:])), line.replace(repr(ops), repr(ops + ["-silu_and_mul"])),
                 line.replace("'custom_ops': " + repr(ops), "'nested': " + repr({"custom_ops": ops})),
                 line + "\n" + line.replace("+silu_and_mul", "+silu_and_mul_extra"),
+            ):
+                with self.subTest(eager=eager, bad=bad), self.assertRaises(suite.SuiteError):
+                    suite.runtime_evidence(case, bad, {})
+
+    def test_silu_rope_requires_both_ops_and_rotary_priority_on_both_launches(self):
+        header = "Initializing a V1 LLM engine (v0.36.0) with config: "
+        order = "['vllm_c', 'native']"
+        policy = (f"kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm={order}, "
+                  f"fused_add_rms_norm={order}, rotary_embedding={order}, rotary_embedding_query_only={order}))")
+        for eager in (True, False):
+            case = dict(eager=eager, kernel_config=suite.RMS_KERNEL, compilation_config=suite.SILU_ROPE_CONFIG)
+            ops = ["+silu_and_mul", "+rotary_embedding", "all" if eager else "none"]
+            line = header + f"compilation_config={{'custom_ops': {ops}}}, " + policy
+            evidence = suite.runtime_evidence(case, line, {})
+            self.assertEqual(evidence["custom_ops"], ops)
+            self.assertEqual(evidence["ir_op_priority"]["rotary_embedding"], ["vllm_c", "native"])
+            standalone = dict(eager=eager, compilation_config=suite.SILU_ROPE_CONFIG)
+            self.assertEqual(suite.runtime_evidence(standalone, line, {})["ir_op_priority"],
+                             {"rotary_embedding": ["vllm_c", "native"]})
+            for bad in (
+                line.replace(repr(ops), repr(ops[1:])),
+                line.replace(repr(ops), repr(ops[:1] + ops[2:])),
+                line.replace(repr(ops), repr(ops + ["+rotary_embedding"])),
+                line.replace(repr(ops), repr(ops + ["-rotary_embedding"])),
+                line.replace("rotary_embedding=" + order, "rotary_embedding=['native']"),
+                line.replace("rotary_embedding=" + order, "rotary_embedding=['native', 'vllm_c']"),
+                line.replace("rotary_embedding=" + order + ", ", ""),
+                line.replace("fused_add_rms_norm=" + order, "fused_add_rms_norm=['native']"),
+                line + "\n" + line.replace("rotary_embedding=" + order, "rotary_embedding=['vllm_c']"),
             ):
                 with self.subTest(eager=eager, bad=bad), self.assertRaises(suite.SuiteError):
                     suite.runtime_evidence(case, bad, {})

@@ -487,6 +487,7 @@ Python 读取 API 进程的统计表。Rust 默认图任务自动追加
 
 | suite | 所需设备 | 验收内容 |
 | --- | --- | --- |
+| `vllm-preload` | 同节点两卡 | 让两个 TP2 服务依次复用同一份 Qwen3-8B 权重，核对逐卡零拷贝映射和短答 |
 | `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。按 rank、行数与通信精度分别使用固定种子生成符号。每 128 通道一组，幅值取 1、1/2、1/4 或 1/8。前三行的幅值组合可区分全部 32 组，用来检查分组缩放因子错位。两路专家分别返回 x 和 −x，按 0.75 和 0.25 加权后应为 0.5x。 |
 | `vllm-readiness` | 单卡 | 离线构造 Qwen3、Qwen3 MoE、DeepSeek V3 MLA、Qwen3 Next 纯 GDN 层与混合层。每个配置在独立进程分别启动 eager 和 FULL_DECODE_ONLY，校验捕获计数、单请求和混合长度双请求生成、模式间 token 一致性。 |
 | `vllm-numerics` | 单卡 | 总控关闭、开启、默认三个进程，每组检查六条输入的 24 个生成位置 |
@@ -634,6 +635,41 @@ python -m tools.vllm_upstream_gate --up-tree ../vllm-upstream-v036 --manifest te
 python -m tools.vllm_model_suite q3-extensible-numa --manifest tests/manifests/vllm_hcu_v036.json --model-root /models --out results/extensible
 python -m tools.vllm_model_suite q25-awq --manifest tests/manifests/vllm_hcu_v036.json --model-root /llm-models --out results/awq
 ```
+
+### 在两个 TP2 服务之间复用预加载权重
+
+上游 L1.5 双卡清单检查异常退出与同组清理。另在 `pr-hcu-test.yml` 手动选择
+`vllm-preload`，验证真实权重映射。该任务在四卡运行器上只用 0、1 两张预留卡。
+模型路径为 `$HCU_VLLM_MODEL_ROOT/Qwen3-8B`，此任务未配置根目录时使用 `/models`。
+使用配套的 Core、Adapter 和 Plugin 安装包，确认两张卡空闲，并给守护进程和一个
+服务的 KV、图缓存留足显存。已有的 HIP、CUDA 可见卡列表应与分配顺序一致。
+
+在 Adapter 仓库根目录执行以下命令可直接复测。每次指定新的输出目录。
+
+```bash
+python -m tools.vllm_preload_reuse --devices 0,1 --model /models/Qwen3-8B --out results/preload-pair
+cat results/preload-pair/summary.json
+```
+
+使用手动 CI 同一入口复测时，控制器把预检标记留在外层，单独创建空的 `reuse` 子目录。
+
+```bash
+HCU_GPU_IDS=0,1 OUTPUT_DIR=results/vllm-preload bash ci/vllm_extended.sh vllm-preload
+cat results/vllm-preload/reuse/summary.json
+```
+
+一次 `vllm preload` 读取 BF16 权重，依次启动和停止两个独立的
+`vllm serve --load-format ipc_cache` 进程。两轮都用相同的私有套接字目录，并在
+`--model-loader-extra-config` 中设置 `"fallback":false`。完整启动命令在各进程的
+`command` 字段。按以下证据验收。
+
+- `daemon.log` 中两个 rank 都监听各自设备 UUID 对应的套接字。守护进程在两轮请求
+  与客户端退出后均保持健康，套接字标识不变。
+- `client1.log`、`client2.log` 分别含 TP0 与 TP1 的 `via zero-copy sharing` 记录。
+  两轮 worker 进程独立，同一 rank 的张量数相等，短算术回答正确且一致。
+- Actions 在 `results/vllm-preload/workflow-summary.json` 写入复核结果。缺少日志、
+  回退到磁盘、进程异常或汇总与日志不符均判失败。此项只验证权重复用与短答，
+  模型精度和双图调度另按对应门槛验收。
 
 ### 默认并发下的多行采样
 

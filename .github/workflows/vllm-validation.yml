@@ -65,7 +65,7 @@ jobs:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
     # Optional repository JSON maps each vllm-kv-gfx* lane to an existing
     # reserved single-card runner. Always verify its actual device before serving.
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && startsWith(inputs.suite, 'vllm-kv-') && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && startsWith(inputs.suite, 'vllm-kv-') && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -74,10 +74,10 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
-      HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || '/public/opendas/DL_DATA/llm-models' }}
+      HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models') || '/public/opendas/DL_DATA/llm-models' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:
@@ -97,6 +97,7 @@ jobs:
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
         run: |
           case "$SUITE" in
+            vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
             vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
             vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
             upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
@@ -257,7 +258,11 @@ jobs:
           root = os.environ.get('UPSTREAM_ROOT') if suite == 'upstream' else 'results'
           path = Path(root) / dirs.get(suite, suite) / 'summary.json' if root else None
           gate = os.environ.get('UPSTREAM_GATE')
-          if suite == 'upstream' and (gate == 'skipped' or not root):
+          if suite == 'vllm-preload':
+              from ci.vllm_preload_report import validate_reuse
+              value = validate_reuse(path.parent / 'reuse', os.environ['HCU_VLLM_MODEL_ROOT'],
+                                     os.environ['HIP_VISIBLE_DEVICES'])
+          elif suite == 'upstream' and (gate == 'skipped' or not root):
               stage = 'setup'
               if os.environ['UPSTREAM_CHECKOUT'] == 'failure':
                   stage = 'upstream-checkout'
@@ -300,6 +305,8 @@ jobs:
               (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
           print('summary=' + json.dumps(value, separators=(',', ':')))
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
+          if suite == 'vllm-preload' and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed TP2 preload reuse evidence')
           if suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or failed four-device PP/MTP evidence')
           if suite.startswith('vllm-kv-') and value.get('verdict') != 'PASS':

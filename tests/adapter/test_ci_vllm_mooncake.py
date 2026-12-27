@@ -352,6 +352,57 @@ def test_mooncake_store_rejects_incomplete_or_unrelated_evidence(fault):
         store.changes(start, store.snapshot(after + op))
 
 
+@pytest.mark.parametrize("which", ["before", "after"])
+@pytest.mark.parametrize("gauge", ["running", "waiting"])
+def test_store_rejects_busy_snapshots(which, gauge):
+    idle = store.snapshot(_external())
+    busy = store.snapshot(_scrape({probe.EXTERNAL: 0}, **{gauge: 1}))
+    pair = (busy, idle) if which == "before" else (idle, busy)
+    with pytest.raises(ValueError, match=f"no idle store {which}"):
+        store.changes(*pair)
+
+
+@pytest.mark.parametrize("fault", [
+    "initial", "recover", "timeout", "missing_gauge", "reset", "wrong_owner",
+])
+def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
+    baseline = _external() + _operation("save_put")
+    saved = _external() + _operation("save_put", calls=2, keys=4, size=2048)
+    busy = _scrape({probe.EXTERNAL: 0}, running=1)
+    writing = busy + _operation("save_put", calls=2, keys=4, size=2048)
+    if fault == "initial":
+        baseline = busy
+    elif fault == "missing_gauge":
+        writing = "".join(line for line in writing.splitlines(keepends=True)
+                          if not line.startswith("vllm:num_requests_waiting"))
+    elif fault == "reset":
+        writing = busy + _operation("save_put", calls=0, keys=0, size=0)
+    elif fault == "wrong_owner":
+        writing = writing.replace('model_name="fixture"', 'model_name="other"')
+    reading = _scrape({probe.EXTERNAL: 64}, waiting=1) + _operation("load_get")
+    samples = iter([baseline, writing, saved, _external(), reading, _external(64) + _operation("load_get")])
+    chats, sleeps = [], []
+
+    def request(url, body=None):
+        if url.endswith("/metrics"):
+            return next(samples)
+        chats.append(url)
+        return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "12345"}}]})
+
+    monkeypatch.setattr(store, "request", request)
+    monkeypatch.setattr(store.secrets, "randbelow", lambda _: 2345)
+    monkeypatch.setattr(store.time, "sleep", sleeps.append)
+    if fault == "recover":
+        result = store.run("fixture", 8000, 8001)
+        assert result["verdict"] == "PASS"
+        assert len(sleeps) == len(chats) == 2
+    else:
+        with pytest.raises(ValueError):
+            store.run("fixture", 8000, 8001, timeout=0 if fault == "timeout" else 5)
+        assert len(chats) == (0 if fault == "initial" else 1)
+        assert not sleeps
+
+
 def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch):
     from tools import vllm_mooncake_ci as lane
 

@@ -54,6 +54,11 @@ logits 类型，服务参数回显只能证明请求过该设置。
 --compilation-config '{"custom_ops":["+silu_and_mul"]}'
 ```
 
+要单独判断 RoPE 的影响，保留相同的 RMS 设置，把第二项替换为
+`--compilation-config '{"custom_ops":["+silu_and_mul","+rotary_embedding"]}'`。
+在同一卡型和同一权重上对照只开 SiLU 的结果。记录首个分歧 token 和两侧
+top-5 的分数，即使两个候选分数相同，也不跳过 G5 的逐 token 一致性检查。
+
 当 Core 明确记录 PCP 与完整图不兼容时，核对实际 PCP 参数和同一服务的
 `graphs.pcp_restriction`。Python 和 Rust 均用原始调度表独立核对 PIECEWISE。
 此字段通过时双图 G5 仍失败。Hy4.1 Flash 的 DFly7 仍需实际调度两种图。
@@ -640,9 +645,21 @@ CI 中把仅安装 Adapter 的插件发现探针和已安装 Plugin 的集成测
 4. 使用实际日志核对扩容块数、NUMA 绑定、AWQ 内核和 Rust 子进程。gfx938 的 Qwen3-8B E4M3 在利用率 0.85 下短请求成功后并发 OOM，0.55 单独通过。两档都要回归，不能用低占用结果覆盖高占用失败。
 5. 0.36 以 `hash_config` 和 `compile_factors` 测哈希。休眠通过 Core 的 `discardable_allocations` 判断整个分配可否丢弃，混合存活分配必须保留。保留 Adapter 与 Plugin 各自一条 MR，并持续更新命令。
 
+验证 TP2 权重复用时，在空闲的双卡上单独执行手动车道 `vllm-preload`。
+L1.5 的三条异常恢复用例不提供零拷贝证据。默认模型为 `/models/Qwen3-8B`，
+模型盘不同才设置已有的 `HCU_VLLM_MODEL_ROOT`。复测用新的输出目录。
+
+```bash
+HCU_GPU_IDS=0,1 OUTPUT_DIR=results/vllm-preload bash ci/vllm_extended.sh vllm-preload
+```
+
 通过官方 preload 检查同一个 daemon 和两次独立服务进程，使用 ipc_cache，关闭 fallback，
 核对两次映射数量和输出。卡号重映射后只把物理序号传给 SMI 一次。Rust 前端和 Python
 前端要使用同一模型、同一题序与生成参数，分别记录通过率和逐题差异。模型生成的程序只在隔离环境判分。
+Mooncake Store 在发请求前和采样结束时都必须检查所有引擎的运行、排队请求数。
+结束时只允许对仍有请求的状态限时重试，指标缺失、归属不符或计数倒退须直接失败。
+跨机 PD 分开记录题目通过数、每题传输次数、外部 KV 命中与 RDMA 收发增量。
+出现传输缺口时保留该窗口，用独立窗口复测，禁止补发无关请求凑齐计数。
 L1 新增 cases/vllm_local_mla_device.py 与 cases/vllm_grouped_fp8_device.py。后者需要启用
 HCU_DEEPGEMM_BRIDGE、HCU_TRITON_MASKED_FP8、HCU_TRITON_CONTIG。gfx936 的 DTK
 pair32 虽可导入，却拒绝 channel FP8，验证时应区别 Triton 数值回退与原生吞吐。
