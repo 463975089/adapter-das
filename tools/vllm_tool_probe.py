@@ -23,8 +23,8 @@ def _host(value):
 
 def stream_reply(response):
     """Reassemble one OpenAI chat stream without exporting assistant text."""
-    reasoning, name, arguments = [], [], []
-    finish = call_id = call_type = usage = None
+    reasoning, fragments = [], []
+    finish = usage = None
     done = False
     for raw in response:
         line = raw.decode("utf-8").strip()
@@ -59,26 +59,31 @@ def stream_reply(response):
         calls = delta.get("tool_calls") or []
         if not calls:
             continue
-        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
-            raise ValueError("expected one tool call")
-        call = calls[0]
-        if (type(call.get("index")) is not int or call["index"] != 0
-                or call.get("type") not in (None, "function")):
-            raise ValueError("unexpected tool call")
-        if call.get("id") is not None:
-            if not isinstance(call["id"], str) or call_id not in (None, call["id"]):
-                raise ValueError("mixed call IDs")
-            call_id = call["id"]
-        call_type = call.get("type") or call_type
-        function = call.get("function") or {}
-        if not isinstance(function, dict):
-            raise ValueError("invalid function delta")
-        name.append(function.get("name") or "")
-        arguments.append(function.get("arguments") or "")
+        if not isinstance(calls, list):
+            raise ValueError("expected tool call deltas")
+        for call in calls:
+            index = call.get("index") if isinstance(call, dict) else None
+            if (type(index) is not int or not 0 <= index <= len(fragments)
+                    or call.get("type") not in (None, "function")):
+                raise ValueError("unexpected tool call")
+            if index == len(fragments):
+                fragments.append(dict(id=None, type=None, name=[], arguments=[]))
+            part = fragments[index]
+            if call.get("id") is not None:
+                if not isinstance(call["id"], str) or part["id"] not in (None, call["id"]):
+                    raise ValueError("mixed call IDs")
+                part["id"] = call["id"]
+            part["type"] = call.get("type") or part["type"]
+            function = call.get("function") or {}
+            if not isinstance(function, dict):
+                raise ValueError("invalid function delta")
+            part["name"].append(function.get("name") or "")
+            part["arguments"].append(function.get("arguments") or "")
     if not done or finish is None:
         raise ValueError("incomplete stream")
-    function = dict(name="".join(name), arguments="".join(arguments))
-    message = dict(tool_calls=[dict(type=call_type, function=function)], reasoning="".join(reasoning))
+    complete = [dict(type=p["type"], function=dict(
+        name="".join(p["name"]), arguments="".join(p["arguments"]))) for p in fragments]
+    message = dict(tool_calls=complete, reasoning="".join(reasoning))
     return dict(choices=[dict(message=message, finish_reason=finish)], usage=usage)
 
 
@@ -95,6 +100,19 @@ def _usage_counts(usage):
     return counts
 
 
+def _matches_order(call):
+    if not isinstance(call, dict) or call.get("type") != "function":
+        return False
+    function = call.get("function")
+    if not isinstance(function, dict) or function.get("name") != "lookup_order":
+        return False
+    try:
+        arguments = json.loads(function.get("arguments", "{}"))
+    except (TypeError, ValueError):
+        return False
+    return arguments == {"order_id": 4731} and type(arguments["order_id"]) is int
+
+
 def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reasoning_usage=False):
     """Require one structured call. Do not execute it or print model text."""
     if not isinstance(reply, dict):
@@ -108,28 +126,17 @@ def check_call(reply, *, require_thinking=True, tool_choice="auto", require_reas
         message = {}
     calls = message.get("tool_calls") or []
     reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
-    call = calls[0] if isinstance(calls, list) and len(calls) == 1 else {}
-    function = call.get("function") if isinstance(call, dict) else None
-    if not isinstance(function, dict):
-        function = {}
-    try:
-        arguments = json.loads(function.get("arguments", "{}"))
-    except (TypeError, ValueError):
-        arguments = {}
+    calls = calls if isinstance(calls, list) else []
+    matching = sum(_matches_order(call) for call in calls)
     # Mirror vLLM's resolve_finish_reason for a forced single function.
     expected_finish = "stop" if tool_choice == "named" else "tool_calls"
     finish = choice.get("finish_reason")
-    structured = (
-        isinstance(call, dict) and call.get("type") == "function"
-        and function.get("name") == "lookup_order"
-        and arguments == {"order_id": 4731}
-        and type(arguments["order_id"]) is int
-        and finish == expected_finish
-    )
+    structured = len(calls) == matching == 1 and finish == expected_finish
     if not isinstance(reasoning, str):
         reasoning = ""
     has_reasoning = bool(reasoning.strip())
     result = dict(reasoning_chars=len(reasoning), structured_ok=structured,
+                  tool_call_count=len(calls), matching_call_count=matching,
                   has_reasoning=has_reasoning,
                   tool_ok=structured and (not require_thinking or has_reasoning),
                   finish_reason=finish if finish in ("stop", "tool_calls", "length", "content_filter") else None,

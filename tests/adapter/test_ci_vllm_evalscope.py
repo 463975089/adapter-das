@@ -260,6 +260,41 @@ def test_generation_settings(tmp_path):
             inspect_run(tmp_path, "/models/model", expected_generation=invalid)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_multiple_calls_are_counted_and_still_fail(monkeypatch, capsys, stream, duplicate):
+    import io
+    from tools import vllm_tool_probe as probe
+
+    function = dict(name="lookup_order", arguments='{"order_id":4731}')
+    other = function if duplicate else dict(name="private", arguments="private args")
+    if stream:
+        events = _tool_events()
+        # Calls can arrive interleaved and share a chunk.
+        events[3]["choices"][0]["delta"]["tool_calls"].append(
+            dict(index=1, id="call-b", type="function", function=dict(name=other["name"])))
+        events[4]["choices"][0]["delta"]["tool_calls"].append(
+            dict(index=1, function=dict(arguments=other["arguments"])))
+        response = _tool_sse(events)
+    else:
+        calls = [dict(type="function", function=f) for f in (function, other)]
+        message = dict(reasoning="hidden", tool_calls=calls)
+        choice = dict(finish_reason="tool_calls", message=message)
+        response = io.BytesIO(json.dumps(dict(choices=[choice])).encode())
+    monkeypatch.setattr(probe.urllib.request, "urlopen", lambda *a, **kw: response)
+    monkeypatch.setattr("sys.argv", ["probe", "8000", "model"] + (["--stream"] if stream else []))
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code == 1
+    output = capsys.readouterr().out
+    result = json.loads(output)
+    assert not result["tool_ok"] and not result["structured_ok"]
+    assert result["tool_call_count"] == 2
+    assert result["matching_call_count"] == (2 if duplicate else 1)
+    for private in ("lookup_order", "private", "hidden", "call-b", "4731"):
+        assert private not in output
+
+
 def test_parsed_tool_call_requires_one_typed_argument_and_reasoning():
     from tools.vllm_tool_probe import check_call
 

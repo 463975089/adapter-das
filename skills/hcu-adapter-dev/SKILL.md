@@ -7,6 +7,11 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+自动工具调用先按模型推荐采样验证流式和非流式。检查 `tool_call_count` 和
+`matching_call_count`，单次调用场景要求两者都为 1。重复调用保留失败记录，
+单独对照请求参数 `parallel_tool_calls=false` 和温度 0，每次只改变一个条件。
+不要把这些诊断选项写进默认服务命令。只记录计数，不保存或执行返回的工具参数。
+
 按 vLLM 的 L1、L1.5、L2 清单和实际调用路径安排补测。仓库级 CPU 跳过清单
 覆盖多个框架，先将节点映射到 vLLM 用例。仅被 SGLang 调用的用例单独归档，
 不为消除这些跳过项安装依赖或占用 vLLM 的卡。共享算子从 vLLM 入口复现。
