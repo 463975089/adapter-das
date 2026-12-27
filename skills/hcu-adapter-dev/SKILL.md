@@ -62,11 +62,17 @@ logits 类型，服务参数回显只能证明请求过该设置。
 Python 用 Uvicorn 访问记录，Rust 用同一进程的 `access_log.rs` 响应记录。
 窗口内应恰有 32 条成功的 chat 请求。预热、算术和工具调用放在窗口外。
 Rust 的 worker 调度表只证明图执行，不能用批次数代替 HTTP 请求数。
-给 `python -m tools.vllm_evalscope` 增加以下参数，服务启动不加额外环境变量。
+W4A8 和 W8A8 各自保留 Python、Rust 两个独立窗口。即使模型别名相同，也应分别
+校验启动日志、HTTP 来源和图调度。在截取窗口前保留服务启动到预热完成的完整日志。
+Python 默认 Uvicorn 访问行没有 PID，用启动 PID 对照 Core 图表。Rust 核对
+前端 PID 及各引擎的输出 worker。截断、换进程、拼接其他服务的图表均不能通过。
+给 `python -m tools.vllm_evalscope` 增加以下参数。Rust 测试将 `python` 换成 `rust`。
+此参数只用于评测验收，服务启动不加额外环境变量。
 
 ```bash
 --graph-logs graph.before graph.after --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
---speculative-metrics metrics.before metrics.after --draft-width 7 --require-all-draft-positions
+--expected-frontend python --speculative-metrics metrics.before metrics.after --draft-width 7 \
+--require-active-decode-engines --require-all-draft-positions --minimum-passed 32
 ```
 
 按引擎核对每位验证数与草稿轮数、接受数与总数，再检查七个位置都有实际接受。
@@ -273,6 +279,8 @@ P 端按层划分、eager、DeepEP 高吞吐，D 端 DeepEP 低延时，两端�
 `*-PD*.json` 和 `EvalScope-*.json` 放入同仓运行产物 `vllm-mooncake-pd` 的根目录。
 手动或复用工作流时独立传入 run_id、arch、adapter_sha、plugin_sha、
 core_version、tools_sha。部署与采集工具的提交号分别填完整 40 位。
+正式 32 题的每个解码引擎都要有外部 KV、草稿和至少一次实际接受，且各引擎
+计数之和与汇总相符。单请求探针允许零接受。历史记录只能按历史口径回看。
 
 双端节点摘要取自各自采集记录，至少包含实际 command、node_id、device_count、
 runtime、权重校验，P 端还需 source_owners 和 swa_owners。节点标识取自宿主机。

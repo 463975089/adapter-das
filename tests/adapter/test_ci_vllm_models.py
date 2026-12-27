@@ -399,7 +399,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with patch.object(sys, "prefix", "/env/new"), patch.object(sys, "base_prefix", "/base"), \
                 patch.object(sys, "executable", "/env/new/bin/python"):
             with patch.object(suite.shutil, "which", return_value="/env/new/bin/vllm"):
-                self.assertEqual(suite.serve_entrypoint(), "/env/new/bin/vllm")
+                self.assertEqual(suite.serve_entrypoint(), str(Path("/env/new/bin/vllm").absolute()))
             for candidate in (None, "/env/old/bin/vllm"):
                 with patch.object(suite.shutil, "which", return_value=candidate), self.assertRaises(suite.SuiteError):
                     suite.serve_entrypoint()

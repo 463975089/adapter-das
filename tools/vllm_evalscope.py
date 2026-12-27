@@ -11,6 +11,10 @@ TASKS = tuple(f"HumanEval/{i}" for i in range(32))
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
 _URL = rf'({_GENERATION})/?(?:\?[^"\s]*)?'
 _UVICORN_POST = re.compile(rf'"POST {_URL} HTTP/[\d.]+"\s+([0-9]{{3}})\b')
+_UVICORN_ACCESS = re.compile(
+    r'(?:\(APIServer(?:_\d+)? pid=([1-9]\d*)\)\s+)?INFO:\s+\S+ - '
+    rf'"POST {_URL} HTTP/\d+(?:\.\d+)?"\s+([0-9]{{3}})(?: [\w -]+)?'
+)
 _RUST_POST = re.compile(
     r'\(RustFrontend pid=([1-9][0-9]*)\)\s+\w+\s+[\d:., -]+'
     r'\[access_log\.rs:\d+\] HTTP response client=\S+ '
@@ -19,7 +23,7 @@ _RUST_POST = re.compile(
 )
 
 
-def _chat_window(log_delta, expected):
+def _chat_window(log_delta, expected, *, check_source=False):
     """Require one unambiguous source of HTTP responses, independent of graph rows."""
     posts, sources = [], set()
     malformed = False
@@ -35,14 +39,90 @@ def _chat_window(log_delta, expected):
             sources.add(("rust", pid))
             posts.append((path, status))
         elif '"POST ' in line:
+            if check_source:
+                match = _UVICORN_ACCESS.fullmatch(line.strip())
+                if match is None:
+                    malformed = True
+                    continue
+                pid, path, status = match.groups()
+                sources.add(("uvicorn", pid))
+                posts.append((path, status))
+                continue
             records = _UVICORN_POST.findall(line)
             malformed |= len(records) != 1
             sources.add(("uvicorn", None))
             posts.extend(records)
     successful = posts.count(("/v1/chat/completions", "200"))
     passed = not malformed and len(sources) == 1 and len(posts) == successful == expected
-    return {"expected": expected, "requests": len(posts), "successful_chat": successful,
-            "verdict": "PASS" if passed else "FAIL"}
+    result = {"expected": expected, "requests": len(posts), "successful_chat": successful,
+              "verdict": "PASS" if passed else "FAIL"}
+    if check_source and len(sources) == 1:
+        result["access_source"], result["access_pid"] = sources.pop()
+    return result
+
+
+def _check_frontend(frontend, before, delta, window, graphs):
+    """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
+    from tools.vllm_model_suite import _core_graph_rows, runtime_evidence
+
+    if not before.endswith("\n") or not delta.endswith("\n"):
+        raise ValueError("incomplete log record at a snapshot boundary")
+    before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", log) for log in (before, delta))
+    rust = frontend == "rust"
+    runtime_evidence({"rust": rust}, before, {})
+    markers = ("Frontend selection:", "Launching Rust frontend", "Started server process [")
+    if (tuple(before.count(text) for text in markers) != (1, int(rust), int(not rust))
+            or any(text in delta for text in markers)):
+        raise ValueError("missing, repeated or mixed frontend startup")
+    selection = re.search(
+        r"^\(MainProcess pid=([1-9]\d*)\) (?:INFO|WARNING) [\d:., -]+"
+        rf"\[frontend_selection\.py:\d+\] Frontend selection: frontend={frontend}\b",
+        before, re.MULTILINE)
+    if not selection:
+        raise ValueError("missing Core frontend selection record")
+    pid = selection[1]
+    if window["access_source"] != ("rust" if rust else "uvicorn"):
+        raise ValueError("wrong HTTP access source")
+    if graphs.get("source") != ("worker_dispatch" if rust else None):
+        raise ValueError("wrong graph source")
+    if rust:
+        launch = (rf"^\(MainProcess pid={pid}\) INFO [\d:., -]+"
+                  r"\[(?:v1/)?utils\.py:\d+\] Launching Rust frontend: ")
+        if not re.search(launch, before, re.MULTILINE):
+            raise ValueError("Rust launch does not belong to the selected process")
+        # Rust logs HTTP responses in the frontend and graph rows on output workers.
+        frontend_pids = set(re.findall(r"^\(RustFrontend pid=(\d+)\)", before, re.MULTILINE))
+        if frontend_pids != {window["access_pid"]}:
+            raise ValueError("Rust frontend PID changed or missing at baseline")
+        worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
+        known = set(re.findall(worker, before, re.MULTILINE))
+        # The worker extension writes a complete one-batch row atomically.
+        # A truncated marker followed by an unrelated table is not a replay.
+        record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
+                  r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
+                  r"\| \d+ \| \d+ \| \d+ \| (?:CUDAGraphMode\.)?(?:FULL|PIECEWISE|NONE) \| 1 \|\r?$")
+        workers = re.findall(record, delta, re.MULTILINE)
+        # One output rank per engine. Do not combine different workers' rows
+        # just because both processes existed during startup.
+        producers = {name for name, _, _ in workers}
+        if (not workers or len(workers) != delta.count("**CUDAGraph Stats:**")
+                or not producers <= known or len(producers) != len(set(workers))
+                or len(producers) != len({dp for _, dp, _ in workers})):
+            raise ValueError("unknown or ambiguous graph worker")
+    else:
+        # Stock Uvicorn access lines are PID-less. Require a unique Uvicorn
+        # startup and Core stats from that same process. Check an explicit
+        # access PID as well when the deployment prefixes those lines.
+        if (not re.search(rf"^INFO:\s+Started server process \[{pid}\]\s*$", before, re.MULTILINE)
+                or window["access_pid"] not in (None, pid)):
+            raise ValueError("Uvicorn PID does not match frontend selection")
+        logger = (rf"^\(APIServer(?:_\d+)? pid={pid}\) INFO [\d:., -]+"
+                  r"\[cuda_graph\.py:\d+\] [ \t]*")
+        tables = re.findall(logger + r"\*\*CUDAGraph Stats:\*\*", delta, re.MULTILINE)
+        rows = re.findall(logger + r"(\|.*)$", delta, re.MULTILINE)
+        if (not tables or len(tables) != delta.count("**CUDAGraph Stats:**")
+                or [row.strip() for row in rows] != _core_graph_rows(delta)):
+            raise ValueError("graph table does not belong to the Python API server")
 
 
 def _one(root, pattern):
@@ -360,6 +440,9 @@ def main():
     parser.add_argument("--verify-chat-window", action="store_true",
                         help="Require one logged HTTP 200 chat request per task and "
                              "no extra generation requests in the graph window")
+    parser.add_argument("--expected-frontend", choices=("python", "rust"),
+                        help="Bind --verify-chat-window to the selected frontend, "
+                             "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
     args = parser.parse_args()
@@ -367,6 +450,8 @@ def main():
         parser.error("--graph-logs and --expected-graph-mode must be supplied together")
     if args.verify_chat_window and not args.graph_logs:
         parser.error("--verify-chat-window requires --graph-logs")
+    if args.expected_frontend and not args.verify_chat_window:
+        parser.error("--expected-frontend requires --verify-chat-window")
     has_metrics = args.mooncake_metrics or args.speculative_metrics
     if args.speculative_metrics and args.draft_width is None:
         parser.error("--speculative-metrics requires --draft-width")
@@ -415,7 +500,15 @@ def main():
         result["graphs"] = graph_evidence(after, previous_log=before,
                                           expected_mode=args.expected_graph_mode)
         if args.verify_chat_window:
-            window = _chat_window(after[len(before):], result["total"])
+            delta = after[len(before):]
+            window = _chat_window(delta, result["total"], check_source=bool(args.expected_frontend))
+            if args.expected_frontend and window["verdict"] == "PASS":
+                try:
+                    _check_frontend(args.expected_frontend, before, delta, window, result["graphs"])
+                except ValueError as exc:
+                    window.update(verdict="FAIL", error=str(exc))
+                else:
+                    window["frontend"] = args.expected_frontend
             result["chat_window"] = window
             if window["verdict"] != "PASS":
                 result["unverified_graphs"] = result.pop("graphs")

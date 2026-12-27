@@ -209,7 +209,7 @@ def _topology(pd, served, args):
         _require(layers and len(set(layers)) == len(layers), f"missing or repeated {name}")
 
 
-def _transfers(window, model, requests):
+def _transfers(window, model, requests, *, historical=False):
     engines = window["engines_checked"]
     _require(window["model_name"] == model and set(engines) == set(SIDES)
              and [_integer(engines[side]) for side in SIDES] == [1, 8],
@@ -238,9 +238,13 @@ def _transfers(window, model, requests):
     if requests > 1:
         rows = window["decode_activity"]
         _require(set(rows) == RANKS, "incomplete decode activity")
-        for row in rows.values():
+        for rank, row in rows.items():
             _integer(row[probe.EXTERNAL], 1)
             probe.speculative_deltas(zero, row, WIDTH)
+            # The scored PD window must demonstrate useful drafts on every
+            # engine. A single probe can legitimately reject all proposals.
+            if not historical:
+                _require(row[probe.ACCEPTED] > 0, f"no accepted draft tokens on decode engine {rank}")
         for name in (probe.EXTERNAL, *probe.SPEC_COUNTERS):
             total = totals["decode"] if name == probe.EXTERNAL else window["speculative"]
             _require(sum(_integer(row[name]) for row in rows.values()) == total[name],
@@ -297,7 +301,7 @@ def validate(args):
     _evaluation(ev)
     _require(ev["mooncake"] == pd["mooncake"] and ev["graphs"] == pd["graphs"]["isolated_humaneval"],
              "PD and EvalScope windows differ")
-    _transfers(ev["mooncake"], model, len(TASKS))
+    _transfers(ev["mooncake"], model, len(TASKS), historical=args.historical)
     counts = _graphs(ev["graphs"], args.expected_graph_mode, args.capture_tokens)
     return dict(verdict="HISTORICAL" if args.historical else "PASS",
                 arm="default" if args.capture_tokens is None else "controlled",

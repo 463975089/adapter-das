@@ -49,6 +49,7 @@ def test_eval_graph_window(tmp_path, monkeypatch, capsys, fault):
 @pytest.mark.parametrize("options", [
     ["--expected-graph-mode", "PIECEWISE"], ["--graph-logs", "a", "b"],
     ["--verify-chat-window"],
+    ["--expected-frontend", "rust", "--graph-logs", "a", "b", "--expected-graph-mode", "FULL"],
 ])
 def test_eval_graph_window_requires_explicit_mode(monkeypatch, options):
     from tools.vllm_evalscope import main
@@ -1120,6 +1121,129 @@ def test_rust_chat_window_requires_one_source(count, extra, passed):
 
     result = _chat_window(_RUST_CHAT * count + extra, 32)
     assert result["verdict"] == ("PASS" if passed else "FAIL")
+
+
+def _frontend_logs(frontend):
+    parent = "(MainProcess pid=42) INFO 12-28 01:30:13 "
+    worker = "(Worker_TP0_EP0 pid=63) INFO 12-28 01:31:50 "
+    selection = parent + f"[frontend_selection.py:266] Frontend selection: frontend={frontend} mode=forced\n"
+    capture = worker + "[model_runner.py:1295] Graph capturing finished in 5 secs\n"
+    if frontend == "rust":
+        launch = parent + "[utils.py:492] Launching Rust frontend: /tmp/vllm-rs frontend --listen-fd 20\n"
+        startup = selection + launch + capture + _RUST_CHAT
+        header = (worker + "[vllm_graph_worker.py:46] HCU worker dispatch dp=0 rank=0 "
+                  "- Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
+        graph = header + "| 8 | 8 | 0 | FULL | 1 |\n" + header + "| 10 | 16 | 6 | PIECEWISE | 1 |\n"
+        return startup, _RUST_CHAT, graph
+    startup = selection + capture + "INFO:     Started server process [42]\n"
+    access = 'INFO:     127.0.0.1:59204 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
+    prefix = "(APIServer pid=42) INFO 12-27 23:48:52 [cuda_graph.py:122] "
+    graph = "".join(prefix + line + "\n" for line in (
+        "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
+        "| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
+    return startup, access, graph
+
+
+@pytest.mark.parametrize("frontend", ["python", "rust"])
+@pytest.mark.parametrize("fault", [
+    None, "wrong_graph", "wrong_access", "other_frontend", "wrong_graph_pid", "wrong_launch_pid",
+    "wrong_access_pid", "mixed_selection", "missing_selection", "restart", "partial", "tool_graph",
+    "tool_row", "tool_access", "missing_launch",
+])
+def test_eval_frontend_binding(tmp_path, monkeypatch, capsys, frontend, fault):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    before, after = tmp_path / "before", tmp_path / "after"
+    startup, access, graph = _frontend_logs(frontend)
+    other = "python" if frontend == "rust" else "rust"
+    other_startup, other_access, other_graph = _frontend_logs(other)
+    if fault == "wrong_graph":
+        graph = other_graph
+    elif fault == "wrong_access":
+        access = other_access
+    elif fault == "wrong_graph_pid":
+        graph = graph.replace("pid=42", "pid=99").replace("pid=63", "pid=99")
+    elif fault == "wrong_launch_pid":
+        startup = startup.replace("pid=42", "pid=99", 1)
+    elif fault == "wrong_access_pid":
+        access = (access.replace("832898", "500") if frontend == "rust"
+                  else "(APIServer pid=500) " + access)
+    elif fault == "mixed_selection":
+        startup = other_startup.splitlines(keepends=True)[0] + startup
+    elif fault == "missing_selection":
+        startup = startup.split("\n", 1)[1]
+    elif fault == "tool_graph":
+        graph = graph.replace("cuda_graph.py", "tool.py").replace("vllm_graph_worker.py", "tool.py")
+    elif fault == "tool_row":
+        prefix, row = graph.rstrip().rsplit("\n", 1)
+        graph = prefix + "\n" + row.replace(".py:", "_tool.py:") + "\n"
+    elif fault == "tool_access":
+        access = "diagnostic copied: " + access
+    elif fault == "missing_launch":
+        startup = "".join(line for line in startup.splitlines(keepends=True)
+                          if "Started server process" not in line and "Launching Rust" not in line)
+    delta = access * 32 + graph
+    if fault == "restart":
+        delta += startup.splitlines(keepends=True)[0]
+    elif fault == "partial":
+        delta = delta.rstrip()
+    before.write_text(startup)
+    after.write_text(startup + delta)
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model", "--verify-chat-window",
+        "--graph-logs", str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE",
+        "--expected-frontend", other if fault == "other_frontend" else frontend,
+    ])
+    if fault:
+        with pytest.raises(ValueError, match="Unverified chat window"):
+            main()
+    else:
+        with pytest.raises(SystemExit) as exc:  # independent fixture truncation
+            main()
+        assert exc.value.code == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["chat_window"]["verdict"] == ("FAIL" if fault else "PASS")
+    assert ("unverified_graphs" in report) == bool(fault)
+    assert report["chat_window"].get("frontend") == (None if fault else frontend)
+
+
+@pytest.mark.parametrize("foreign", [
+    "diagnostic | 10 | 16 | 6 | PIECEWISE | 1 |\n",
+    "| 10 | 16 | 6 | PIECEWISE | 1 |\n",
+    "(unrelated) INFO | 10 | 16 | 6 | PIECEWISE | 1 |\n",
+])
+def test_frontend_binding_rejects_detached_worker_rows(foreign):
+    from tools.vllm_evalscope import _chat_window, _check_frontend
+    from tools.vllm_model_suite import graph_evidence
+
+    before, access, graph = _frontend_logs("rust")
+    # Rust's observer emits one atomic record per batch. Neither an
+    # unlabelled table nor an extra row can prove a second dispatch mode.
+    delta = access * 32 + graph.split("| 10 |", 1)[0] + "\n" + foreign
+    window = _chat_window(delta, 32, check_source=True)
+    stats = graph_evidence(before + delta, previous_log=before)
+    assert stats["verdict"] == "PASS"
+    with pytest.raises(ValueError, match="worker"):
+        _check_frontend("rust", before, delta, window, stats)
+
+
+def test_frontend_binding_checks_all_output_workers():
+    from tools.vllm_evalscope import _chat_window, _check_frontend
+    from tools.vllm_model_suite import graph_evidence
+
+    before, access, graph = _frontend_logs("rust")
+    before += "(Worker_TP0_EP0 pid=98) INFO 12-28 01:31:50 [model_runner.py:472] Model loading took 5s\n"
+    second = graph.replace("pid=63", "pid=98")
+    window = _chat_window(access * 32, 32, check_source=True)
+    for dp in (0, 1):
+        delta = access * 32 + graph + second.replace("dp=0", f"dp={dp}")
+        stats = graph_evidence(before + delta, previous_log=before)
+        if dp:
+            _check_frontend("rust", before, delta, window, stats)
+        else:
+            with pytest.raises(ValueError, match="ambiguous graph worker"):
+                _check_frontend("rust", before, delta, window, stats)
 
 
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):

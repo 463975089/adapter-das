@@ -122,6 +122,31 @@ class TestPDReport(unittest.TestCase):
         self.check(pd, ev, "--historical", "--adapter", ADAPTER[:7], bind=False, rc=2)
         self.check(pd, ev, "--adapter", ADAPTER[:7], bind=False)
 
+    def test_scored_window_needs_acceptance_on_every_decode_engine(self):
+        for stalled in ({"7"}, gate.RANKS):
+            with self.subTest(stalled=stalled):
+                pd, ev = _pair()
+                window = ev["mooncake"]
+                rows = window["decode_activity"]
+                for rank in stalled:
+                    rows[rank][probe.ACCEPTED] = 0
+                # Preserve aggregate consistency and the paired EvalScope digest.
+                window["speculative"][probe.ACCEPTED] = sum(
+                    row[probe.ACCEPTED] for row in rows.values()
+                )
+                result = self.check(pd, ev)
+                self.assertIn("no accepted draft tokens on decode engine", result["error"])
+                self.check(pd, ev, "--historical", rc=2)
+
+    def test_one_accepted_per_engine_is_enough_and_probe_can_reject_all(self):
+        pd, ev = _pair()
+        pd["probe"]["probe"]["deltas"]["speculative"][probe.ACCEPTED] = 0
+        window = ev["mooncake"]
+        for row in window["decode_activity"].values():
+            row[probe.ACCEPTED] = 1
+        window["speculative"][probe.ACCEPTED] = len(window["decode_activity"])
+        self.check(pd, ev, rc=0)
+
     def test_node_evidence_is_mandatory_on_both_sides(self):
         for side in gate.SIDES:
             for field in ("node_id", "device_count", "runtime"):
