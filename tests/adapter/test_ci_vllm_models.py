@@ -991,6 +991,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 cmd = suite.server_argv(graph.args[0], "/m", 1, "m")
                 self.assertIn("--enforce-eager", ref)
                 self.assertNotIn("--compilation-config", ref)
+                self.assertNotIn("--performance-mode", ref + cmd)
                 self.assertNotIn("--enforce-eager", cmd)
                 self.assertIn("--cudagraph-metrics", cmd)
                 self.assertEqual("--compilation-config" in cmd, bool(backend))
@@ -1041,6 +1042,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         silu = {"custom_ops": ["+silu_and_mul"]}
         silu_rope = {"custom_ops": ["+silu_and_mul", "+rotary_embedding"]}
         prefill = {suite.PREFILL_SIZES: list(range(1, 17))}
+        interactive = {"performance_mode": "interactivity"}
         for label, options in (
             ("rms-vllm-c", {"kernel_config": rms}),
             ("silu", {"compilation_config": silu}),
@@ -1051,6 +1053,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             ("rms-vllm-c-silu-prefill-sizes", {"kernel_config": rms, "compilation_config": silu | prefill}),
             ("silu-rope-prefill-sizes", {"compilation_config": silu_rope | prefill}),
             ("rms-vllm-c-silu-rope-prefill-sizes", {"kernel_config": rms, "compilation_config": silu_rope | prefill}),
+            ("interactivity", interactive),
+            ("rms-vllm-c-interactivity", {**interactive, "kernel_config": rms}),
+            ("silu-interactivity", {**interactive, "compilation_config": silu}),
+            ("rms-vllm-c-silu-rope-interactivity", {**interactive, "kernel_config": rms,
+                                                    "compilation_config": silu_rope}),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(suite, "load_models", return_value=[case]), \
@@ -1062,7 +1069,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 original.write_text("baseline")
                 args = ["--compare-graphs", "--probe-logprobs", "--out", tmp]
                 for key, value in options.items():
-                    args.extend(["--" + key.replace("_", "-"), json.dumps(value)])
+                    args.extend(["--" + key.replace("_", "-"), value if isinstance(value, str) else json.dumps(value)])
                 self.assertEqual(suite.main(args), 1)
                 self.assertEqual(original.read_text(), "baseline")
                 out = Path(tmp) / ("diag-" + label)
@@ -1074,6 +1081,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     cmd = suite.server_argv(call.args[0], "/m", 1, "m")
                     self.assertEqual("--enforce-eager" in cmd, name == "eager")
                     self.assertEqual("--cudagraph-metrics" in cmd, name == graph_name)
+                    self.assertEqual(cmd.count("--performance-mode"), int("performance_mode" in options))
+                    if "performance_mode" in options:
+                        self.assertEqual(cmd[cmd.index("--performance-mode") + 1], "interactivity")
                     for key in ("kernel_config", "compilation_config"):
                         flag = "--" + key.replace("_", "-")
                         self.assertEqual(cmd.count(flag), int(key in options))
@@ -1094,7 +1104,14 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         compile_arg = "--compilation-config"
         paired = ["--compare-graphs"]
         combined = {**suite.SILU_ROPE_CONFIG, suite.PREFILL_SIZES: [1, 2]}
+        interactive = ["--performance-mode", "interactivity"]
         for args in (
+            interactive, ["--compare-frontends", *interactive],
+            [*paired, "--performance-mode", "throughput"], [*paired, "--performance-mode", "balanced"],
+            [*paired, *interactive, "--hf-overrides", '{"head_dtype":"float32"}'],
+            [*paired, *interactive, compile_arg, '{"backend":"inductor"}'],
+            [*paired, *interactive, compile_arg, json.dumps({suite.PREFILL_SIZES: [1, 2]})],
+            [*paired, *interactive, *kernel, compile_arg, json.dumps(combined)],
             kernel, ["--compare-frontends", *kernel], [compile_arg, json.dumps(suite.SILU_CONFIG)],
             [*paired, *kernel, compile_arg, '{"backend":"inductor"}'],
             [*paired, *kernel, compile_arg, json.dumps({suite.PREFILL_SIZES: [1, 2]})],
@@ -1119,6 +1136,32 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         ):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 suite.main(args)
+
+    def test_interactivity_requires_core_log_and_resolved_graph_sizes(self):
+        key = suite.PREFILL_SIZES
+        header = "Initializing a V1 LLM engine (v0.36.0) with config: compilation_config="
+        case = dict(performance_mode="interactivity")
+        marker = "INFO [vllm.py:1834] Performance mode set to 'interactivity'.\n"
+        args = f"non-default args: {{'performance_mode': 'interactivity', '{key}': None}}\n"
+        sizes = [1, 2, 3, 4, 5, 6, 7, 8, 16]
+        graph = header + repr({key: sizes})
+        eager = header + repr({key: None})
+        self.assertEqual(suite.runtime_evidence(case, args + marker + graph, {}), {**case, key: sizes})
+        self.assertEqual(suite.runtime_evidence(dict(case, eager=True), args + marker + eager, {}), case)
+        for arm, line in ((case, graph), (dict(case, eager=True), eager)):
+            for invalid in (args, marker.replace("interactivity", "throughput"),
+                            marker + marker.replace("interactivity", "throughput")):
+                with self.assertRaises(suite.SuiteError):
+                    suite.runtime_evidence(arm, invalid + line, {})
+        for invalid in (args, eager, header + repr({"nested": {key: sizes}}),
+                        "non-default args: " + repr({key: sizes}) + "\n" + eager,
+                        graph + "\n" + header + repr({key: sizes[:-1]}),
+                        header + repr({key: [True, 2]}), header + repr({key: []})):
+            with self.assertRaises(suite.SuiteError):
+                suite.runtime_evidence(case, marker + invalid, {})
+        paired = dict(case, compilation_config=suite.SILU_CONFIG)
+        with self.assertRaisesRegex(suite.SuiteError, "silu_and_mul"):
+            suite.runtime_evidence(paired, marker + graph, {})
 
     def test_combined_diagnostic_checks_ops_on_both_arms_and_prefill_on_graph_only(self):
         header = "Initializing a V1 LLM engine: compilation_config="
@@ -1207,7 +1250,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         case = {"id": "demo", "tp": 1, "path": "demo"}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cases.json"
-            for key in ("hf_overrides", "compilation_config", "kernel_config", "probe_logprobs"):
+            for key in ("hf_overrides", "compilation_config", "kernel_config", "performance_mode", "probe_logprobs"):
                 path.write_text(json.dumps({"schema_version": 1, "defaults": {key: {}}, "models": [case]}))
                 with self.assertRaises(suite.SuiteError):
                     suite.load_models(path)

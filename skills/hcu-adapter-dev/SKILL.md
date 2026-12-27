@@ -65,6 +65,13 @@ top-5 的分数，即使两个候选分数相同，也不跳过 G5 的逐 token 
 只有图组传入并核对预填充档位。结果保存在 `diag-*-prefill-sizes` 下的
 `eager` 和 `graph-prefill-sizes` 两组目录。更换档位时另选 `--out`，保留默认 G5。
 
+测试官方交互模式时，先单独运行 `--compare-graphs --probe-logprobs --performance-mode interactivity`，
+再用同一档位加上上述 RMS、SiLU 和 RoPE 参数。两轮分别写入 `diag-interactivity`
+和 `diag-rms-vllm-c-silu-rope-interactivity`。不要混用显式预填充列表、编译后端或输出头设置。
+每轮的 eager 和图组都要核对 Core 的 `Performance mode set to 'interactivity'.` 日志。
+图组记录引擎初始化时解析出的预填充档位，忽略启动参数中未解析的 `None`。
+保留默认组及单独开启交互模式的结果，各组均按原 G5 门槛核对短答和实际双图调度。
+
 当 Core 明确记录 PCP 与完整图不兼容时，核对实际 PCP 参数和同一服务的
 `graphs.pcp_restriction`。Python 和 Rust 均用原始调度表独立核对 PIECEWISE。
 此字段通过时双图 G5 仍失败。Hy4.1 Flash 的 DFly7 仍需实际调度两种图。

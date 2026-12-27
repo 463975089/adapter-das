@@ -144,6 +144,8 @@ def server_argv(case, path, port, model_name):
         command.append("--numa-bind")
     if case.get("no_async_scheduling"):
         command.append("--no-async-scheduling")
+    if case.get("performance_mode"):
+        command.extend(["--performance-mode", case["performance_mode"]])
     if case.get("hf_overrides"):
         # Keep the output projection identical across both launches.
         command.extend(["--hf-overrides", json.dumps(case["hf_overrides"])])
@@ -324,6 +326,12 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     return response
 
 
+def _valid_prefill_sizes(sizes):
+    return (isinstance(sizes, list) and bool(sizes)
+            and all(type(size) is int and size > 0 for size in sizes)
+            and sizes == sorted(set(sizes)))
+
+
 def _graph_diagnostic(config):
     if config in ({"backend": "eager"}, {"backend": "inductor"}, *PAIRED_OP_CONFIGS):
         return True
@@ -331,10 +339,7 @@ def _graph_diagnostic(config):
         return False
     if len(config) > 1 and not _paired_ops(config):
         return False
-    sizes = config[PREFILL_SIZES]
-    return (isinstance(sizes, list) and bool(sizes)
-            and all(type(size) is int and size > 0 for size in sizes)
-            and sizes == sorted(set(sizes)))
+    return _valid_prefill_sizes(config[PREFILL_SIZES])
 
 
 def _compilation_list(line, field):
@@ -389,14 +394,21 @@ def runtime_evidence(case, log, model_config):
     evidence = {}
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
+    performance = case.get("performance_mode")
     compiler = case.get("compilation_config")
     paired = _paired_ops(compiler)
     if case.get("eager"):
         compiler = paired
-    if expected or kv != "auto" or compiler or case.get("kernel_config"):
+    if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
         configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
         if not configs:
             raise SuiteError("missing engine configuration evidence")
+        if performance:
+            # VllmConfig logs this separately from the engine configuration.
+            modes = re.findall(r"(?m)\bPerformance mode set to '([^'\r\n]+)'\.[ \t]*$", log)
+            if set(modes) != {performance}:
+                raise SuiteError("engine did not confirm performance mode")
+            evidence["performance_mode"] = performance
         operators = list(RMS_KERNEL["ir_op_priority"]) if case.get("kernel_config") else []
         if paired == SILU_ROPE_CONFIG:
             operators.append("rotary_embedding")
@@ -413,11 +425,12 @@ def runtime_evidence(case, log, model_config):
                    or entry != ops[0] for entry in ops):
                 raise SuiteError("engine did not confirm " + ", ".join(requested))
             evidence["custom_ops"] = ops[0]
-        if compiler and PREFILL_SIZES in compiler:
+        if (compiler and PREFILL_SIZES in compiler) or (performance and not case.get("eager")):
             sizes = [_compilation_list(line, PREFILL_SIZES) for line in configs]
-            if any(row != compiler[PREFILL_SIZES] or not all(type(x) is int for x in row) for row in sizes):
+            target = (compiler or {}).get(PREFILL_SIZES, sizes[0])
+            if any(not _valid_prefill_sizes(row) or row != target for row in sizes):
                 raise SuiteError("engine did not confirm prefill capture sizes")
-            evidence[PREFILL_SIZES] = compiler[PREFILL_SIZES]
+            evidence[PREFILL_SIZES] = sizes[0]
         elif compiler and not paired:
             # Ignore frontend arguments and backends from nested configs.
             pattern = re.compile(r"""\bcompilation_config=\{[^{}]*?["']backend["']\s*:\s*["']([^"']+)["']""")
@@ -1106,7 +1119,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 )
             if ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
                     or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
-                                                 "kernel_config"))):
+                                                 "kernel_config", "performance_mode"))):
                 result["runtime"] = runtime_evidence(
                     case, (output/"server.log").read_text(errors="replace"),
                     json.loads((path/"config.json").read_text()),
@@ -1217,7 +1230,7 @@ def load_models(path):
     data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
-        if {"hf_overrides", "compilation_config", "kernel_config", "probe_logprobs"} & model.keys():
+        if {"hf_overrides", "compilation_config", "kernel_config", "performance_mode", "probe_logprobs"} & model.keys():
             raise SuiteError("graph diagnostics must be requested explicitly on the command line")
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
@@ -1347,6 +1360,8 @@ def main(argv=None):
                                  "+rotary_embedding and prefill sizes")
     parser.add_argument("--kernel-config", type=json.loads, default=argparse.SUPPRESS,
                         help="paired vllm_c priority for rms_norm and fused_add_rms_norm")
+    parser.add_argument("--performance-mode", choices=("interactivity",),
+                        help="paired --compare-graphs diagnostic using Core's own capture sizes")
     diagnostic.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
                             help='paired --compare-graphs diagnostic, head_dtype float32 or model')
     parser.add_argument("--weight-loading", choices=WEIGHT_LOADING,
@@ -1377,9 +1392,12 @@ def main(argv=None):
     if rms and (not args.compare_graphs or args.kernel_config != RMS_KERNEL or hasattr(args, "hf_overrides")
                 or (hasattr(args, "compilation_config") and not silu)):
         parser.error("--kernel-config requires paired vllm_c RMS priority, optionally with a paired SiLU diagnostic")
-    if rms or silu:
+    if args.performance_mode and (not args.compare_graphs or hasattr(args, "hf_overrides")
+                                  or (compiler and compiler not in PAIRED_OP_CONFIGS)):
+        parser.error("--performance-mode requires --compare-graphs with only optional paired operator settings")
+    if rms or silu or args.performance_mode:
         labels = (("rms-vllm-c", rms), ("silu", silu), ("rope", paired == SILU_ROPE_CONFIG),
-                  ("prefill-sizes", silu and PREFILL_SIZES in compiler))
+                  ("prefill-sizes", silu and PREFILL_SIZES in compiler), ("interactivity", args.performance_mode))
         args.out /= "diag-" + "-".join(name for name, active in labels if active)
     if args.gsm8k and not args.observe:
         parser.error("--gsm8k requires --observe")
@@ -1412,6 +1430,8 @@ def main(argv=None):
                 overrides = {}
                 if args.probe_logprobs:
                     overrides["probe_logprobs"] = True
+                if args.performance_mode:
+                    overrides["performance_mode"] = args.performance_mode
                 if rms:
                     overrides["kernel_config"] = args.kernel_config
                 if hasattr(args, "compilation_config"):
