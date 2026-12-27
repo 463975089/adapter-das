@@ -15,6 +15,20 @@ def device_files(document):
                   if PurePosixPath(path).match("tests/kernels/test_vllm_*.py"))
 
 
+def check_host_discovery():
+    """Check the real wheel metadata before starting any L1 device work."""
+    from importlib.metadata import entry_points
+
+    owners = [ep.value for ep in entry_points(group="vllm.general_plugins", name="hcu_adapter")]
+    extensions = sorted(ep.name for ep in entry_points(group="hcu_adapter.extensions"))
+    if owners != ["hcu_adapter.bridges.vllm:hcu_runtime_plugin"] or extensions:
+        raise SystemExit(
+            "VLLM-LANE: discovery tests require a separate Core and Adapter environment "
+            "without Plugin extensions. VLLM_PLUGINS does not remove installed metadata. "
+            f"hcu_adapter={owners!r}, hcu_adapter.extensions={extensions!r}"
+        )
+
+
 def _hcu_arch():
     import torch
 
@@ -136,7 +150,10 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--installed"]:
         from importlib.metadata import version
 
-        arch, extra = native_files(version("vllm"), summary="--summary" in sys.argv[2:])
+        summary = "--summary" in sys.argv[2:]
+        if not summary and Path("tests/adapter/test_vllm_commit_fatal_discovery.py").is_file():
+            check_host_discovery()
+        arch, extra = native_files(version("vllm"), summary=summary)
         if arch:
             print(arch, "architecture")
         for filename in extra:

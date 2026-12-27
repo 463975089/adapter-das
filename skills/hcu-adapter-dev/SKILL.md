@@ -373,7 +373,7 @@ env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none PYTEST_D
 ```
 
 - 分片必须使用同一类卡。每片写入实际架构，`--summary` 直接读取分片记录，无需可见设备。
-- L1 安装 Adapter 后先检查 entry point，发现探针与带 Plugin 的服务环境隔离。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
+- L1 在分片探测设备前自动核对入口。先运行 `HCU_ADAPTER_HOST=none python -c 'from tools.vllm_lane import check_host_discovery; check_host_discovery()'` 可单独检查环境。汇总与普通清单查询不触发预检。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
 - L1 宿主测试使用独立环境，先安装 Core 和 Adapter，保留真实的 `hcu_adapter` 通用入口。运行 `test_vllm_commit_fatal_discovery.py` 前，`hcu_adapter.extensions` 应为空，测试会自己安装三个探针。已装 Plugin 的环境会额外发现业务入口，单独设置 `VLLM_PLUGINS` 无法移除包元数据。保留断言，在另一份装有 Plugin 的环境做集成和 L2 验证。
 - 单卡仍用 `bash ci/vllm_host_lane.sh 0`。分片时在同一提交、环境和卡型上给每片独占一张卡。以下示例使用两张 gfx938，卡号按实际分配调整。每轮新建共享目录，索引从 0 开始。全部结束后必须运行 `--summary` 核对当前完整清单。汇总拒绝空文件、缺片、重复或错位结果。检查 `incomplete` 的逐项原因，gfx936 专属测试另在对应机器补跑，保留每片日志。
 

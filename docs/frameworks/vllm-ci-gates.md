@@ -133,6 +133,10 @@ python -m tools.vllm_tool_probe 8000 /model/GLM-4-32B-0414 --without-thinking --
 xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可按条件跳过，
 没有通过节点时记 EMPTY。夜间 observe 保留失败记录，PR 沿用原阻断策略。
 本地用 `python -m tools.vllm_lane` 查看清单，`bash ci/vllm_host_lane.sh 0` 执行。
+含扩展发现测试的 L1 分片在探测设备前校验安装元数据。请使用只安装 Core 与 Adapter
+的独立环境，保留唯一的 `hcu_adapter` 通用入口，并让 `hcu_adapter.extensions` 为空。
+发现额外入口时根据报错切换环境，保留带 Plugin 的集成环境。修改 `VLLM_PLUGINS`
+无法清除已安装入口。清单查询和 `--summary` 不依赖这项预检。
 
 ## L1.5
 

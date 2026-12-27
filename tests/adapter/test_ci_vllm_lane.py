@@ -13,6 +13,26 @@ import pytest
 from tools import cpu_contracts, vllm_lane
 
 
+@pytest.mark.parametrize("owners,extensions,valid", [
+    (1, [], True), (0, [], False), (2, [], False),
+    (1, ["das_hcu"], False), (1, ["third_party"], False),
+])
+def test_host_discovery_environment(monkeypatch, owners, extensions, valid):
+    from importlib import metadata
+
+    general = "vllm.general_plugins"
+    group = "hcu_adapter.extensions"
+    owner = metadata.EntryPoint("hcu_adapter", "hcu_adapter.bridges.vllm:hcu_runtime_plugin", general)
+    entries = [owner] * owners + [metadata.EntryPoint("other", "other:init", general)]
+    entries.extend(metadata.EntryPoint(name, "extra:init", group) for name in extensions)
+    monkeypatch.setattr(metadata, "entry_points", lambda **kw: metadata.EntryPoints(entries).select(**kw))
+    if valid:
+        vllm_lane.check_host_discovery()
+    else:
+        with pytest.raises(SystemExit, match="Core and Adapter"):
+            vllm_lane.check_host_discovery()
+
+
 def test_device_inventory():
     doc = cpu_contracts.load()
     files = vllm_lane.device_files(doc)
