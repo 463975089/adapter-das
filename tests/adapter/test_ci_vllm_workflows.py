@@ -158,10 +158,14 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
                     case["command"] = ["--enforce-eager" if mode == "eager" else "--cudagraph-metrics",
                                        "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"]
+                    if mode == "default" and rust:
+                        case["command"] += ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
+                        case["graphs"]["source"] = "worker_dispatch"
                     case["served_model_name"] = "ci-" + mode
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
-                for faults in ({"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
+                for faults in ({"graphs": dict(case["graphs"], source="api" if rust else "worker_dispatch")},
+                               {"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
                                {"tools": {"normal": receipt}},
                                {"weight_format": "w4a8" if fmt == "bf16" else "bf16"},
                                {"rust_requested": not rust},

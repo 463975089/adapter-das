@@ -95,6 +95,14 @@ def validate_pp_mtp(report, root, suite):
                     or ("--enforce-eager" in command) != (mode == "eager")
                     or (mode == "default" and "--cudagraph-metrics" not in command)):
                 problems.append(f"{mode} launch evidence")
+            observer = ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
+            if isinstance(command, list):
+                if rust and mode == "default":
+                    if (command.count(observer[0]) != 1
+                            or command[command.index(observer[0]):][:2] != observer):
+                        problems.append("missing Rust graph observer")
+                elif observer[0] in command:
+                    problems.append(f"{mode} unexpected graph observer")
             if (run["id"] != mid or run["verdict"] != "PASS" or run["workers"] != 4
                     or run["tp"] != 2 or run["enable_expert_parallel"] is not True
                     or run["fp8_weights"] is not (precision == "fp8")
@@ -117,6 +125,7 @@ def validate_pp_mtp(report, root, suite):
             if mode == "default":
                 dispatches = run["graphs"]["dispatches"]
                 if (run["gates"]["G5-graph"] != "PASS"
+                        or run["graphs"].get("source") != ("worker_dispatch" if rust else None)
                         or not all(type(dispatches[k]) is int and dispatches[k] > 0
                                    for k in ("FULL", "PIECEWISE"))):
                     problems.append("default graph dispatch")

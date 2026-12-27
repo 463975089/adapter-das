@@ -359,6 +359,18 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(commands[0][commands[0].index("--tool-call-parser") + 1], "qwen3_coder")
         self.assertNotIn("--presence-penalty", commands[0])
 
+    def test_pp_mtp_graph_observer_only_on_measured_rust_run(self):
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))
+        for case in cases:
+            for eager in (True, False):
+                cmd = suite.server_argv(dict(case, verify_graphs=True, eager=eager), "/model", 8000, "test")
+                self.assertEqual("--cudagraph-metrics" in cmd, not eager)
+                observe = not eager and case.get("rust", False)
+                self.assertEqual("--worker-extension-cls" in cmd, observe)
+                if observe:
+                    self.assertEqual(cmd[cmd.index("--worker-extension-cls") + 1],
+                                     "tools.vllm_graph_worker.GraphDispatchWorker")
+
     def test_pp_mtp_defaults_cannot_replace_model_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"

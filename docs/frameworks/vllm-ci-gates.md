@@ -346,6 +346,9 @@ BF16 计算类型、量化配置与专家分片头。FP8 权重限制独立于 K
 用 `--compare-graphs` 顺序执行 eager 和默认图模式。两次启动均要求 G1–G4、两个 PP
 阶段和预热后 G2–G4 窗口内的 MTP3 草稿、接受总数与逐位置增量通过。
 G5 要求默认图模式实际分派 FULL 和 PIECEWISE，并核对两次短输入响应。
+Python 读取 API 进程的统计表。Rust 默认图任务自动追加
+`--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`，
+仅统计输出 rank 完成的 batch。服务正常启动或仅完成图捕获均不能通过 G5。
 两次启动还要通过 `tools` 检查。用清单中的 Qwen3.6-35B-A3B 通用思考参数，
 分别请求普通和流式自动工具调用。每次都要求思考用量有效、生成一次工具起始标记、
 解析一次正确调用。起始标记 ID 来自当前权重的 `tokenizer.json`。

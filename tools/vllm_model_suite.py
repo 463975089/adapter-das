@@ -124,6 +124,9 @@ def server_argv(case, path, port, model_name):
     elif case.get("verify_graphs"):
         # Let Core resolve the model's default mode, including downgrades.
         command.append("--cudagraph-metrics")
+        if case.get("rust"):
+            # Rust does not emit the Python API server's periodic graph table.
+            command.extend(["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"])
     for axis, flag in (("pp", "--pipeline-parallel-size"),
                        ("pcp", "--prefill-context-parallel-size"),
                        ("dcp", "--decode-context-parallel-size")):

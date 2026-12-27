@@ -57,7 +57,9 @@ Mooncake Store 的两引擎内存回读、双节点 RDMA KV 传输、SSD 卸载�
 量化配置与 safetensors 专家权重存储。分别记录权重、计算精度和 KV 格式，
 禁止用 BF16 计算类型推断权重。四卡清单为 `tests/manifests/vllm_pp_mtp_v036.json`，
 要求同权重、同设备的 eager 与默认图两次独立启动。默认图窗口中 FULL 和
-PIECEWISE 均要有实际调度。仅当挂载位置不同于 L2 默认值时设置 Actions
+PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorker 并检查
+`source=worker_dispatch`，Python 使用 API 统计表。两种来源禁止混计，eager 不注入观测器。
+仅当挂载位置不同于 L2 默认值时设置 Actions
 变量 `HCU_VLLM_MODEL_ROOT`。不要为普通 PR 标签自动申请四卡资源。
 
 双机短探针和 EvalScope 都显式传 `--expected-decode-engines 8` 来检查 DP8。
