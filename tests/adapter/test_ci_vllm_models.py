@@ -537,6 +537,23 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             config = {"quantization_config": quant}
             self.assertFalse(check(config, other + pair))
             self.assertFalse(check({"text_config": config}, other + pair))
+            projection = "model.layers.0.self_attn.o_proj"
+            mixed = other + pair + [(projection + ".weight", "BF16")]
+            declared = {"quantization_config": dict(quant, ignore=[projection, "lm_head"])}
+            self.assertFalse(check(declared, mixed))
+            for ignore, tensors in (
+                (["lm_head"], mixed),
+                ([projection, "lm_head"], other + pair),
+                ([layer, "lm_head"], other + pair),
+                ([projection, projection, "lm_head"], mixed),
+                (["re:.*_proj", "lm_head"], mixed),
+                ([None, "lm_head"], mixed),
+                ([projection], mixed),
+                ([projection, "lm_head"], other + pair + [(projection + ".weight", "I8"),
+                                                          (projection + ".weight_scale", "BF16")]),
+            ):
+                with self.subTest(ignore=ignore, tensors=tensors), self.assertRaises(suite.SuiteError):
+                    check({"quantization_config": dict(quant, ignore=ignore)}, tensors)
             int4 = dict(group, weights=dict(weights, num_bits=4), format="pack-quantized")
             for bad in (dict(quant, quant_method="other"), dict(quant, format="pack-quantized"),
                         dict(quant, quantization_status="frozen"), dict(quant, config_groups={}),

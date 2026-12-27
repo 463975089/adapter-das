@@ -59,6 +59,9 @@ logits 类型，服务参数回显只能证明请求过该设置。
 此字段通过时双图 G5 仍失败。Hy4.1 Flash 的 DFly7 仍需实际调度两种图。
 在 Hy4.1 Flash W4A8 和 W8A8 的独立 HumanEval 32 题窗口保留默认捕获档位。
 使用已校验的上游 DFly 回移，先完成工具探针，空闲后截取图日志和指标。
+Python 用 Uvicorn 访问记录，Rust 用同一进程的 `access_log.rs` 响应记录。
+窗口内应恰有 32 条成功的 chat 请求。预热、算术和工具调用放在窗口外。
+Rust 的 worker 调度表只证明图执行，不能用批次数代替 HTTP 请求数。
 给 `python -m tools.vllm_evalscope` 增加以下参数，服务启动不加额外环境变量。
 
 ```bash
@@ -95,7 +98,9 @@ python -m tools.vllm_draft_preflight metrics.before --model "$SERVED_MODEL" --dr
 
 权重和 KV 格式分别验收。`q3-w8a8-kv8` 的 `expected_weight_format=w8a8`
 检查 compressed-tensors 的单组通道 INT8 权重、动态逐 token INT8 激活及逐层配对的
-BF16 缩放张量。混合 W4A8 不使用该约束。KV 仍按设备解析为 E5M2 或 E4M3。
+BF16 缩放张量。除 `lm_head` 外，`ignore` 中的模块名必须与分片头中保留
+BF16 的投影逐项匹配。缺失、重复、额外排除或出现打包权重均拒绝。
+混合 W4A8 不使用该约束。KV 仍按设备解析为 E5M2 或 E4M3。
 
 同步 PP 升级时先用 `python -m tools.vllm_pp_relay --pp 2 --out relay.json`
 核对独立请求、混合批次和分块预填充的 40 个 token。夜测必须另按 `--pp 3`

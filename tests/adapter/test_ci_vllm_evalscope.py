@@ -1046,23 +1046,37 @@ def test_activity_cli_requires_engine_count(tmp_path, monkeypatch, capsys):
     assert "--require-active-decode-engines requires --expected-decode-engines" in capsys.readouterr().err
 
 
+_RUST_CHAT = (
+    '(RustFrontend pid=832898) INFO 12-28 00:43:20 [access_log.rs:47] HTTP response '
+    'client=127.0.0.1:47288 \x1b[3mmethod\x1b[0m\x1b[2m=\x1b[0mPOST '
+    'uri="/v1/chat/completions" version=HTTP/1.1 status=200 latency=2.73210537s\n'
+)
+
+
+@pytest.mark.parametrize("request_line", [
+    'INFO: 127.0.0.1:4123 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n',
+    _RUST_CHAT,
+])
 @pytest.mark.parametrize("count,extra,passed", [
     (32, "", True), (0, "", False), (31, "", False), (34, "", False),
     (31, '"POST /v1/chat/completions HTTP/1.1" 500', False),
     (32, '"POST /v1/completions HTTP/1.1" 200', False),
     (32, '"POST /v1/responses HTTP/1.1" 200', False),
 ])
-def test_eval_chat_window(tmp_path, monkeypatch, capsys, count, extra, passed):
+def test_eval_chat_window(tmp_path, monkeypatch, capsys, request_line, count, extra, passed):
     from tools.vllm_evalscope import main
 
     make_run(tmp_path)
     before, after = tmp_path / "before", tmp_path / "after"
-    request = 'INFO: 127.0.0.1:4123 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
-    old = "Graph capturing finished in 4 secs\n" + request * 2
+    old = "Graph capturing finished in 4 secs\n" + request_line * 2
     before.write_text(old)
-    after.write_text(old + request * count + extra + '\n"GET /health HTTP/1.1" 200 OK\n'
-                     "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
-                     "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
+    if request_line == _RUST_CHAT:
+        header = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+        graphs = header + "| 4 | 4 | 0 | FULL | 1 |\n" + header + "| 212 | 256 | 44 | PIECEWISE | 1 |\n"
+    else:
+        graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                  "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
+    after.write_text(old + request_line * count + extra + '\n"GET /health HTTP/1.1" 200 OK\n' + graphs)
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
         "--expected-graph-mode", "FULL_AND_PIECEWISE", "--verify-chat-window",
@@ -1081,7 +1095,31 @@ def test_eval_chat_window(tmp_path, monkeypatch, capsys, count, extra, passed):
     assert result["chat_window"]["verdict"] == ("PASS" if passed else "FAIL")
     assert ("graphs" in result) is passed
     assert ("unverified_graphs" in result) is not passed
+    if passed and request_line == _RUST_CHAT:
+        assert result["graphs"]["source"] == "worker_dispatch"
     assert result["total"] == 32
+
+
+@pytest.mark.parametrize("count,extra,passed", [
+    (31, _RUST_CHAT.replace('completions"', 'completions/?a=1"'), True),
+    (32, _RUST_CHAT.replace("POST", "GET").replace("/v1/chat/completions", "/metrics"), True),
+    (31, _RUST_CHAT.replace("status=200", "status=500"), False),
+    (32, _RUST_CHAT.replace("/chat/completions", "/completions"), False),
+    (32, _RUST_CHAT.replace("/chat/completions", "/responses"), False),
+    (31, _RUST_CHAT.replace("832898", "832899"), False),
+    (31, '"POST /v1/chat/completions HTTP/1.1" 200 OK\n', False),
+    (32, _RUST_CHAT.replace("status=200", "status=200 status=500"), False),
+    (32, _RUST_CHAT.replace("status=200", "status=2000"), False),
+    (32, _RUST_CHAT.replace("status=200 ", ""), False),
+    (32, _RUST_CHAT.replace("access_log.rs", "other.rs"), False),
+    (32, _RUST_CHAT.replace("RustFrontend", "Other"), False),
+    (32, _RUST_CHAT.strip() + " " + _RUST_CHAT, False),
+])
+def test_rust_chat_window_requires_one_source(count, extra, passed):
+    from tools.vllm_evalscope import _chat_window
+
+    result = _chat_window(_RUST_CHAT * count + extra, 32)
+    assert result["verdict"] == ("PASS" if passed else "FAIL")
 
 
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):

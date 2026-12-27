@@ -937,21 +937,32 @@ def _check_w8a8(config, tensors):
     if (not isinstance(group, dict) or (nested and nested != quant)
             or quant.get("quant_method") != "compressed-tensors"
             or quant.get("format") != "int-quantized" or group.get("format") != "int-quantized"
-            or quant.get("quantization_status") != "compressed" or quant.get("ignore") != ["lm_head"]
+            or quant.get("quantization_status") != "compressed"
             or group.get("targets") != ["Linear"]
             or not int8(group.get("weights"), "channel", False)
             or not int8(group.get("input_activations"), "token", True)):
         raise SuiteError("expected w8a8 compressed-tensors channel weights and dynamic token activations")
 
-    weights, scales = set(), set()
+    # Some channel checkpoints retain individual BF16 projections. Require
+    # exact module names and cross-check them with the headers of every shard.
+    ignore = quant.get("ignore")
+    if (not isinstance(ignore, list) or "lm_head" not in ignore
+            or not all(isinstance(module, str) for module in ignore) or len(set(ignore)) != len(ignore)):
+        raise SuiteError("expected unique w8a8 exclusions including lm_head")
+    excluded = {module + ".weight" for module in ignore if module != "lm_head"}
+    weights, scales, retained = set(), set(), set()
     for name, dtype in tensors:
         if name.endswith(".weight") and dtype == "I8":
             weights.add(name)
         elif name.endswith(".weight_scale") and dtype == "BF16":
             scales.add(name.removesuffix("_scale"))
+        elif name.endswith("_proj.weight") and dtype == "BF16":
+            retained.add(name)
         elif (dtype not in ("BF16", "F32", "F16")
               or name.endswith((".weight_packed", ".weight_scale", "_proj.weight"))):
             raise SuiteError(f"unexpected w8a8 tensor {name}: {dtype}")
+    if retained != excluded or retained & weights:
+        raise SuiteError("w8a8 exclusions must match the retained BF16 projection weights")
     if not weights or weights != scales or "lm_head.weight" in weights:
         raise SuiteError("expected w8a8 I8 Linear weights paired with BF16 weight_scale tensors")
 

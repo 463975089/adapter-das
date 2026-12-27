@@ -8,16 +8,41 @@ import re
 from pathlib import Path
 
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
+_GENERATION = r"/v1/(?:chat/completions|completions|responses)"
+_URL = rf'({_GENERATION})/?(?:\?[^"\s]*)?'
+_UVICORN_POST = re.compile(rf'"POST {_URL} HTTP/[\d.]+"\s+([0-9]{{3}})\b')
+_RUST_POST = re.compile(
+    r'\(RustFrontend pid=([1-9][0-9]*)\)\s+\w+\s+[\d:., -]+'
+    r'\[access_log\.rs:\d+\] HTTP response client=\S+ '
+    rf'method=POST uri="{_URL}" version=HTTP/\d+(?:\.\d+)? '
+    r'status=([0-9]{3}) latency=\S+'
+)
 
 
 def _chat_window(log_delta, expected):
-    """Check Uvicorn access records separately from generated answers."""
-    posts = re.findall(
-        r'"POST (/v1/(?:chat/completions|completions|responses))/?(?:\?[^"\s]*)?'
-        r' HTTP/[\d.]+"\s+([0-9]{3})\b', log_delta)
+    """Require one unambiguous source of HTTP responses, independent of graph rows."""
+    posts, sources = [], set()
+    malformed = False
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", log_delta).splitlines():
+        if "POST" not in line or not re.search(_GENERATION + r'(?=[/?\s"]|$)', line):
+            continue
+        if "method=POST" in line or "[access_log.rs:" in line:
+            match = _RUST_POST.fullmatch(line.strip())
+            if match is None:
+                malformed = True
+                continue
+            pid, path, status = match.groups()
+            sources.add(("rust", pid))
+            posts.append((path, status))
+        elif '"POST ' in line:
+            records = _UVICORN_POST.findall(line)
+            malformed |= len(records) != 1
+            sources.add(("uvicorn", None))
+            posts.extend(records)
     successful = posts.count(("/v1/chat/completions", "200"))
+    passed = not malformed and len(sources) == 1 and len(posts) == successful == expected
     return {"expected": expected, "requests": len(posts), "successful_chat": successful,
-            "verdict": "PASS" if len(posts) == successful == expected else "FAIL"}
+            "verdict": "PASS" if passed else "FAIL"}
 
 
 def _one(root, pattern):
