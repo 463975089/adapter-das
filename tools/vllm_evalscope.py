@@ -220,6 +220,7 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
 
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
                      expected_decode_engines=None, expected_model=None, rdma_rx_counters=None,
+                     rdma_tx_counters=None,
                      require_active_decode_engines=False):
     """Check the isolated transfer total after validating each visible engine.
 
@@ -234,6 +235,12 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         type(expected_decode_engines) is not int or expected_decode_engines < 1
     ):
         raise ValueError("expected_decode_engines must be a positive integer")
+    if rdma_tx_counters is not None:
+        if rdma_rx_counters is None:
+            raise ValueError("RDMA TX counters require RX counters")
+        snapshots = [Path(path).stat() for path in (*rdma_rx_counters, *rdma_tx_counters)]
+        if len({(st.st_dev, st.st_ino) for st in snapshots}) != 4:
+            raise ValueError("provide four distinct TX and RX snapshots")
     if rdma_rx_counters is not None and expected_decode_engines is None:
         raise ValueError("RDMA RX counters require expected_decode_engines")
     if require_active_decode_engines and expected_decode_engines is None:
@@ -257,10 +264,17 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         delta["decode_activity"] = _decode_activity(
             d0, d1, mooncake=True, speculative=draft_width is not None,
         )
-    if rdma_rx_counters is not None:
-        start, end = map(probe.read_rdma_bytes, rdma_rx_counters)
-        delta["rdma"] = dict(side="decode", counter="port_rcv_data", scope="port-wide",
-                             counter_bytes=probe.rdma_delta_bytes(start, end, delta))
+    # Keep the original RX key for older single-ended reports. HCA port
+    # counters include other traffic, so check each side against payload
+    # bytes independently without requiring identical port-level totals.
+    for key, side, counter, pair in (
+        ("rdma", "decode", "port_rcv_data", rdma_rx_counters),
+        ("rdma_tx", "prefill", "port_xmit_data", rdma_tx_counters),
+    ):
+        if pair is not None:
+            start, end = map(probe.read_rdma_bytes, pair)
+            delta[key] = dict(side=side, counter=counter, scope="port-wide",
+                              counter_bytes=probe.rdma_delta_bytes(start, end, delta))
     return delta
 
 
@@ -291,6 +305,8 @@ def main():
     parser.add_argument("--require-active-decode-engines", action="store_true",
                         help="Require each expected engine to consume external KV for Mooncake "
                              "and produce drafts when checking speculative decoding")
+    parser.add_argument("--rdma-tx-counters", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="Pair raw prefill port_xmit_data snapshots with --rdma-rx-counters.")
     parser.add_argument("--rdma-rx-counters", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="Raw port_rcv_data snapshots from the same decode HCA port. "
                              "Port-wide traffic includes unrelated requests.")
@@ -316,6 +332,8 @@ def main():
         not has_metrics or args.expected_decode_engines < 1
     ):
         parser.error("--expected-decode-engines requires a positive integer and a metrics window")
+    if args.rdma_tx_counters and not args.rdma_rx_counters:
+        parser.error("--rdma-tx-counters requires --rdma-rx-counters")
     if args.rdma_rx_counters and (not args.mooncake_metrics or args.expected_decode_engines is None):
         parser.error("--rdma-rx-counters requires --mooncake-metrics and --expected-decode-engines")
     if args.require_active_decode_engines and args.expected_decode_engines is None:
@@ -329,7 +347,7 @@ def main():
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
             expected_model=args.model if args.expected_decode_engines is not None else None,
-            rdma_rx_counters=args.rdma_rx_counters,
+            rdma_rx_counters=args.rdma_rx_counters, rdma_tx_counters=args.rdma_tx_counters,
             require_active_decode_engines=args.require_active_decode_engines,
         )
     elif args.speculative_metrics:
@@ -345,9 +363,9 @@ def main():
                          for path in args.graph_logs)
         result["graphs"] = graph_evidence(after, previous_log=before,
                                           expected_mode=args.expected_graph_mode)
-        if result["graphs"]["verdict"] != "PASS":
-            raise ValueError(f"Unexpected graph dispatches: {result['graphs']}")
     print(json.dumps(result, indent=2))
+    if args.graph_logs and result["graphs"]["verdict"] != "PASS":
+        raise ValueError(f"Unexpected graph dispatches: {result['graphs']['dispatches']}")
     if result["truncated"] or result["empty_answers"] or (
         args.minimum_passed is not None and result["passed"] < args.minimum_passed
     ):

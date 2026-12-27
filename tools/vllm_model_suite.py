@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -441,9 +442,11 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|",
         log.partition("**CUDAGraph Stats:**")[2],
     )
+    batches = Counter()
     for actual, padded, padding, mode, count in rows:
         if int(actual) > 0 and int(padded) == int(actual) + int(padding) and int(padding) >= 0:
             counts[mode] += int(count)
+            batches[mode, int(actual), int(padded)] += int(count)
     expected = {"FULL_AND_PIECEWISE": {"FULL", "PIECEWISE"},
                 "PIECEWISE": {"PIECEWISE"}, "FULL": {"FULL"}}
     if expected_mode not in expected:
@@ -451,6 +454,10 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     ready = captured and set(modes) == {expected_mode} and used == expected[expected_mode]
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
+    result["batches"] = [
+        dict(mode=mode, tokens=tokens, padded=padded, count=count)
+        for (mode, tokens, padded), count in sorted(batches.items()) if count
+    ]
     if worker_tables:
         if sum(counts.values()) != worker_tables:
             raise SuiteError("invalid worker dispatch statistics")

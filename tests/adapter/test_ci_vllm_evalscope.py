@@ -906,6 +906,70 @@ def test_activity_cli_requires_engine_count(tmp_path, monkeypatch, capsys):
     assert "--require-active-decode-engines requires --expected-decode-engines" in capsys.readouterr().err
 
 
+def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    before, after = tmp_path / "before", tmp_path / "after"
+    header = "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+    old = "Graph capturing finished in 4 secs\n" + header + "| 28 | 32 | 4 | PIECEWISE | 1 |\n"
+    before.write_text(old)
+    after.write_text(old + header + "| 6 | 6 | 0 | FULL | 100 |\n" +
+                     header + "| 6 | 6 | 0 | FULL | 23 |\n| 12 | 12 | 0 | FULL | 7 |\n")
+    monkeypatch.setattr("sys.argv", [
+        "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
+        "--expected-graph-mode", "FULL_AND_PIECEWISE",
+    ])
+    with pytest.raises(ValueError, match="graph"):
+        main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["graphs"]["verdict"] == "FAIL"
+    assert result["graphs"]["dispatches"] == {"PIECEWISE": 0, "FULL": 130, "NONE": 0}
+    assert result["graphs"]["batches"] == [
+        {"mode": "FULL", "tokens": 6, "padded": 6, "count": 123},
+        {"mode": "FULL", "tokens": 12, "padded": 12, "count": 7},
+    ]
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "same", "underflow", "reset", "negative"])
+def test_mooncake_rdma_tx_independent_of_rx(tmp_path, monkeypatch, capsys, fault):
+    from tools.vllm_evalscope import main
+
+    make_run(tmp_path)
+    paths = _dspark_window(tmp_path, model_name="/models/model")
+    rx = [tmp_path / f"rx.{i}" for i in range(2)]
+    tx = [tmp_path / f"tx.{i}" for i in range(2)]
+    base = 2**57 + 1
+    for path, value in zip(rx + tx, [1, 13001, base, base + 12501]):
+        path.write_text(str(value))
+    args = ["check", str(tmp_path), "--model", "/models/model",
+            "--mooncake-metrics", *map(str, paths), "--transfers-per-task", "8",
+            "--expected-decode-engines", "8"]
+    if fault != "missing":
+        args += ["--rdma-rx-counters", *map(str, rx)]
+    if fault == "same":
+        tx[0] = rx[0]
+    if fault in ("underflow", "reset", "negative"):
+        tx[1].write_text(str({"underflow": base + 12499, "reset": base - 1, "negative": -1}[fault]))
+    monkeypatch.setattr("sys.argv", args + ["--rdma-tx-counters", *map(str, tx)])
+    if fault == "missing":
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        assert "requires --rdma-rx-counters" in capsys.readouterr().err
+    elif fault:
+        with pytest.raises(ValueError, match="distinct|no matching|reset|integer"):
+            main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1  # independent truncation
+        data = json.loads(capsys.readouterr().out)["mooncake"]
+        assert data["rdma"]["counter_bytes"] == 52000
+        assert data["rdma_tx"] == dict(side="prefill", counter="port_xmit_data",
+                                       scope="port-wide", counter_bytes=50004)
+
+
 def test_mooncake_rdma_cli_checks_raw_port_delta(tmp_path, monkeypatch, capsys):
     from tools import vllm_evalscope as suite
 

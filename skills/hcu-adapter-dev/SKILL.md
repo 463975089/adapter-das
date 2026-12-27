@@ -66,9 +66,15 @@ PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorke
 
 双机短探针和 EvalScope 都显式传 `--expected-decode-engines 8` 来检查 DP8。
 在 D 端窗口两头原样保存同一 HCA 端口的 `counters/port_rcv_data`，随
-`--mooncake-metrics` 传入 `--rdma-rx-counters RX_BEFORE RX_AFTER`。程序将每个
-计数单位换为 4 字节，核验增量至少覆盖传输量。端口总流量只能用来交叉
+`--mooncake-metrics` 传入 `--rdma-rx-counters RX_BEFORE RX_AFTER`。新双机任务也要采集 P 端
+`port_xmit_data`，传入 `--rdma-tx-counters TX_BEFORE TX_AFTER`。同一评测窗口
+保留四份独立快照，核对 `rdma_tx` 与 `rdma`。程序将每个计数单位换为 4 字节，核验增量至少覆盖传输量。端口总流量只能用来交叉
 核对，必须同时查本次服务的 Mooncake 成功次数、外部 KV 命中和错误计数。
+
+用安装 PyYAML 的解释器执行 `python -m tools.vllm_evalscope`，不加 `-S`。
+双机正式窗口与短探针分开。按 `graphs.batches` 区分实际和补齐 token 数。
+即使只看到 DSpark5 的 6 token FULL 解码，也不能用直连预填充补齐评测窗口。
+两端退出后检查进程、显存和 nanobind 告警，退出码为零时也要保留告警来源。
 
 Adapter CPU 的制品包含原始 JUnit、跳过清单和检出版本。复测前核对 tree 和
 模型环境，按 `docs/frameworks/vllm-ci-gates.md` 使用

@@ -14,11 +14,37 @@ python -m tools.vllm_evalscope "$RUN" --model "$SERVED_MODEL" \
   --minimum-passed 32 --require-thinking --require-reasoning-content \
   --mooncake-metrics "$RUN/p.before" "$RUN/p.after" "$RUN/d.before" "$RUN/d.after" \
   --transfers-per-task 8 --draft-width 5 --expected-decode-engines 8 \
-  --require-active-decode-engines --rdma-rx-counters "$RUN/rdma.before" "$RUN/rdma.after"
+  --require-active-decode-engines \
+  --rdma-rx-counters "$RUN/rdma.before" "$RUN/rdma.after" \
+  --rdma-tx-counters "$RUN/tx.before" "$RUN/tx.after"
 ```
 
 同一台 D 机器同一 HCA 端口的 `port_rcv_data` 原始整数分别保存在
-`rdma.before` 和 `rdma.after`。单服务验证改用 `--speculative-metrics`
+`rdma.before` 和 `rdma.after`。P 端对应端口的 `port_xmit_data` 保存为
+`tx.before` 和 `tx.after`。四个文件应来自同一窗口，分别在评测前后采样。
+例如，P 端执行以下命令，D 端另取接收快照。两个端口名须按连接器实际选卡修改。
+
+```bash
+# 评测前，在 P 端执行
+cat /sys/class/infiniband/mlx5_6/ports/1/counters/port_xmit_data >"$RUN/tx.before"
+# 评测前，在 D 端执行
+cat /sys/class/infiniband/mlx5_1/ports/1/counters/port_rcv_data >"$RUN/rdma.before"
+
+# 评测结束、两端均空闲后，在 P 端执行
+cat /sys/class/infiniband/mlx5_6/ports/1/counters/port_xmit_data >"$RUN/tx.after"
+# 在 D 端执行
+cat /sys/class/infiniband/mlx5_1/ports/1/counters/port_rcv_data >"$RUN/rdma.after"
+```
+
+把四个文件放到分析端的 `$RUN`。两端都按每单位 4 字节计算，分别要求
+增量覆盖传输量。端口计数包含协议和其他流量，允许两个增量不同。旧报告仅有
+接收快照时可省略 TX 参数，只产出 `rdma`，不计为双端覆盖。
+
+使用 `--graph-logs` 时，`graphs.batches` 按模式、实际 token 和补齐后 token
+汇总当前窗口内的调度次数。严格图检查不满足时仍输出 JSON 并返回非零。
+不要合并探针与正式评测窗口，也不要因解码仅出现 FULL 而更改验收模式。
+
+单服务验证改用 `--speculative-metrics`
 指定两份 D 快照，并移除 Mooncake、传输次数和 RDMA 参数。检查
 `decode_activity` 的逐引擎增量。草稿接受数可以为零，草稿数必须增加。
 Mooncake 还要求每个 D 引擎消费外部 KV。单次回执允许其他引擎空闲，
