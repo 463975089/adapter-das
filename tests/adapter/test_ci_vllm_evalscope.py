@@ -645,11 +645,92 @@ class SpeculativeWindowTests(unittest.TestCase):
                     probe.ACCEPTED: accepted, "num_requests_running": running, "num_requests_waiting": waiting}
         return "".join(f"vllm:{key}{{{tags}}} {value}\n" for key, value in counters.items() if value is not None)
 
-    def inspect(self, before, after, n=1):
+    def inspect(self, before, after, n=1, **options):
         from tools.vllm_evalscope import inspect_speculative
 
         paths = [Mock(read_text=Mock(return_value=text)) for text in (before, after)]
-        return inspect_speculative(paths, model=self.model, draft_width=3, expected_decode_engines=n)
+        return inspect_speculative(paths, model=self.model, draft_width=3, expected_decode_engines=n, **options)
+
+    def positions(self, engine=0, drafts=4, accepted=(4, 3, 2), *, verified=None,
+                  accepted_total=None, verified_total=None):
+        verified = (drafts,) * 3 if verified is None else verified
+        total = sum(accepted) if accepted_total is None else accepted_total
+        text = self.scrape(engine, drafts, total)
+        tags = f'engine="{engine}",model_name="{self.model}"'
+        checked = sum(verified) if verified_total is None else verified_total
+        text += f"vllm:spec_decode_num_verified_tokens_total{{{tags}}} {checked}\n"
+        for name, counts in (("accepted", accepted), ("verified", verified)):
+            for pos, value in enumerate(counts):
+                text += (f'vllm:spec_decode_num_{name}_tokens_per_pos_total'
+                         f'{{{tags},position="{pos}"}} {value}\n')
+        return text
+
+    def test_all_draft_positions_sum_window_deltas_across_engines(self):
+        from tools import vllm_mooncake_probe as probe
+
+        start = self.positions() + self.positions(1)
+        # Only engine 0 accepts the final position during this window.
+        end = self.positions(1, 6, (6, 4, 2)) + self.positions(0, 8, (8, 6, 3))
+        result = self.inspect(start, end, 2, require_all_draft_positions=True)
+        self.assertEqual(result["accepted_by_position"], [6, 4, 1])
+        self.assertEqual(result["verified_by_position"], [6, 6, 6])
+        for key in ("accepted_by_position", "verified_by_position"):
+            self.assertTrue(all(type(value) is int for value in result[key]))
+        self.assertEqual(result[probe.ACCEPTED], 11)
+        self.assertEqual(result[probe.DRAFTS], 6)
+        self.assertEqual(result[probe.DRAFT_TOKENS], 18)
+
+    def test_all_draft_positions_opt_in_preserves_legacy_totals(self):
+        start, end = self.scrape(), self.scrape(0, 8, 13)
+        legacy = self.inspect(start, end)
+        self.assertEqual(self.inspect(start, end, require_all_draft_positions=False), legacy)
+        self.assertNotIn("accepted_by_position", legacy)
+        self.assertNotIn("verified_by_position", legacy)
+        with self.assertRaises(ValueError):
+            self.inspect(start, end, require_all_draft_positions=True)
+        # Historical acceptances do not cover a position with no new acceptances.
+        for accepted in ((8, 6, 2), (4, 3, 2)):
+            start, end = self.positions(), self.positions(0, 8, accepted)
+            self.assertNotIn("accepted_by_position", self.inspect(start, end))
+            with self.subTest(accepted=accepted), self.assertRaises(ValueError):
+                self.inspect(start, end, require_all_draft_positions=True)
+
+    def test_all_draft_positions_require_exact_series_at_both_boundaries(self):
+        start, end = self.positions(), self.positions(0, 8, (8, 6, 3))
+        for boundary, text in enumerate((start, end)):
+            for line in text.splitlines(keepends=True):
+                if "verified_tokens_total" not in line and 'position="2"' not in line:
+                    continue
+                invalid = [text.replace(line, ""), text + line]
+                if 'position="2"' in line:
+                    invalid.extend(text.replace(line, bad) for bad in (
+                        line.replace('position="2"', 'position="3"'),
+                        line.replace('position="2"', 'position="02"'),
+                        line.replace(',position="2"', ""),
+                        line.rsplit(" ", 1)[0] + " 2.5\n",
+                        line.replace('engine="0"', 'engine="1"'),
+                        line.replace(self.model, "foreign"),
+                    ))
+                for bad in invalid:
+                    with self.subTest(boundary=boundary, metric=line), self.assertRaises(ValueError):
+                        self.inspect(bad if boundary == 0 else start, end if boundary == 0 else bad,
+                                     require_all_draft_positions=True)
+
+    def test_all_draft_positions_check_each_engine_before_aggregation(self):
+        start = self.positions() + self.positions(1)
+        # Each bad pair still has plausible aggregate counters and position sums.
+        for fault, first, second in (
+            ("reset", dict(accepted=(8, 6, 1)), dict(accepted=(8, 6, 4))),
+            ("increasing", dict(accepted=(6, 6, 3)), dict(accepted=(8, 5, 3))),
+            ("over-accepted", dict(accepted=(9, 6, 3)), dict(accepted=(7, 5, 3))),
+            ("verified-width", dict(verified=(7, 9, 8), accepted=(7, 5, 3)), dict(verified=(9, 7, 8))),
+            ("verified-total", dict(verified_total=23), dict(verified_total=25)),
+            ("accepted-total", dict(accepted_total=16), dict(accepted_total=18)),
+        ):
+            def finish(engine, change):
+                return self.positions(engine, drafts=8, **{"accepted": (8, 6, 3), **change})
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self.inspect(start, finish(0, first) + finish(1, second), 2, require_all_draft_positions=True)
 
     def test_two_engines_one_idle(self):
         from tools import vllm_mooncake_probe as probe
@@ -732,6 +813,8 @@ class SpeculativeWindowTests(unittest.TestCase):
         for options in (pair, width, pair + ["--draft-width", "0"],
                         pair + width + ["--expected-decode-engines", "-1"],
                         pair + width + ["--transfers-per-task", "2"],
+                        ["--require-all-draft-positions"],
+                        ["--mooncake-metrics", "p0", "p1", "d0", "d1", *width, "--require-all-draft-positions"],
                         pair + width + ["--mooncake-metrics", "p0", "p1", "d0", "d1"]):
             with self.subTest(options=options), patch("sys.argv", ["check", "run", "--model", "m", *options]), \
                     patch("sys.stderr"), self.assertRaises(SystemExit) as exc:

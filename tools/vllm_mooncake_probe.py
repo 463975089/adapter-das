@@ -21,6 +21,9 @@ ERRORS = ("mooncake_num_failed_recvs_total", "mooncake_num_failed_transfers_tota
 DRAFTS = "spec_decode_num_drafts_total"
 DRAFT_TOKENS = "spec_decode_num_draft_tokens_total"
 ACCEPTED = "spec_decode_num_accepted_tokens_total"
+VERIFIED = "spec_decode_num_verified_tokens_total"
+ACCEPTED_POS = "spec_decode_num_accepted_tokens_per_pos_total"
+VERIFIED_POS = "spec_decode_num_verified_tokens_per_pos_total"
 SPEC_COUNTERS = (DRAFTS, DRAFT_TOKENS, ACCEPTED)
 TRANSFER_COUNTERS = (BYTES, TRANSFERS, EXTERNAL, *ERRORS)
 _GAUGES = ("num_requests_running", "num_requests_waiting")
@@ -47,15 +50,18 @@ def _labels(raw):
     return labels
 
 
-def metrics(text):
+def metrics(text, *, position_width=None):
     values = _Snapshot()
     aggregate = False
+    counters = (*TRANSFER_COUNTERS, *SPEC_COUNTERS, *_GAUGES)
+    if position_width is not None:
+        counters += (VERIFIED, ACCEPTED_POS, VERIFIED_POS)
     for line in text.splitlines():
         if not line.startswith("vllm:"):
             continue
         key, raw = line.rsplit(None, 1)
         name, sep, tags = key[5:].partition("{")
-        if name not in (*TRANSFER_COUNTERS, *SPEC_COUNTERS, *_GAUGES):
+        if name not in counters:
             continue
         if sep and not tags.endswith("}"):
             raise ValueError(f"invalid metric labels {name}")
@@ -70,6 +76,16 @@ def metrics(text):
         value = float(raw)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"invalid counter {name}")
+        if position_width is not None and name in (*SPEC_COUNTERS, VERIFIED, ACCEPTED_POS, VERIFIED_POS):
+            if not value.is_integer():
+                raise ValueError(f"non-integral token counter {name}")
+            if name in (ACCEPTED_POS, VERIFIED_POS):
+                pos = labels.get("position", "")
+                if not re.fullmatch(r"0|[1-9][0-9]*", pos) or int(pos) >= position_width:
+                    raise ValueError(f"invalid draft position {pos!r}")
+                name = f"{name}:{pos}"
+            elif "position" in labels:
+                raise ValueError(f"unexpected position on total {name}")
         if engine is None:
             aggregate = True
         else:
@@ -155,6 +171,27 @@ def speculative_deltas(before, after, width):
     if not change[DRAFTS] or not change[DRAFT_TOKENS]:
         raise ValueError("no speculative decoding observed")
     return change
+
+
+def draft_position_deltas(before, after, width):
+    """Check a fixed-width draft window per engine before merging position totals."""
+    positions = range(width)
+    accepted = [0] * width
+    verified = [0] * width
+    keys = [f"{key}:{i}" for key in (ACCEPTED_POS, VERIFIED_POS) for i in positions]
+    for delta in _engine_deltas(before, after, (*SPEC_COUNTERS, VERIFIED, *keys), "decode"):
+        a = [int(delta[f"{ACCEPTED_POS}:{i}"]) for i in positions]
+        v = [int(delta[f"{VERIFIED_POS}:{i}"]) for i in positions]
+        if sum(a) != delta[ACCEPTED] or sum(v) != delta[VERIFIED] or sum(v) != delta[DRAFT_TOKENS]:
+            raise ValueError("draft position sums differ from token totals")
+        for i in positions:
+            if v[i] != delta[DRAFTS] or a[i] > v[i] or (i and a[i] > a[i - 1]):
+                raise ValueError(f"inconsistent draft counters at position {i}")
+            accepted[i] += a[i]
+            verified[i] += v[i]
+    if not all(accepted):
+        raise ValueError("not all draft positions were accepted in the window")
+    return {"accepted_by_position": accepted, "verified_by_position": verified}
 
 
 def validate(before, after, reference, answer, expected, *, require_idle=False, expected_model=None,

@@ -212,7 +212,7 @@ def _decode_activity(before, after, *, mooncake, speculative):
 
 
 def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
-                        require_active_decode_engines=False):
+                        require_active_decode_engines=False, require_all_draft_positions=False):
     """Count only drafts in a single service's isolated evaluation window."""
     from tools import vllm_mooncake_probe as probe
 
@@ -220,10 +220,14 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
         raise ValueError("draft_width must be a positive integer")
     if type(expected_decode_engines) is not int or expected_decode_engines < 1:
         raise ValueError("expected_decode_engines must be a positive integer")
-    before, after = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
+    width = draft_width if require_all_draft_positions else None
+    before, after = (probe.metrics(path.read_text(encoding="utf-8"), position_width=width)
+                     for path in paths)
     probe.check_engines(before, after, expected_engines=expected_decode_engines,
                         require_idle=True, expected_model=model)
     delta = probe.speculative_deltas(before, after, draft_width)
+    if require_all_draft_positions:
+        delta.update(probe.draft_position_deltas(before, after, draft_width))
     if require_active_decode_engines:
         delta["decode_activity"] = _decode_activity(before, after, mooncake=False, speculative=True)
     return {**delta, "engines_checked": len(before.engines), "draft_width": draft_width}
@@ -323,6 +327,9 @@ def main():
                              "Port-wide traffic includes unrelated requests.")
     parser.add_argument("--draft-width", type=int,
                         help="Verify the observed decode draft width from metrics")
+    parser.add_argument("--require-all-draft-positions", action="store_true",
+                        help="Check per-engine fixed-width verified and accepted counts and "
+                             "require every draft position to have acceptance in the window")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="Snapshots of one server log around the isolated requests")
     parser.add_argument("--verify-chat-window", action="store_true",
@@ -338,6 +345,8 @@ def main():
     has_metrics = args.mooncake_metrics or args.speculative_metrics
     if args.speculative_metrics and args.draft_width is None:
         parser.error("--speculative-metrics requires --draft-width")
+    if args.require_all_draft_positions and not args.speculative_metrics:
+        parser.error("--require-all-draft-positions requires --speculative-metrics")
     if args.draft_width is not None and (not has_metrics or args.draft_width < 1):
         parser.error("--draft-width requires positive width and --mooncake-metrics or --speculative-metrics")
     if args.transfers_per_task is not None and (
@@ -371,6 +380,7 @@ def main():
             args.speculative_metrics, model=args.model, draft_width=args.draft_width,
             expected_decode_engines=args.expected_decode_engines or 1,
             require_active_decode_engines=args.require_active_decode_engines,
+            require_all_draft_positions=args.require_all_draft_positions,
         )
     if args.graph_logs:
         from tools.vllm_model_suite import graph_evidence

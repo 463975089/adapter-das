@@ -45,6 +45,17 @@ logits 类型，服务参数回显只能证明请求过该设置。
 当 Core 明确记录 PCP 与完整图不兼容时，核对实际 PCP 参数和同一服务的
 `graphs.pcp_restriction`。Python 和 Rust 均用原始调度表独立核对 PIECEWISE。
 此字段通过时双图 G5 仍失败。Hy4.1 Flash 的 DFly7 仍需实际调度两种图。
+在 Hy4.1 Flash W4A8 和 W8A8 的独立 HumanEval 32 题窗口保留默认捕获档位。
+使用已校验的上游 DFly 回移，先完成工具探针，空闲后截取图日志和指标。
+给 `python -m tools.vllm_evalscope` 增加以下参数，服务启动不加额外环境变量。
+
+```bash
+--graph-logs graph.before graph.after --expected-graph-mode FULL_AND_PIECEWISE --verify-chat-window \
+--speculative-metrics metrics.before metrics.after --draft-width 7 --require-all-draft-positions
+```
+
+按引擎核对每位验证数与草稿轮数、接受数与总数，再检查七个位置都有实际接受。
+短请求只证明算子路径可用，不能代替评分窗口。该选项仅用于有逐位指标的定宽草稿验收。
 
 五架构 FP8 KV 单卡手动任务使用 `vllm-kv-gfx928`、`vllm-kv-gfx92a`、
 `vllm-kv-gfx936`、`vllm-kv-gfx938` 和 `vllm-kv-gfx946`。仓库变量
