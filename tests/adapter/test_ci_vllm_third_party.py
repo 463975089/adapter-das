@@ -44,7 +44,12 @@ class ThirdPartyVllmTests(unittest.TestCase):
             target = dict(upstream_sha=base, upstream_ref="v0.36.0", version="0.36.0")
             checkout = Path(tmp) / "checkout"
             checkout.mkdir()
-            build.prepare(checkout, target, mirror, base=base, commit=port)
+            with patch.dict(os.environ, {"CI_UNRELATED_VALUE": "sentinel"}), \
+                    patch.object(subprocess, "Popen", wraps=subprocess.Popen) as processes:
+                build.prepare(checkout, target, mirror, base=base, commit=port)
+            self.assertTrue(processes.called)
+            for call in processes.call_args_list:
+                self.assertNotIn("CI_UNRELATED_VALUE", call.kwargs["env"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=checkout), base)
             self.assertEqual(git("write-tree", cwd=checkout), git("rev-parse", "HEAD^{tree}"))
             self.assertEqual((checkout / "lib.py").read_text(), "HCU\n")
@@ -64,6 +69,39 @@ class ThirdPartyVllmTests(unittest.TestCase):
             self.assertNotIn("VLLM_USE_PRECOMPILED_RUST", env)
             self.assertNotIn("VLLM_USE_PRECOMPILED", env)
             self.assertEqual(os.environ["VLLM_USE_PRECOMPILED"], "1")
+
+    def test_only_build_inputs_reach_child_processes(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "ROCM_PATH": tmp, "AMDGPU_TARGETS": "gfx938", "MAX_JOBS": "7",
+            "CI_UNRELATED_VALUE": "sentinel", "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_VALUE_0": "sentinel", "CMAKE_ARGS": "sentinel",
+            "HIPFLAGS": "sentinel", "PYTHONPATH": "sentinel",
+        }):
+            env = build.build_environment("0.36.0+local")
+            self.assertEqual(env["MAX_JOBS"], "7")
+            self.assertNotIn("sentinel", env.values())
+            self.assertNotIn("GIT_CONFIG_COUNT", env)
+            self.assertEqual(os.getenv("CI_UNRELATED_VALUE"), "sentinel")
+
+    def test_llvm_header_discovery_does_not_execute_a_compiler(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "ROCM_PATH": tmp, "AMDGPU_TARGETS": "gfx938",
+        }), patch.object(subprocess, "Popen", side_effect=AssertionError):
+            llvm = Path(tmp) / "aillvm"
+            (llvm / "bin").mkdir(parents=True)
+            (llvm / "bin/clang++").touch()
+            with self.assertRaisesRegex(ValueError, "HIP header"):
+                build.build_environment("0.36.0+local")
+            inc = llvm / "lib/clang/22/include"
+            inc.mkdir(parents=True)
+            (inc / "__clang_hip_runtime_wrapper.h").touch()
+            env = build.build_environment("0.36.0+local")
+            self.assertIn(f"-DHIP_CLANG_INCLUDE_PATH={inc}", env["CMAKE_ARGS"])
+            second = llvm / "lib/clang/23/include"
+            second.mkdir(parents=True)
+            (second / "__clang_hip_runtime_wrapper.h").touch()
+            with self.assertRaisesRegex(ValueError, "HIP header"):
+                build.build_environment("0.36.0+local")
 
     def test_incomplete_wheel_never_reaches_device_audit(self):
         with TemporaryDirectory() as tmp:

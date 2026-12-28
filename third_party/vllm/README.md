@@ -43,7 +43,11 @@ export CARGO_BUILD_JOBS=8
 
 ## 3. 选择一种源码获取方式
 
-**联网构建** 需要有 GitHub 和 OpenDAS 的读权限。私有仓库请预先配置 Git 凭据。
+**联网构建** 需要有 GitHub 和 OpenDAS 的读权限。私有仓库请预先配置 Git 凭据助手。
+联编子进程只接收明确列出的变量。Git 取源、Cargo 和编译工具均不继承
+任意 CI 变量或临时 Git 请求头。使用独立构建账户和无凭据的依赖缓存，
+避免在构建节点配置发布权限。仅支持环境变量认证时，先在独立取源步骤准备下方镜像。
+AI LLVM 需要 `lib/clang/<版本>/include` 下唯一一份 HIP 运行时包装头文件。
 脚本在临时目录拉取上游 tag，按 [line card](../../ci/line_card.json) 校验提交，
 再取 [OpenDAS](https://developer.sourcefind.cn/codes/OpenDAS/vllm/-/tree/v0.36.0)
 固定提交。仅在临时目录应用二进制差异并比较完整 Git tree。校验失败时停止。

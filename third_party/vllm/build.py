@@ -17,14 +17,34 @@ OPENDAS = "https://developer.sourcefind.cn/codes/OpenDAS/vllm.git"
 HCU_COMMIT = "81aafaab7aba123375a6f265da6d44631377726d"
 HCU_BASE = "770a0d5eab903ce8c34f7fd24334cb190dabae94"
 
+# Git authentication belongs to source acquisition only. Build tools and
+# wheel executables must not inherit arbitrary variables from a CI runner.
+_BASE_KEYS = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+    "SystemRoot", "USERPROFILE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+)
+_BUILD_KEYS = _BASE_KEYS + (
+    "AMDGPU_TARGETS", "ROCM_PATH", "DTKROOT", "HIP_PATH", "LD_LIBRARY_PATH",
+    "CMAKE_PREFIX_PATH", "VIRTUAL_ENV", "MAX_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL",
+    "CARGO_HOME", "CARGO_BUILD_JOBS", "CARGO_NET_OFFLINE", "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES", "HCU_VISIBLE_DEVICES",
+)
+
+
+def _environment(keys):
+    return {key: value for key in keys if (value := os.getenv(key)) is not None}
+
 
 def prepare(src, target, mirror=None, *, base=HCU_BASE, commit=HCU_COMMIT):
     """Apply the exact OpenDAS delta to a fresh official checkout."""
     if target["upstream_sha"] != base or target["upstream_ref"] != "v" + target["version"]:
         raise ValueError("review the OpenDAS delta for the new ci/line_card.json baseline")
 
+    git_env = _environment(_BASE_KEYS + ("GIT_TERMINAL_PROMPT",))
+
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=src).decode().strip()
+        return subprocess.check_output(["git", *args], cwd=src, env=git_env).decode().strip()
 
     git("init", "-q")
     git("fetch", "-q", "--no-tags", "--depth=1", mirror or UPSTREAM,
@@ -37,9 +57,10 @@ def prepare(src, target, mirror=None, *, base=HCU_BASE, commit=HCU_COMMIT):
         raise ValueError("unexpected OpenDAS revision")
     patch = subprocess.check_output(
         ["git", "diff", "--binary", "--no-ext-diff", "--no-textconv", base, commit],
-        cwd=src,
+        cwd=src, env=git_env,
     )
-    subprocess.run(["git", "apply", "--index", "-"], input=patch, cwd=src, check=True)
+    subprocess.run(["git", "apply", "--index", "-"], input=patch, cwd=src,
+                   env=git_env, check=True)
     tree = git("write-tree")
     if tree != git("rev-parse", commit + "^{tree}"):
         raise ValueError("patched tree differs from OpenDAS")
@@ -47,9 +68,7 @@ def prepare(src, target, mirror=None, *, base=HCU_BASE, commit=HCU_COMMIT):
 
 
 def build_environment(version):
-    env = os.environ.copy()
-    for key in ("PYTHONPATH", "VLLM_USE_PRECOMPILED", "VLLM_USE_PRECOMPILED_RUST"):
-        env.pop(key, None)
+    env = _environment(_BUILD_KEYS)
     env.update(VLLM_TARGET_DEVICE="rocm", VLLM_VERSION_OVERRIDE=version,
                VLLM_RS_BUILD_VERSION=version, VLLM_REQUIRE_RUST_FRONTEND="1",
                SETUPTOOLS_SCM_PRETEND_VERSION=version, CMAKE_BUILD_TYPE="Release",
@@ -58,14 +77,14 @@ def build_environment(version):
     llvm = dtk / "aillvm"
     clang = llvm / "bin/clang++"
     if clang.is_file():
-        resource = subprocess.check_output([clang, "-print-resource-dir"], text=True).strip()
-        env["HIPFLAGS"] = (f"--rocm-path={dtk} --rocm-device-lib-path={llvm}/amdgcn/bitcode "
-                           + env.get("HIPFLAGS", ""))
+        headers = list((llvm / "lib/clang").glob("*/include/__clang_hip_runtime_wrapper.h"))
+        if len(headers) != 1:
+            raise ValueError("expected exactly one AI LLVM HIP header directory")
+        env["HIPFLAGS"] = f"--rocm-path={dtk} --rocm-device-lib-path={llvm}/amdgcn/bitcode"
         env["CMAKE_ARGS"] = (
             f"-DCMAKE_HIP_COMPILER={clang} -DCMAKE_HIP_COMPILER_ROCM_ROOT={dtk} "
-            f"-DHIP_CLANG_INCLUDE_PATH={resource}/include "
+            f"-DHIP_CLANG_INCLUDE_PATH={headers[0].parent} "
             "-DCMAKE_TRY_COMPILE_PLATFORM_VARIABLES=HIP_CLANG_INCLUDE_PATH "
-            + env.get("CMAKE_ARGS", "")
         )
     return env
 
@@ -82,9 +101,10 @@ def verify(wheel, version, env):
         with TemporaryDirectory(dir=wheel.parent) as folder:
             exe = Path(archive.extract(binary, folder))
             exe.chmod(0o700)
-            actual = subprocess.check_output([exe, "--version"], env=env, text=True).strip()
+            runtime = _environment(("PATH", "LD_LIBRARY_PATH", "SystemRoot"))
+            actual = subprocess.check_output([exe, "--version"], env=runtime, text=True).strip()
             if actual != f"vllm-rs {version}":
-                raise ValueError(f"unexpected Rust version {actual}")
+                raise ValueError("unexpected Rust frontend version")
             print(actual, flush=True)
     subprocess.run([sys.executable, ROOT / "tools/vllm_wheel_targets.py",
                     "--targets", env["AMDGPU_TARGETS"], wheel], env=env, check=True)
