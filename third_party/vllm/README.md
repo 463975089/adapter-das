@@ -17,10 +17,14 @@ source /opt/dtk/env.sh
 export ROCM_PATH=/opt/dtk
 /opt/dtk/aillvm/bin/clang++ --version
 c++ -print-file-name=librocm_smi64.so
+unset PYTHONPATH
 python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
 export PYTHON="$VIRTUAL_ENV/bin/python"
-python -m pip install "wheel==0.45.1" setuptools_scm setuptools-rust ninja
+python -m pip show wheel >/dev/null || python -m pip install --no-deps "wheel==0.45.1"
+python -m pip show setuptools-scm >/dev/null || python -m pip install --no-deps setuptools-scm
+python -m pip show setuptools-rust >/dev/null || python -m pip install --no-deps setuptools-rust
+python -m pip show ninja >/dev/null || python -m pip install --no-deps ninja
 python -c 'import torch; print(torch.__version__, torch.version.hip); assert torch.version.hip'
 cmake --version
 ninja --version
@@ -84,14 +88,36 @@ bash packaging/build.sh --with-vllm --vllm-mirror="$PWD/../vllm-mirror"
 ## 4. 验证产物并安装
 
 以下命令假设同级目录已有 [vllm-plugin-das](https://github.com/HYGON-AI/vllm-plugin-das)
-的配套源码。使用已备好运行依赖的隔离环境，避免用默认 PyPI CUDA 包覆盖 DTK 依赖。
+的配套源码。在刚创建的虚拟环境中操作。先让 pip 根据四个 wheel 的
+`Requires-Dist` 离线检查当前镜像，检查过程不下载、不安装任何包。
 
 ```bash
 python tools/vllm_wheel_targets.py --targets "$AMDGPU_TARGETS" dist/vllm-*.whl dist/sgl_kernel-*.whl
 python -m pip wheel --no-deps --no-build-isolation ../vllm-plugin-das/adapter_extension -w dist
 sha256sum dist/*.whl
-python -m pip install --no-index --no-deps --force-reinstall dist/vllm-*.whl dist/sgl_kernel-*.whl dist/hcu_adapter-*.whl dist/hcu_vllm_das_plugin-*.whl
+python -m pip install --dry-run --no-index dist/*.whl
+```
+
+**检查成功就跳过补包步骤。** 保留镜像中现有的包。若检查报错，先确认包是否存在。
+例如旧版 0.33 镜像缺少 `meteorjson` 时，服务会在导入 API 路由时失败。
+以下命令仅在缺包时从已配置的软件源安装到虚拟环境，不改动其他包。
+离线时在 `pip install` 后加 `--no-index --find-links=/path/to/wheelhouse`。
+
+```bash
+python -m pip show meteorjson >/dev/null || python -m pip install --no-deps "meteorjson>=3.13.0,<4"
+python -m pip install --dry-run --no-index dist/*.whl
+```
+
+已有包版本冲突与缺包分开处理。例如 0.36.0 要求 `xgrammar==0.2.9`、
+`compressed-tensors==0.20.1` 和 OpenTelemetry API、SDK、OTLP exporter
+`>=1.45.1`。遇到版本冲突时记录差异，使用已匹配的环境验证，不自动升级镜像。
+保留配套的海光 PyTorch 和 Triton。运行依赖检查通过后，
+只在新虚拟环境安装本次四个产物。即使镜像已有同版本号的旧构建，也能验证实际导入路径。
+
+```bash
+python -m pip install --no-index --no-deps --ignore-installed dist/*.whl
 cd ..
+python -c 'import pathlib, sys, vllm; print(vllm.__file__); assert pathlib.Path(vllm.__file__).resolve().is_relative_to(sys.prefix)'
 vllm --version
 vllm serve --help
 python -c 'import pathlib, subprocess, vllm; subprocess.run([pathlib.Path(vllm.__file__).with_name("vllm-rs"), "--version"], check=True)'
@@ -130,6 +156,10 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: applicatio
 ```
 
 ## 升级与 CI
+
+仅运行 L1.5 上游测试时需要 `tblib`。镜像中缺少它时执行
+`python -m pip show tblib >/dev/null || python -m pip install --no-deps tblib`。
+正常服务不需要额外安装该测试依赖。
 
 变更基线时先审查 OpenDAS 与官方 tag 的差异，再更新 line card 和
 [build.py](build.py) 的两个提交。CPU 测试在 Adapter 根目录运行，不需要远端访问。
