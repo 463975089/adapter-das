@@ -510,6 +510,18 @@ HCU_GPU_IDS=0,1 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/g5-938 bash ci/vl
 重放回执。即使服务都成功，空格、标点或 token 切分有差异也会判失败。
 top-5 候选及对数概率差异用于定位。HumanEval 32 仍需独立评测。
 
+查找某次短请求的补齐长度时，先看 `default/result.json` 中的
+`probe_graph_window.batches`。这是两条原始短请求共用的时间段。每行的 `tokens`
+是调度前的实际长度，`padded` 是调度时的补齐长度，`count` 是相同批次形状的次数。
+同长度的两条请求不能靠汇总行区分先后。请保留原始字节格式的 `server.log`。
+汇总按 `[start_byte, end_byte)` 重新解析日志，验证 SHA256、统计来源、实际双图，
+并检查 PIECEWISE 的未补齐长度及次数与原请求回执一一匹配。
+
+Python 在两次取样前各等一个 Core 日志周期再加一秒，默认共增加约 22 秒。
+Rust 从输出 rank 直接记录每个批次。两者都先截取窗口再重放 logprobs。
+全服务的 `graphs` 仍单独核对，预热、采样和事后重放的统计均不能补足短请求窗口。
+旧记录缺少窗口时保留原文件，使用新目录重跑。
+
 定位 RMSNorm 时用独立目录分别运行下列命令。比较 `runtime.observed_config` 中的
 编译后端、模式、custom_ops 和 IR 优先级。它们记录启动配置，不能证明某一层的实际算子。
 

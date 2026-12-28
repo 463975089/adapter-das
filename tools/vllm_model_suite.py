@@ -903,6 +903,40 @@ def _pcp_restriction(log, command):
             "resolved": "PIECEWISE", "verdict": piecewise["verdict"]}
 
 
+def _probe_snapshot(log_file, *, worker_dispatch):
+    """Drain Core's periodic Python table. Rust reports each batch immediately."""
+    if not worker_dispatch:
+        interval = float(os.environ.get("VLLM_LOG_STATS_INTERVAL", "10"))
+        if interval <= 0:
+            interval = 10
+        if not math.isfinite(interval):
+            raise SuiteError("nonfinite log interval")
+        time.sleep(interval + 1)
+    return log_file.read_bytes()
+
+
+def probe_graph_window(before, after):
+    """Keep only batches logged between the original probes' two snapshots."""
+    if not before or not after.startswith(before):
+        raise SuiteError("probe window requires an append-only server log")
+    evidence = graph_evidence(after.decode(errors="replace"),
+                              previous_log=before.decode(errors="replace"))
+    evidence.update(start_byte=len(before), end_byte=len(after),
+                    sha256=hashlib.sha256(after[len(before):]).hexdigest())
+    return evidence
+
+
+def recheck_probe_window(log, window):
+    """Reconstruct a saved measurement without counting later logprob replays."""
+    if not isinstance(window, dict):
+        raise SuiteError("missing probe graph window")
+    start, end = window.get("start_byte"), window.get("end_byte")
+    if (type(start) is not int or type(end) is not int or not 0 < start < end <= len(log)
+            or probe_graph_window(log[:start], log[:end]) != window):
+        raise SuiteError("probe graph window differs from the server log")
+    return window
+
+
 def wait_graph_metrics(log_file, process, timeout=30):
     deadline = time.monotonic() + timeout
     while True:
@@ -1246,7 +1280,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                       or case.get("kv_cache_dtype", "auto") != "auto"
                       or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
                                                    "kernel_config", "performance_mode")))
-            model_config = json.loads((path/"config.json").read_text()) if verify else {}
+            model_config = json.loads((path/"config.json").read_text(encoding="utf-8")) if verify else {}
             runtime = runtime_evidence(case, startup_log, model_config)
             if runtime:
                 result["runtime"] = runtime
@@ -1293,10 +1327,17 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 if case.get("probe_logprobs"):
                     result["gates"]["probe-logprobs"] = "FAIL"
                     receipts = result["probe_receipts"] = {}
+                window = receipts is not None and not case.get("eager")
+                if window:
+                    worker_dispatch = "--worker-extension-cls" in command
+                    before_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
                 result["graph_probes"] = exercise_graphs(base, name, receipts=receipts)
                 if not case.get("eager"):
                     result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
                     result["gates"]["G5-graph"] = result["graphs"]["verdict"]
+                if window:
+                    after_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
+                    result["probe_graph_window"] = probe_graph_window(before_probes, after_probes)
                 # Freeze the original G5 window before asking for any diagnostics.
                 if receipts is not None:
                     result["probe_logprobs"] = exercise_graphs(
@@ -1336,7 +1377,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         result["verdict"] = "PASS" if all(state == "PASS" for state in result["gates"].values()) else "FAIL"
         if observe and baseline is not None and "observation_error" not in result:
             try:
-                previous = json.loads((baseline / case["id"] / "result.json").read_text())
+                previous = json.loads((baseline / case["id"] / "result.json").read_text(encoding="utf-8"))
                 result["comparison"] = vllm_observation.compare(previous, result)
             except (OSError, ValueError, TypeError, OverflowError) as exc:
                 result["observation_error"] = str(exc)

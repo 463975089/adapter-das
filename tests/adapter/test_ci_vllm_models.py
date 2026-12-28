@@ -1713,7 +1713,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     result = suite.run_case(case, root, root/"out",
                                             devices=[0], startup_timeout=2, _command_builder=builder)
                 self.assertEqual(result["verdict"], expected, result)
-                saved = json.loads((root/"out/result.json").read_text())
+                saved = json.loads((root/"out/result.json").read_text(encoding="utf-8"))
                 self.assertEqual(saved, result)
                 if mode == "truncated":
                     self.assertIn("finish_reason=length", saved["error"])

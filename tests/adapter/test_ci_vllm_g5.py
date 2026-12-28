@@ -13,8 +13,12 @@ from unittest.mock import patch
 from ci import vllm_g5_report as gate
 from tools import vllm_model_suite as suite
 
-GRAPH = ("Graph capturing finished in 2 secs\n- Mode: FULL_AND_PIECEWISE\n"
-         "**CUDAGraph Stats:**\n| 1 | 1 | 0 | FULL | 12 |\n| 6 | 8 | 2 | PIECEWISE | 2 |\n")
+CAPTURE = "Graph capturing finished in 2 secs\n"
+TABLE = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+         "| 1 | 1 | 0 | FULL | 6 |\n| 5 | 8 | 3 | PIECEWISE | 2 |\n")
+WORKER = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+RUST_TABLE = (WORKER + "| 5 | 8 | 3 | PIECEWISE | 1 |\n" +
+              WORKER + "| 4 | 4 | 0 | FULL | 1 |\n") * 2
 
 
 class PairedGate(unittest.TestCase):
@@ -57,9 +61,14 @@ class PairedGate(unittest.TestCase):
             record["gates"]["MTP"] = "PASS"
             record["speculation"] = dict(drafts=3, draft_tokens=9, accepted_tokens=3, accepted_by_position=[2, 1, 0])
         if not case["eager"]:
-            log += GRAPH
+            table = RUST_TABLE if case["rust"] else TABLE
+            log += CAPTURE + table
+            before = log.encode()
+            log += table
+            record["probe_graph_window"] = suite.probe_graph_window(before, log.encode())
             record["graphs"] = suite.graph_evidence(log)
             record["gates"]["G5-graph"] = "PASS"
+            log += table  # logprob replay must not count as another original request
         texts = [" 3", " 9\n" if self.drift and len(self.calls) == 2 else " 9."]
         rows = [dict(prompt=prompt, model=name, finish_reason="stop",
                      usage=dict(prompt_tokens=5, completion_tokens=1, total_tokens=6))
@@ -69,7 +78,7 @@ class PairedGate(unittest.TestCase):
                                             top_logprobs={t: -1, "b": -2, "c": -3, "d": -4, "e": -5})]
                                       for t in texts])
         out.mkdir(parents=True)
-        (out / "server.log").write_text(log, encoding="utf-8")
+        (out / "server.log").write_bytes(log.encode())
         suite.write_json(out / "result.json", record)
         return record
 
@@ -101,6 +110,53 @@ class PairedGate(unittest.TestCase):
             self.assertEqual(report["kv_cache_dtype"], dtype)
             self.assertEqual(self.calls, [(mid, eager) for mid in ids for eager in (True, False)])
             self.assertEqual([row["id"] for row in report["cases"]], list(ids))
+            for row in report["cases"]:
+                self.assertEqual(row["probe_graph_window"]["dispatches"]["PIECEWISE"], 2)
+                self.assertEqual(row["dispatches"]["PIECEWISE"], 4)
+
+    def test_probe_window_rejects_warmup_and_replay_pollution(self):
+        _, out = self.execute("gfx936")
+        record = out / "paired" / gate.LANES["gfx936"][1][0] / "default"
+        result = json.loads((record / "result.json").read_text())
+        raw = (record / "server.log").read_bytes()
+        window = result["probe_graph_window"]
+        start = window["start_byte"]
+        for rows in (TABLE * 2, TABLE.replace("5 | 8 | 3", "6 | 8 | 2"),
+                     TABLE.split("| 5")[0], RUST_TABLE):
+            adjusted = raw[:start] + rows.encode()
+            result["probe_graph_window"] = suite.probe_graph_window(raw[:start], adjusted)
+            (record / "server.log").write_bytes(adjusted + TABLE.encode())
+            suite.write_json(record / "result.json", result)
+            with self.subTest(rows=rows):
+                report = gate._collect(out, "gfx936", [2, 3])
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertIn("probe", report["cases"][0]["error"])
+
+    def test_recheck_reads_bytes_and_ignores_later_replay(self):
+        before = ("测试\r\n" + CAPTURE + TABLE).encode()
+        after = before + TABLE.encode()
+        w = suite.probe_graph_window(before, after)
+        self.assertEqual(suite.recheck_probe_window(after + TABLE.encode(), w), w)
+        for update in (dict(start_byte=True), dict(end_byte=len(after)+1), dict(sha256="a"*64),
+                       dict(batches=[]), dict(start_byte=len(after))):
+            with self.subTest(update=update), self.assertRaises(suite.SuiteError):
+                suite.recheck_probe_window(after, dict(w, **update))
+        with self.assertRaises(suite.SuiteError):
+            suite.probe_graph_window(before, before + CAPTURE.encode() + TABLE.encode())
+        with self.assertRaises(suite.SuiteError):
+            suite.probe_graph_window(before, after[1:])
+        with self.assertRaises(suite.SuiteError):
+            suite.recheck_probe_window(after.replace(b"FULL | 6", b"FULL | 9"), w)
+
+    def test_wait_for_python_interval_only(self):
+        path = self.root / "server.log"
+        path.write_bytes(b"original")
+        with patch.dict(suite.os.environ, VLLM_LOG_STATS_INTERVAL="2.5"), \
+                patch.object(suite.time, "sleep") as pause:
+            self.assertEqual(suite._probe_snapshot(path, worker_dispatch=True), b"original")
+            pause.assert_not_called()
+            self.assertEqual(suite._probe_snapshot(path, worker_dispatch=False), b"original")
+            pause.assert_called_once_with(3.5)
 
     def test_single_arm_pass_does_not_hide_token_difference_or_skip_next_case(self):
         self.drift = True

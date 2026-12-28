@@ -7,9 +7,10 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
-from pathlib import Path
 import re
 import subprocess
+from collections import Counter
+from pathlib import Path
 
 from ci.vllm_kv_report import MANIFEST
 from tools import vllm_model_suite as suite
@@ -78,7 +79,8 @@ def _arm(folder, case, arch, devices, kv, version):
             or run["rust_requested"] is not case["rust"]):
         raise ValueError(f"{folder.name} launch, placement or precision mismatch")
 
-    log = (folder / "server.log").read_text(errors="replace")
+    raw = (folder / "server.log").read_bytes()
+    log = raw.decode(errors="replace")
     if suite.runtime_evidence(config, log, {}) != run["runtime"]:
         raise ValueError("inconsistent engine evidence")
     # The layer inventory distinguishes the installed backend from the requested
@@ -101,10 +103,23 @@ def _arm(folder, case, arch, devices, kv, version):
                 or not all("SpeculativeConfig(method='mtp'" in line and "num_spec_tokens=3)" in line
                            for line in engines)):
             raise ValueError("missing MTP3 activity")
+    inputs = suite._probe_inputs(run)
     if (run["gates"]["sampling"] != "PASS" or run["gates"]["probe-logprobs"] != "PASS"
-            or run["sampling"] != suite.sampling_expectations() or suite._probe_inputs(run) is None):
+            or run["sampling"] != suite.sampling_expectations() or inputs is None):
         raise ValueError("incomplete sampling or probe receipts")
     if not eager:
+        window = suite.recheck_probe_window(raw, run.get("probe_graph_window"))
+        if (window.get("source") == "worker_dispatch") != case["rust"]:
+            raise ValueError("unexpected probe dispatch source")
+        # These lanes send independent short requests, each shorter than a KV
+        # block. Compare actual *unpadded* token counts, never a fixed bucket.
+        prompts = Counter(size for _, size in inputs)
+        prefills = Counter()
+        for row in window["batches"]:
+            if row["mode"] == "PIECEWISE":
+                prefills[row["tokens"]] += row["count"]
+        if window["verdict"] != "PASS" or prefills != prompts:
+            raise ValueError("probe window lacks matching prefill and decode evidence")
         # The log may contain additional post-probe dispatches. Require both the
         # frozen G5 window and the captured service to have used both graph modes.
         recorded = run["graphs"]["dispatches"]
@@ -145,6 +160,7 @@ def _collect(root, arch, devices):
                     or summary["items"][mid] != pair["verdict"] or summary["models"][mid] != pair["gates"]):
                 raise ValueError("incomplete or inconsistent graph comparison")
             entry.update(verdict=pair["verdict"], gates=pair["gates"], dispatches=pair["graphs"]["dispatches"],
+                         probe_graph_window=graph["probe_graph_window"],
                          token_differences=pair["token_differences"], top5=pair["top5_diagnostics"])
         except ERRORS as exc:
             entry["error"] = str(exc)

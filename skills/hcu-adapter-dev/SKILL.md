@@ -14,6 +14,11 @@ TRITON_ATTN。再运行 `vllm-g5-gfx938`，覆盖 BF16、E4M3、FLASHMLA、EP、
 就保留未通过状态。每次用新目录，逐项核对服务名、引擎版本、注意力层清单、
 实际 FULL 和 PIECEWISE 调度，以及原始和重放回执。普通 PR 检查通过不能替代这两项。
 记录 `runtime.observed_config` 的编译策略，和实际执行的层后端分别报告。
+双卡 G5 另核对 `probe_graph_window`。用原始日志字节区间和摘要复算两条短请求的
+FULL、PIECEWISE 和实际补齐档位，按回执逐长度核对预填充次数。不能从全服务统计、
+配置档位或后续 logprobs 重放推断短请求的执行形状。两条同长请求只报合计。
+若机器有交还时限，按历史启动及清理耗时安排最后一组，预留退出时间。
+交还前复查本次任务的进程树和卡占用，不因 SSH 观察超时重启作业或中断他人任务。
 同版本 Plugin 可能有多次构建。对照 `g5.json` 中的 `plugin_python` 及交付包摘要，
 用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
