@@ -131,8 +131,9 @@ GEMM 的共享内存上限。64 KiB 设备上的默认 BF16、FP16 三阶段配�
 保留 `HCU_DISABLE_OPS=vllm_batch_invariant` 的显式禁用。先在稠密模型上
 确认 worker 初始化、推理及退出，再检查混合模型的后端准入，分别报告结果。
 共享内存等设备常量查询不能在注册时初始化设备，也不能把返回整数的原生算子
-放进 Dynamo 图。先用返回整数的测试算子跑 `torch.compile(fullgraph=True)`，
-再用同一 wheel 分开测真实服务的 eager 与默认图。普通 Python 缓存不能保证可捕图。
+放进 Dynamo 图。用返回整数的测试算子跑 `torch.compile(fullgraph=True)`，
+在 backend 捕获实际 FX 图，确认至少捕获一张并逐图排除该算子及其默认重载。
+再用同一 wheel 分开测真实服务的 eager 与默认图。仅比较数值不能证明算子在图外。
 独立内核数值测试不能替代整机启动、默认图和 G5。不可把此诊断开关加到日常服务命令。
 本地 FlashAttention 启动时读取 `FA_BATCH_INVARIANCE_ENABLE`，普通服务和性能基线保持未设置。
 两个默认 G5 任务从 `ci/vllm_extended.sh` 启动时清除继承的两个批次不变开关。

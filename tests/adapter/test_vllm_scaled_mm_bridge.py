@@ -602,7 +602,13 @@ def test_invariant_limit_is_resolved_outside_the_full_graph(monkeypatch):
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
     assert bi.install()
 
-    @torch.compile(backend="eager", fullgraph=True)
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append(gm.graph)
+        return gm.forward
+
+    @torch.compile(backend=capture, fullgraph=True)
     def run(x):
         default = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, num_stages=3)
         cfg = native._get_matmul_config(1, 512, 4096, x.dtype, default)
@@ -611,6 +617,10 @@ def test_invariant_limit_is_resolved_outside_the_full_graph(monkeypatch):
     x = torch.ones(2, dtype=torch.bfloat16)
     assert torch.equal(run(x), x * 2)
     assert torch.equal(run(x + 1), (x + 1) * 2)
+    assert graphs
+    op = torch.ops.hcu_test_invariant.device_limit
+    for graph in graphs:
+        assert all(node.target not in (op, op.default) for node in graph.nodes)
 
 
 def test_empty_linear_restores_width_and_keeps_upstream_paths(startup, monkeypatch):
