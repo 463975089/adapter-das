@@ -49,10 +49,12 @@ assert "sitecustomize" in sys.modules, "sitecustomize not effective"
 eps = {e.name: e for e in im.entry_points(group="vllm.platform_plugins")
        if (e.dist.name if e.dist else "") == "hcu-adapter"}
 assert "hcu_adapter" in eps, "vllm platform plugin entry-point missing"
-pin = [r.replace(" ", "") for r in (im.metadata("hcu-adapter").get_all("Requires-Dist") or [])
-       if r.startswith("sgl-kernel")]
-expected = "sgl-kernel==" + im.version("sgl-kernel")
-assert pin == [expected], (pin, expected)
+from packaging.requirements import Requirement
+pins = [Requirement(r) for r in im.requires("hcu-adapter") if r.startswith("sgl-kernel")]
+assert len(pins) == 1 and str(pins[0].specifier) == "==" + im.version("sgl-kernel")
+assert pins[0].marker is not None
+for extra in ("", "vllm-runtime", "hcu-runtime", "sglang-runtime", "sglang-diffusion"):
+    assert pins[0].marker.evaluate({"extra": extra}) == extra.startswith("sglang-")
 print("A ok:", sgl_kernel.__version__)
 '
 
@@ -70,7 +72,7 @@ eps = [e for e in im.entry_points(group="vllm.general_plugins")
 assert eps, "vllm general plugin entry-point missing"
 try:
     import sgl_kernel
-except RuntimeError:
+except (ModuleNotFoundError, RuntimeError):
     pass
 else:
     print("B note: ambient sgl_kernel shadowed the sentinel path; "

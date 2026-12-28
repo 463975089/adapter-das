@@ -31,7 +31,15 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
     """Ordering doubles must not execute real providers on a synthetic HCU."""
     from importlib import import_module
     for name, action, label in (
+        ('vllm_audio', 'install', 'audio'),
+        ('vllm_tokenizer_aliases', 'install', 'tokenizer'),
+        ('vllm_deep_gemm', 'install', 'deep-gemm'),
+        ('vllm_deep_ep', 'install', 'deep-ep'),
+        ('vllm_batch_invariant', 'prepare_flash_attention', 'prepare-fa'),
+        ('vllm_gemm', 'register', 'gemm'),
         ('vllm_fp8', 'install', 'fp8'),
+        ('vllm_empty_linear', 'install', 'empty-linear'),
+        ('vllm_batch_invariant', 'install', 'batch-invariant'),
         ('vllm_scaled_mm', 'install', 'scaled-mm'),
         ('vllm_cutedsl_router', 'install', 'cutedsl-router'),
         ('vllm_input_quant_lightop', 'install', 'input-fp8'),
@@ -281,7 +289,7 @@ def test_platform_plugin_gates_once_and_returns_the_lazy_class_path(monkeypatch)
 
 
 @pytest.mark.parametrize("arch", ("gfx936", "gfx938"))
-@pytest.mark.parametrize("version", ("0.32.0+rocm723", "0.33.0"))
+@pytest.mark.parametrize("version", ("0.32.0+rocm723", "0.33.0", "0.36.0"))
 def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     monkeypatch, arch, version,
 ):
@@ -340,9 +348,13 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         "platform",
         "dtk",
         "runtime-abi",
-        "fp8",
-        "scaled-mm",
-        *(["cutedsl-router", "input-fp8", "input-int8"] if version == "0.33.0" else []),
+        *(["audio"] if version == "0.33.0" else []),
+        *(["prepare-fa", "gemm"] if version == "0.36.0" else []),
+        "tokenizer", "deep-gemm", "deep-ep",
+        "fp8", "scaled-mm",
+        *(["empty-linear", "batch-invariant"] if version == "0.36.0" else []),
+        *(["cutedsl-router"] if version == "0.33.0" else []),
+        *(["input-fp8", "input-int8"] if version in ("0.33.0", "0.36.0") else []),
         "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",
         "adapter-version",
         ("extensions", "0.1.0", version),
@@ -397,7 +409,18 @@ def test_adapter_version_comes_from_the_shipping_distribution(monkeypatch):
     monkeypatch.setattr(bridge.metadata, "version", version)
 
     assert bridge._installed_adapter_version() == "0.1.0"
-    assert calls == ["sgl-kernel"]
+    assert calls == ["hcu-adapter"]
+
+
+def test_missing_adapter_metadata_never_uses_the_kernel_version(monkeypatch):
+    def version(name):
+        if name == "hcu-adapter":
+            raise bridge.metadata.PackageNotFoundError(name)
+        return "0.9.0"
+
+    monkeypatch.setattr(bridge.metadata, "version", version)
+    with pytest.raises(bridge.VllmCompatibilityError, match="hcu-adapter"):
+        bridge._installed_adapter_version()
 
 
 def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(

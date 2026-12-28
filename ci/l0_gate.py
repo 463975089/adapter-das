@@ -641,7 +641,7 @@ def check_dual_dist_packaging(r):
     sgl-kernel (root pyproject) is a pure shadow kernel: no sitecustomize
     py-module, no entry-points, packages limited to sgl_kernel*. hcu-adapter
     (packaging/hcu-adapter) owns sitecustomize + the vllm entry-points and
-    interlocks the kernel dist at build time: its setup.py/_pin.py renders
+    interlocks the kernel for the SGLang extras. setup.py/_pin.py renders
     sgl-kernel==<public>[+<dtk.torch platform>[.<stamp>]] from the single
     kernel version source (sgl_kernel/version.py), and build.sh passes one
     platform label + DAS_BUILD_STAMP to both wheels. Without either the pin

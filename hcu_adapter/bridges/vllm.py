@@ -81,10 +81,10 @@ def _installed_vllm_version() -> str | None:
 
 def _installed_adapter_version() -> str:
     try:
-        return metadata.version("sgl-kernel")
+        return metadata.version("hcu-adapter")
     except metadata.PackageNotFoundError as exc:
         raise VllmCompatibilityError(
-            "adapter distribution metadata is unavailable: 'sgl-kernel'"
+            "adapter distribution metadata is unavailable: 'hcu-adapter'"
         ) from exc
 
 

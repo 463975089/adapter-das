@@ -10,10 +10,16 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 Adapter 和 Plugin 后续开发都从各自最新的 `upstream/main` 建分支，经个人
 fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目标版本。
 主线 vLLM 版本从 `ci/line_card.json` 的 `targets.vllm.version` 读取。
-保留 SGLang 的版本、镜像矩阵和主线双包互锁。检查 `vllm --version`、
+保留 SGLang 的版本、镜像矩阵和 SGLang extras 的内核版本互锁。检查 `vllm --version`、
 `vllm serve --help` 和随包 Rust 运行程序，单独导入 Python 模块不足以验收。
 
 ### 提交前必查：启动方式与上游一致
+
+vLLM 的基础安装只需 HCU 版 vLLM、Adapter 和 Plugin 三个 wheel 及其运行依赖。
+允许保留或按需安装配套 `sgl-kernel`，禁止把它设为基础依赖、版本来源或启动前置条件。
+在仓库外验证三包环境，确认内核模块和分发元数据都不可见，正常解析依赖并检查
+`pip check`、Python 与 Rust 服务的真实请求。另测有内核的环境和 SGLang 的精确内核版本约束。
+单独运行帮助命令不能证明插件已正常初始化。
 
 以目标版本的 `vllm serve --help=all`、配置解析代码和实际生效值为准。先跑
 默认组。MR 同时提供可复制的最短服务命令和单独的测试参数。移除冗余变量、

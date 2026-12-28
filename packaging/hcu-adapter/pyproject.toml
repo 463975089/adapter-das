@@ -12,7 +12,7 @@ name = "hcu-adapter"
 # DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH> and DAS_BUILD_STAMP, yielding
 # <version>+dtk<DTK>.torch<TORCH>.<stamp> and an exact
 # sgl-kernel==<kernel-public>+dtk<DTK>.torch<TORCH>.<stamp> interlock, so the
-# two wheels of one build always pair. Direct pip-wheel builds (tests/dev)
+# SGLang extras select the matching kernel wheel. Direct pip-wheel builds (tests/dev)
 # have no platform tag and keep +hcu.<stamp>; without a stamp VERSION is used
 # as-is and the kernel is pinned by its public version (a release branch
 # rewrites the baseline parts together).
@@ -25,8 +25,8 @@ keywords = ["hcu", "adapter", "sglang", "vllm", "hip"]
 # Runtime deps of official sglang v0.5.22 on the validated DTK 26.10 stack.
 # sglang itself is installed --no-deps: these extras are the dependency
 # carrier, so pip never resolves sglang's CUDA-only pins. The base
-# dependencies rendered by setup.py/_pin.py carry the kernel interlock plus
-# the validated torch/triton pins; the extras carry the rest of the stack.
+# dependencies carry the validated torch/triton pins. setup.py adds the
+# ABI-specific kernel requirement only for the two SGLang extras.
 [project.optional-dependencies]
 # Platform-neutral subset of sglang v0.5.22 runtime deps. CUDA-only deps
 # (sglang-kernel, flash-attn-4, flashinfer_python, ...) must stay out.

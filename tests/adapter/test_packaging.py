@@ -9,8 +9,7 @@ Two wheels, independent version lines, one interlock:
                 sgl_kernel/version.py (kernel-line pairing)
   hcu-adapter = hcu_adapter/* + sitecustomize.py + vllm entry-points;
                 version single source: packaging/hcu-adapter/VERSION
-                (sglang-line pairing); interlocks the kernel dist via
-                Requires-Dist: sgl-kernel==<sgl_kernel version>
+                SGLang extras pin sgl-kernel==<sgl_kernel version>
 """
 
 # [L1 cold-curation 2026-11-17] 7 -> 3: keeps the stamped-pair interlock, the pure-shadow kernel wheel and the half-install sentinel; dropped faces stay in git history.
@@ -170,8 +169,17 @@ def _metadata(wheel):
 
 
 def _interlock_pin(metadata):
-    return next(Requirement(r) for r in metadata.get_all("Requires-Dist", [])
-                if Requirement(r).name == "sgl-kernel")
+    pins = [Requirement(r) for r in metadata.get_all("Requires-Dist", [])
+            if Requirement(r).name == "sgl-kernel"]
+    assert len(pins) == 1
+    pin = pins[0]
+    assert pin.marker is not None
+    extras = set(metadata.get_all("Provides-Extra", []))
+    required = {"sglang-runtime", "sglang-diffusion"}
+    assert required | {"vllm-runtime"} <= extras
+    for extra in extras | {""}:
+        assert pin.marker.evaluate({"extra": extra}) == (extra in required), extra
+    return pin
 
 
 def _pin_lib():
@@ -182,6 +190,30 @@ def _pin_lib():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_vllm_bridge_reads_adapter_wheel_without_kernel(adapter_wheel, tmp_path):
+    """Exclude the checkout and any kernel installed in the runner image."""
+    import packaging
+
+    root = tmp_path / "isolated"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        archive.extractall(root)
+    shutil.copytree(Path(packaging.__file__).parent, root / "packaging")
+    expected = _metadata(adapter_wheel)["Version"]
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", """
+import importlib.metadata as metadata
+import importlib.util
+import sys
+sys.path.insert(0, sys.argv[1])
+assert importlib.util.find_spec("sgl_kernel") is None
+assert not list(metadata.distributions(name="sgl-kernel"))
+from hcu_adapter.bridges.vllm import _installed_adapter_version
+assert _installed_adapter_version() == sys.argv[2]
+""", str(root), expected],
+        cwd=tmp_path, check=True,
+    )
 
 
 def test_kernel_wheel_is_pure_shadow_kernel(kernel_wheel):
@@ -220,8 +252,7 @@ def test_stamped_wheel_pair_pins_exact_matching_build(tmp_path, repo_copy):
     expected_adapter = f"{Version(_adapter_version()).public}+hcu.{stamp}"
     assert messages[0]["Version"] == expected_kernel
     assert messages[1]["Version"] == expected_adapter
-    pin = next(Requirement(r) for r in messages[1].get_all("Requires-Dist", [])
-               if Requirement(r).name == "sgl-kernel")
+    pin = _interlock_pin(messages[1])
     assert str(pin.specifier) == f"=={expected_kernel}"
     assert pin.specifier.contains(expected_kernel)
     assert not pin.specifier.contains(f"{Version(_kernel_version()).public}+hcu.other")
