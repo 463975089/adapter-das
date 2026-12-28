@@ -121,10 +121,16 @@ logits 类型，服务参数回显只能证明请求过该设置。
 ```
 
 在 gfx936 复核 vLLM 0.36 的自动选择时，移除上面两项诊断参数。使用 BF16 计算、
-SiLU、对称逐通道 INT8 权重和逐 token 动态 INT8 激活，指定 FLASH_ATTN 与 E5M2。
-核对图侧两项 RMS 的首选为 `vllm_c`，`custom_ops` 包含 `+silu_and_mul`。
-另跑 TRITON_ATTN 和显式配置对照。检查相同设备两种顺序下的预热后吞吐。
+SiLU、对称逐通道 INT8 权重和逐 token 动态 INT8 激活，指定 E5M2，分别跑
+FLASH_ATTN 和 TRITON_ATTN。TRITON_ATTN、后端留空和 MLA 应保留上游算子选择。
+仅对 FLASH_ATTN 核对图侧两项 RMS 的首选为 `vllm_c`，`custom_ops` 包含 `+silu_and_mul`。
+分别与显式配置对照。检查相同设备两种顺序下的预热后吞吐。
 不要据此改动其他架构、量化格式、批次不变开关、编译后端或捕获范围。
+
+普通单机 EP 用例省略 `--all2all-backend`，检查 HCU 上 Core 将 `auto` 解析为
+`allgather_reducescatter`，核实主模型实际通信实现。计算后端独立核实。
+打包 W4A8 的 DeepGEMM 验证保留 `--moe-backend deep_gemm`，不能从通信
+参数推断走了 AITER。把 DeepEP 专项和 Mooncake P 高吞吐、D 低延时单独记录。
 
 要单独判断 RoPE 的影响，保留相同的 RMS 设置，把第二项替换为
 `--compilation-config '{"custom_ops":["+silu_and_mul","+rotary_embedding"]}'`。

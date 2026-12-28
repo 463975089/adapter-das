@@ -515,7 +515,7 @@ vLLM 0.36 的 LightOp INT8 桥接生效时，如果所有 Linear 组使用对称
 Adapter 在平台默认值阶段选择官方 `vllm_c` RMSNorm、残差 RMSNorm 及
 `+silu_and_mul`。检查生成前写入的引擎配置，确认仍然捕获 FULL 和 PIECEWISE。
 保留官方回退顺序、用户指定的 RMS 或 SiLU 策略。关闭 `VLLM_HCU_USE_CUSTOM_OPS`、
-LightOp INT8 或其图路径时不应用此选择。对照组 TRITON_ATTN 保留上游策略。
+LightOp INT8 或其图路径时不应用此选择。TRITON_ATTN、后端留空和 MLA 保留上游策略。
 两个后端独立计算 G5，即使一个通过也不能替另一个放行。
 
 - **设备与模型**　用仓库变量 `HCU_VLLM_KV_RUNNERS` 的同名键指定双卡或多卡 runner。

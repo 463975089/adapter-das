@@ -113,7 +113,7 @@ def test_channel_graph_preserves_core_ops_and_is_idempotent(channel_graph):
 
 
 @pytest.mark.parametrize("case", [
-    "master", "graph", "lost_owner", "arch", "eager", "backend", "dtype", "kv", "triton",
+    "master", "graph", "lost_owner", "arch", "eager", "backend", "dtype", "kv", "triton", "mla", "auto",
     "activation", "mixed", "fp8", "static", "asymmetric", "disabled", "none", "rms", "fused",
 ])
 def test_channel_graph_leaves_other_policies_untouched(channel_graph, monkeypatch, case):
@@ -138,6 +138,10 @@ def test_channel_graph_leaves_other_policies_untouched(channel_graph, monkeypatc
         cfg.cache_config.cache_dtype = "auto"
     elif case == "triton":
         cfg.attention_config.backend.name = "TRITON_ATTN"
+    elif case == "mla":
+        cfg.attention_config.backend.name = "TRITON_MLA"
+    elif case == "auto":
+        cfg.attention_config.backend = None
     elif case == "activation":
         text.hidden_act = "gelu"
     elif case == "mixed":
