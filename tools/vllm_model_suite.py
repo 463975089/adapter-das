@@ -1191,8 +1191,8 @@ def _tensor_dtypes(path):
             raise SuiteError(f"cannot inspect checkpoint shard {shard}: {exc}") from exc
 
 
-def expert_weight_format(config, seen):
-    """Distinguish expert storage from compute dtype and unquantized MTP layers."""
+def expert_weight_format(config, seen, *, headers=None):
+    """Distinguish target expert storage from compute dtype and draft layers."""
     quant = config.get("quantization_config") or (config.get("text_config") or {}).get("quantization_config") or {}
     method = quant.get("quant_method")
     if seen == {"BF16"} and not method:
@@ -1202,6 +1202,9 @@ def expert_weight_format(config, seen):
         return "fp8"
     if method == "slimquant_w4a8" and seen - {"BF16"} == {"I8"}:
         return "slimquant"
+    if method == "compressed-tensors" and seen == {"packed:I32", "I8"} and headers is not None:
+        _check_int8_draft(config, headers)
+        return "w4a8"
     if method == "compressed-tensors" and seen - {"BF16"} == {"packed:I32"}:
         for group in (quant.get("config_groups") or {}).values():
             weights = group.get("weights") or {}
@@ -1212,12 +1215,82 @@ def expert_weight_format(config, seen):
     raise SuiteError(f"unverified expert storage: {method}, {sorted(seen)}")
 
 
-def _check_w8a8(config, tensors):
-    """Verify channel INT8 Linear checkpoints, including dense models without experts."""
-    def int8(spec, strategy, dynamic):
-        return (isinstance(spec, dict) and spec.get("type") == "int" and spec.get("num_bits") == 8
+def _channel_group(group, bits):
+    def integer(spec, width, strategy, dynamic):
+        return (isinstance(spec, dict) and spec.get("type") == "int" and spec.get("num_bits") == width
                 and spec.get("strategy") == strategy and spec.get("dynamic") is dynamic
                 and spec.get("symmetric") is True)
+
+    return (isinstance(group, dict)
+            and group.get("format") == ("pack-quantized" if bits == 4 else "int-quantized")
+            and integer(group.get("weights"), bits, "channel", False)
+            and integer(group.get("input_activations"), 8, "token", True))
+
+
+def _check_int8_draft(config, headers):
+    """Separate appended or standalone MTP storage from the packed target.
+
+    Check physical storage only. Core and Plugin resolve the actual CT rules.
+    """
+    text = config.get("text_config") or config
+    quant = config.get("quantization_config") or text.get("quantization_config") or {}
+    groups = quant.get("config_groups") or {}
+    if (quant.get("quantization_status") != "compressed"
+            or (text.get("quantization_config") or quant) != quant
+            or not isinstance(groups, dict)
+            or not all(any(_channel_group(g, width) and g.get("targets") for g in groups.values())
+                       for width in (4, 8))):
+        raise SuiteError("expected both packed W4A8 and channel INT8 CT groups")
+
+    depth = text.get("num_hidden_layers")
+    drafts = text.get("num_nextn_predict_layers", text.get("mtp_num_hidden_layers"))
+    experts = text.get("n_routed_experts", text.get("num_experts"))
+    if (any(type(n) is not int or n <= 0 for n in (depth, drafts, experts))
+            or text.get("mtp_num_hidden_layers", drafts) != drafts):
+        raise SuiteError("invalid target depth, MTP depth or routed expert count")
+
+    packed = {"weight_packed": {"I32"}, "weight_shape": {"I32", "I64"},
+              "weight_scale": {"BF16", "F32"}}
+    int8 = {"weight": {"I8"}, "weight_scale": {"BF16", "F32"}}
+    # Count distinct slots in each layer without assuming all target layers are MoE.
+    pattern = re.compile(r"((?:\w+\.)*)layers\.(0|[1-9]\d*)\.mlp\.experts\."
+                         r"(0|[1-9]\d*)\.(gate_proj|up_proj|down_proj)\.(\w+)")
+    target, draft = Counter(), Counter()
+    for name, dtype in headers.items():
+        match = pattern.fullmatch(name)
+        if not match:
+            raise SuiteError(f"unrecognized mixed expert tensor {name}")
+        root, layer, expert, _, field = match.groups()
+        index = int(layer)
+        separate = root == "mtp."
+        is_draft = separate or index >= depth
+        if is_draft and not separate:
+            index -= depth
+        schema = int8 if is_draft else packed
+        if (int(expert) >= experts or (is_draft and index >= drafts)
+                or dtype not in schema.get(field, ())):
+            raise SuiteError(f"invalid mixed expert tensor {name}: {dtype}")
+        counts = draft if is_draft else target
+        counts[(root, index)] += 1
+    roots = {root for root, _ in target}
+    draft_roots = {root for root, _ in draft}
+    if (len(roots) != 1 or len(draft_roots) != 1
+            or (roots != draft_roots and draft_roots != {"mtp."})
+            or len(draft) != drafts
+            or any(n != experts * 3 * len(packed) for n in target.values())
+            or any(n != experts * 3 * len(int8) for n in draft.values())):
+        raise SuiteError("incomplete or ambiguous packed target and INT8 draft experts")
+    # Check for a missing entire layer when the checkpoint declares a dense
+    # prefix followed by MoE at every layer. Other layouts may be interleaved.
+    if text.get("moe_layer_freq") == 1 and "first_k_dense_replace" in text:
+        first = text["first_k_dense_replace"]
+        if (type(first) is not int or not 0 <= first < depth
+                or len(target) != depth - first or any(i < first for _, i in target)):
+            raise SuiteError("packed experts do not cover the declared target layers")
+
+
+def _check_w8a8(config, tensors):
+    """Verify channel INT8 Linear checkpoints, including dense models without experts."""
 
     nested = (config.get("text_config") or {}).get("quantization_config")
     quant = config.get("quantization_config") or nested
@@ -1226,11 +1299,10 @@ def _check_w8a8(config, tensors):
     # Mixed W4A8 models can also have channel INT8 attention projections.
     if (not isinstance(group, dict) or (nested and nested != quant)
             or quant.get("quant_method") != "compressed-tensors"
-            or quant.get("format") != "int-quantized" or group.get("format") != "int-quantized"
+            or quant.get("format") != "int-quantized"
             or quant.get("quantization_status") != "compressed"
             or group.get("targets") != ["Linear"]
-            or not int8(group.get("weights"), "channel", False)
-            or not int8(group.get("input_activations"), "token", True)):
+            or not _channel_group(group, 8)):
         raise SuiteError("expected w8a8 compressed-tensors channel weights and dynamic token activations")
 
     # Some channel checkpoints retain individual BF16 projections. Require
@@ -1292,18 +1364,23 @@ def has_fp8_weights(path, *, expected=None):
     if expected is None:
         return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
     seen = set()
+    expert_headers = {} if expected == "w4a8" else None
     tensors = _tensor_dtypes(path)
     if expected == "bf16":
         # Keep only header metadata, so each shard is opened once.
         tensors = list(tensors)
     for name, dtype in tensors:
         fp8 |= dtype.startswith("F8")
+        if expert_headers is not None and ".experts." in name:
+            if name in expert_headers:
+                raise SuiteError(f"duplicate expert tensor {name}")
+            expert_headers[name] = dtype
         if ".experts." in name and name.endswith((".weight", ".weight_packed", ".down_proj", ".gate_up_proj")):
             seen.add("packed:" + dtype if name.endswith(".weight_packed") else dtype)
     if expected == "bf16" and not seen and not fp8:
         dense_bf16_weight_count(config, tensors)
         return False
-    actual = expert_weight_format(config, seen)
+    actual = expert_weight_format(config, seen, headers=expert_headers)
     if actual != expected or fp8 != (expected == "fp8"):
         raise SuiteError(f"expected {expected} weights, found {actual}, FP8 present={fp8}")
     return fp8

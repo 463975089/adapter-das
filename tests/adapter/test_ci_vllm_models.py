@@ -677,6 +677,66 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     with self.assertRaises(suite.SuiteError):
                         kv._bf16_weights(root)
 
+    def test_w4a8_allows_int8_only_in_verified_mtp_experts(self):
+        def group(bits, fmt):
+            return dict(format=fmt, targets=["RoutedExperts" if bits == 4 else "Linear"],
+                        weights=dict(type="int", num_bits=bits, strategy="channel",
+                                     dynamic=False, symmetric=True),
+                        input_activations=dict(type="int", num_bits=8, strategy="token",
+                                               dynamic=True, symmetric=True))
+
+        groups = dict(main=group(4, "pack-quantized"), draft=group(8, "int-quantized"))
+        ct = dict(quant_method="compressed-tensors", quantization_status="compressed", config_groups=groups)
+        text = dict(num_hidden_layers=3, num_nextn_predict_layers=1, n_routed_experts=2,
+                    first_k_dense_replace=2, moe_layer_freq=1, quantization_config=ct)
+
+        def rows(layer, packed):
+            fields = ([("weight_packed", "I32"), ("weight_shape", "I32"), ("weight_scale", "BF16")]
+                      if packed else [("weight", "I8"), ("weight_scale", "F32")])
+            return [(f"{layer}.mlp.experts.{e}.{proj}_proj.{field}", dtype)
+                    for e in range(2) for proj in ("gate", "up", "down") for field, dtype in fields]
+
+        main = rows("model.layers.2", True)
+        draft = rows("model.layers.3", False)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "_device_arches") as probe:
+            root = Path(tmp)
+
+            def check(config, headers, fmt="w4a8"):
+                (root / "config.json").write_text(json.dumps(config))
+                with patch.object(suite, "_tensor_dtypes", return_value=iter(headers)) as read:
+                    self.assertFalse(suite.check_placement(root, {}, 8, expected=fmt))
+                    read.assert_called_once_with(root)
+
+            check(text, main + draft)
+            check(dict(text, num_nextn_predict_layers=2), main + draft + rows("model.layers.4", False))
+            with self.assertRaises(suite.SuiteError):
+                suite.expert_weight_format(text, {"packed:I32", "I8"})
+            with self.assertRaises(suite.SuiteError):
+                check(text, rows("model.layers.2", False) + rows("model.layers.3", True))
+            nested = dict(num_hidden_layers=3, mtp_num_hidden_layers=1, num_experts=2)
+            check(dict(text_config=nested, quantization_config=ct),
+                  rows("model.language_model.layers.2", True) + rows("mtp.layers.0", False))
+            for bad in (draft[:-1], draft[:-2], draft + draft[:1], draft + rows("model.layers.4", False),
+                        rows("model.layers.1", False), rows("other.layers.3", False),
+                        [(draft[0][0], "BF16")] + draft[1:], draft + [("other.weight", "F8_E4M3")],
+                        [(draft[1][0], "I32")] + draft[:1] + draft[2:],
+                        draft + rows("model.layers.3", True)):
+                with self.subTest(keys=len(bad)), self.assertRaises(suite.SuiteError):
+                    check(text, main + bad)
+            for config in (dict(text, num_nextn_predict_layers=0), dict(text, n_routed_experts=3),
+                           dict(text, num_hidden_layers=True), dict(text, first_k_dense_replace=1),
+                           dict(text, mtp_num_hidden_layers=2),
+                           dict(text, quantization_config=dict(ct, config_groups=dict(
+                               groups, draft=dict(groups["draft"], targets=[])))),
+                           dict(text, quantization_config=dict(ct, config_groups={"main": groups["main"]}))):
+                with self.subTest(config=config), self.assertRaises(suite.SuiteError):
+                    check(config, main + draft)
+            with self.assertRaises(suite.SuiteError):
+                check(text, main + draft, "w8a8")
+            with self.assertRaises(suite.SuiteError):
+                check(text, main[:-1] + draft)
+            probe.assert_not_called()
+
     def test_w8a8_requires_channel_int8_with_matching_scales_before_launch(self):
         weights = dict(type="int", num_bits=8, strategy="channel", dynamic=False, symmetric=True)
         inputs = dict(type="int", num_bits=8, strategy="token", dynamic=True, symmetric=True)
