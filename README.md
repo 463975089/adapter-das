@@ -1,7 +1,36 @@
 # adapter-das（HCU 适配层）
 
-> 团队仓库：adapter-das（内网私仓；克隆地址与凭据走团队流程）。
-> 从镜像到跑通的手工部署看 [docs/bootstrap.md](docs/bootstrap.md)。
+## 海光 HCU 上的 vLLM 0.36.0
+
+`main` 的 vLLM 基线为 [v0.36.0](https://github.com/vllm-project/vllm/releases/tag/v0.36.0)，
+与 [vllm-plugin-das 主线](https://github.com/HYGON-AI/vllm-plugin-das/tree/main)
+的 `hcu-vllm-das-plugin==0.36.0` 配套。目标版本和上游提交见
+[ci/line_card.json](ci/line_card.json) 的 `targets.vllm`。
+Adapter 与 `sgl-kernel` 使用各自配套的构建版本。SGLang 的版本独立维护。
+
+在已准备好匹配的 DTK、PyTorch、Triton 和运行依赖的干净环境中，
+将同一批次的四个 wheel 放在 `/wheels`，每个包只保留一个匹配版本。
+
+```bash
+python3 -m pip install --no-deps --no-index --find-links /wheels 'vllm==0.36.0'
+python3 -m pip install --no-deps /wheels/sgl_kernel-*.whl /wheels/hcu_adapter-*.whl
+python3 -m pip install --no-deps /wheels/hcu_vllm_das_plugin-0.36.0-*.whl
+vllm --version
+vllm serve /models/Qwen3-8B
+```
+
+版本匹配允许本地 vLLM wheel 带 DTK 构建后缀。模型路径按实际挂载目录替换。
+停止 Python 服务后，可用同一模型验证随 vLLM wheel 打包的 Rust 前端。
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /models/Qwen3-8B
+```
+
+参阅 [vLLM CI 和设备验证](docs/frameworks/vllm-ci-gates.md)、
+[扩展加载要求](docs/frameworks/vllm-required-extensions.md) 和
+[镜像部署说明](docs/bootstrap.md)。
+
+## 框架适配
 
 SGLang独立Rust Router补丁的源码准备、构建和适用边界见
 [Router补丁说明](docs/sglang-router-patches.md)；它不随adapter wheel自动应用。

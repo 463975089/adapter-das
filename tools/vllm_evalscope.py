@@ -7,6 +7,11 @@ import math
 import re
 from pathlib import Path
 
+if __package__:
+    from tools.vllm_output_diagnostics import repeated_tail
+else:
+    from vllm_output_diagnostics import repeated_tail
+
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
 _URL = rf'({_GENERATION})/?(?:\?[^"\s]*)?'
@@ -186,11 +191,7 @@ def _repeated_tail(choice):
     for part in reversed(content or []):
         if not isinstance(part, dict):
             continue
-        value = part.get("text") or part.get("reasoning")
-        if not isinstance(value, str) or len(value) < 2048:
-            continue
-        tail = value[-2048:]
-        if any(tail[period:] == tail[:-period] for period in range(1, 33)):
+        if repeated_tail(part.get("text") or part.get("reasoning")):
             return True
     return False
 

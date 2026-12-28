@@ -30,6 +30,7 @@
   "tests/adapter/test_ci_vllm_pd_checkpoint.py",
   "tests/adapter/test_ci_vllm_pd_report.py",
   "tests/adapter/test_ci_vllm_pd_bundle.py",
+  "tests/adapter/test_ci_vllm_prefix.py",
   "tests/adapter/test_ci_vllm_preload_reuse.py",
   "tests/adapter/test_ci_vllm_simulation.py",
   "tests/adapter/test_ci_vllm_upstream.py",
