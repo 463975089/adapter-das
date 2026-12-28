@@ -436,9 +436,29 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
+def _mtp_attention_evidence(log, expected):
+    """Match the language tower and MTP self-attention in one worker's layer tables."""
+    table = re.compile(
+        r"^\((Worker\S* pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"[ \t]*(\w+)[ \t]*\|[ \t]*(language_model\.)?model\.layers\."
+        r"(?:\d+|\[[^\]\r\n]+\])\.self_attn\.attn[ \t]*\r?$", re.MULTILINE,
+    )
+    workers = {}
+    for worker, backend, language in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+        role = "target" if language else "draft"
+        if backend != expected:
+            raise SuiteError(f"MTP attention {role} expected {expected}, observed {backend}")
+        workers.setdefault(worker, {})[role] = backend
+    if not workers or any(len(rows) != 2 for rows in workers.values()):
+        raise SuiteError("MTP attention requires both target and draft self-attention in the same worker")
+    return next(iter(workers.values()))
+
+
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
+    if case.get("verify_mtp_attention"):
+        evidence["mtp_attention"] = _mtp_attention_evidence(log, case["attention_backend"])
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
     performance = case.get("performance_mode")
@@ -1501,6 +1521,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
+                     "verify_mtp_attention",
                      "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
@@ -1516,6 +1537,11 @@ def load_models(path):
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")
+        if model.get("verify_mtp_attention") and (
+            "mtp" not in model
+            or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
+        ):
+            raise SuiteError(f"verify_mtp_attention requires MTP and an explicit dense backend: {mid}")
         if (model.get("attention_backend") == "FLASHMLA_SPARSE"
                 and model.get("kv_cache_dtype") == "fp8_e5m2"):
             raise SuiteError(f"packed sparse MLA does not encode E5M2: {mid}")

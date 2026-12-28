@@ -275,7 +275,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_q35_mtp_uses_native_sampling_and_reserves_fp8_for_explicit_runs(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_q35_mtp_v036.json"))
-        self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2])
+        self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2, 2, 2])
         for case in cases:
             self.assertTrue(case["model_sampling"])
             self.assertEqual(case["mtp"], 3)
@@ -283,6 +283,42 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertNotIn("--enforce-eager", suite.server_argv(case, "/model", 8000, "test"))
         self.assertTrue(cases[-1]["explicit_only"])
         self.assertEqual(cases[-1]["expected_weight_format"], "fp8")
+        flash = [c for c in cases if c.get("verify_mtp_attention")]
+        self.assertEqual({c["path"] for c in flash},
+                         {"Qwen3.5-35B-A3B", "Qwen3.5-35B-A3B-Channel-INT8-w8a8"})
+        for case in flash:
+            self.assertTrue(case["explicit_only"])
+            cmd = suite.server_argv(case, "/model", 8000, "test")
+            self.assertEqual(cmd[cmd.index("--attention-backend") + 1], "FLASH_ATTN")
+
+    def test_mtp_attention_requires_target_and_draft_rows(self):
+        case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
+        prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
+        visual = prefix + "27 | FLASH_ATTN | visual.blocks.[0-26].attn.attn\n"
+        gdn = prefix + "30 | GDN_ATTN | language_model.model.layers.[0-38 (30)].linear_attn\n"
+        target = prefix + "10 | FLASH_ATTN | language_model.model.layers.[3-39 (10)].self_attn.attn\n"
+        draft = prefix + "1 | FLASH_ATTN | model.layers.[0].self_attn.attn\n"
+        for log in ("", "--attention-backend FLASH_ATTN", visual + gdn, visual + draft,
+                    target, target + draft.replace("FLASH_ATTN", "TRITON_ATTN"),
+                    target.replace("FLASH_ATTN", "TRITON_ATTN") + draft,
+                    target + draft + draft.replace("FLASH_ATTN", "TRITON_ATTN"),
+                    target + draft.replace("pid=17", "pid=18")):
+            with self.subTest(log=log), self.assertRaisesRegex(suite.SuiteError, "MTP attention"):
+                suite.runtime_evidence(case, log, {})
+        evidence = suite.runtime_evidence(case, visual + gdn + target + draft, {})
+        self.assertEqual(evidence["mtp_attention"], {"target": "FLASH_ATTN", "draft": "FLASH_ATTN"})
+        self.assertNotIn("mtp_attention", suite.runtime_evidence({"mtp": 3}, visual, {}))
+
+    def test_mtp_attention_needs_explicit_dense_backend_and_positive_width(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for change in (dict(attention_backend="FLASH_ATTN"), dict(mtp=3),
+                           dict(mtp=3, attention_backend="TRITON_MLA"), dict(verify_mtp_attention="yes")):
+                model = dict(id="probe", path="local", tp=1, verify_mtp_attention=True)
+                model.update(change)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(change=change), self.assertRaisesRegex(suite.SuiteError, "verify_mtp_attention"):
+                    suite.load_models(path)
 
     def test_model_sampling_must_be_boolean(self):
         with tempfile.TemporaryDirectory() as tmp:

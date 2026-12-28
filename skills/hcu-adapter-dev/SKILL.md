@@ -688,6 +688,12 @@ Qwen3.5 的 TP2+EP+MTP3 和 PP2 复验使用 `tests/manifests/vllm_q35_mtp_v036.
 `model_sampling: true` 让服务读取权重默认采样，保留种子和输出预算。不要因为贪心截断就降低
 完整性要求。保留原失败记录，用同一预算对照采样，并核实 G1–G4、思考、工具和 MTP 接受计数。
 旧清单仍按贪心运行。FP8 权重用例仅在 gfx938 单独点选。
+Qwen3.5 的本地 FA + MTP3 单独点选 `q35-bf-tp2-ep-mtp3-fa` 或
+`q35-int8-tp2-ep-mtp3-fa`，保留默认后端组对照。清单开启 `verify_mtp_attention`
+时，同一 Worker 的主模型语言层和草稿层均须在自注意力表中报告请求的后端。
+视觉塔的 FLASH_ATTN、线性注意力的 GDN_ATTN、CLI 参数和包已安装都不能单独证明这一点。
+核验层表之后还要检查三个位置的草稿接受数、工具响应、eager 与默认图对照。
+层表证明后端选择，底层本地 FA 的 BHSD、BSHD 及换输入图回放另查 Plugin 设备测试。
 
 稠密 GEMM 先用无额外参数的官方路径做对照。显式切换使用 `--linear-backend boltops`，
 也接受 `--gemm-backend boltops`。检查真正执行的算子、图内目标和默认路径的隔离。
