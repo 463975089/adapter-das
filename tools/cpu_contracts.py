@@ -130,12 +130,15 @@ def cpu_preflight():
         "spec = importlib.util.find_spec('hcu_adapter'); "
         "print(json.dumps([spec and spec.origin, shutil.which('node')]))"
     )
-    result = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=_child_env(),
-                            capture_output=True, text=True, timeout=60)
-    if result.returncode:
-        print(f"CPU interpreter preflight failed: {result.stderr}", file=sys.stderr)
+    # Startup hooks can emit private environment values. Never relay their output.
+    try:
+        result = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=_child_env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=60, check=True)
+        origin, node = json.loads(result.stdout.splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, TypeError):
+        print("CPU interpreter preflight failed. Check the test virtual environment.", file=sys.stderr)
         return False
-    origin, node = json.loads(result.stdout.splitlines()[-1])
     expected = ROOT / "hcu_adapter" / "__init__.py"
     if not origin or Path(origin).resolve() != expected.resolve():
         print(f"Expected {expected}, found {origin}. Run CPU tests in a clean venv without "

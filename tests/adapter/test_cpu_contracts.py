@@ -126,6 +126,18 @@ def test_cpu_preflight_checks_the_actual_child_environment(monkeypatch, shadow, 
     assert cpu_contracts.cpu_preflight() is ok
 
 
+def test_cpu_preflight_keeps_child_diagnostics_private(monkeypatch, capsys):
+    def child(command, **kwargs):
+        assert kwargs["stderr"] == cpu_contracts.subprocess.DEVNULL
+        raise cpu_contracts.subprocess.CalledProcessError(1, command, stderr="private startup message")
+
+    monkeypatch.setattr(cpu_contracts.subprocess, "run", child)
+    assert not cpu_contracts.cpu_preflight()
+    captured = capsys.readouterr()
+    assert "preflight failed" in captured.err
+    assert "private startup message" not in captured.out + captured.err
+
+
 def test_the_cpu_job_takes_its_list_from_the_manifest():
     workflow = (cpu_contracts.ROOT / ".github" / "workflows" / "adapter-cpu.yml").read_text(encoding="utf-8")
     assert "tools.cpu_contracts run" in workflow
