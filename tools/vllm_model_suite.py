@@ -440,7 +440,7 @@ def _mtp_attention_evidence(log, expected):
     """Match the language tower and MTP self-attention in one worker's layer tables."""
     table = re.compile(
         r"^\((Worker\S* pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
-        r"[ \t]*(\w+)[ \t]*\|[ \t]*(language_model\.)?model\.layers\."
+        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|[ \t]*(language_model\.)?model\.layers\."
         r"(?:\d+|\[[^\]\r\n]+\])\.self_attn\.attn[ \t]*\r?$", re.MULTILINE,
     )
     workers = {}

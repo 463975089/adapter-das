@@ -307,6 +307,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 suite.runtime_evidence(case, log, {})
         evidence = suite.runtime_evidence(case, visual + gdn + target + draft, {})
         self.assertEqual(evidence["mtp_attention"], {"target": "FLASH_ATTN", "draft": "FLASH_ATTN"})
+        for kv in ("fp8_e5m2", "fp8_e4m3"):
+            tagged = (target + draft).replace("FLASH_ATTN", f"FLASH_ATTN [kv_cache={kv}]")
+            self.assertEqual(suite.runtime_evidence(case, tagged, {}), evidence)
+            with self.assertRaisesRegex(suite.SuiteError, "observed TRITON_ATTN"):
+                suite.runtime_evidence(case, tagged.replace("FLASH_ATTN", "TRITON_ATTN", 1), {})
         self.assertNotIn("mtp_attention", suite.runtime_evidence({"mtp": 3}, visual, {}))
 
     def test_mtp_attention_needs_explicit_dense_backend_and_positive_width(self):
