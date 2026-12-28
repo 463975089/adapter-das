@@ -47,6 +47,8 @@ fi
 case "$1" in
   vllm-g5-*)
     unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    # A runner may also host opt-in batch-invariance probes. Keep G5 on defaults.
+    unset VLLM_BATCH_INVARIANT FA_BATCH_INVARIANCE_ENABLE
     python3 -m ci.vllm_g5_report --arch "${1#vllm-g5-}" --devices "$HCU_GPU_IDS" \
       --out "$OUTPUT_DIR" "${model_args[@]}"
     [[ -s "$OUTPUT_DIR/g5.json" ]] || exit 1

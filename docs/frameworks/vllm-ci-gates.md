@@ -480,6 +480,12 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 | `vllm-g5-gfx936` | `Qwen3-8B-Channel-INT8-w8a8` | Python 的 FLASH_ATTN 和 TRITON_ATTN | E5M2 |
 | `vllm-g5-gfx938` | `GLM-4.7-Flash` | Python 和 Rust 的 FLASHMLA，BF16 权重，EP 和 MTP3 | E4M3 |
 
+两个默认图任务在 `ci/vllm_extended.sh` 中清除运行器继承的 `VLLM_BATCH_INVARIANT`
+和 `FA_BATCH_INVARIANCE_ENABLE`。批次不变模式在独立进程用
+`VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parallel-size 2 --out batch.json`
+验证。请预先分配两张可见卡，并将 `MODEL` 设为本地权重目录。
+同一执行模式内混批一致，不能替代默认图与 eager 的逐 token 对照。
+
 - **设备与模型**　用仓库变量 `HCU_VLLM_KV_RUNNERS` 的同名键指定双卡或多卡 runner。
   未指定时沿用四卡池，仅使用预留的 0、1 卡。两类 runner 在容器内沿用同一个
   `HCU_VLLM_MODEL_ROOT`，按上表的目录名将各自的模型挂载到该路径下。

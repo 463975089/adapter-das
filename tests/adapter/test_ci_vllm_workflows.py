@@ -265,6 +265,7 @@ class WorkflowTests(unittest.TestCase):
           if [[ $2 == tools.hcu_ci_preflight ]]; then [[ $4 == "$HCU_GPU_IDS" ]]; return; fi
           [[ $HIP_VISIBLE_DEVICES == 2,3 && $CUDA_VISIBLE_DEVICES == 2,3 ]]
           [[ -z ${HCU_ADAPTER_HOST+x} && -z ${VLLM_PLUGINS+x} ]]
+          [[ -z ${VLLM_BATCH_INVARIANT+x} && -z ${FA_BATCH_INVARIANCE_ENABLE+x} ]]
           printf '%s\\n' "$@"
           if [[ $RESULT == missing ]]; then return 0; fi
           echo '{}' > "$OUTPUT_DIR/g5.json"
@@ -277,6 +278,7 @@ class WorkflowTests(unittest.TestCase):
                 args = ["bash", "-c", stub, "ci/vllm_extended.sh", "vllm-g5-" + arch]
                 env = dict(os.environ, OUTPUT_DIR=(Path(tmp) / "trial").as_posix(),
                            HCU_VLLM_MODEL_ROOT="/mounted models", RESULT=result, HCU_GPU_IDS="2,3",
+                           VLLM_BATCH_INVARIANT="1", FA_BATCH_INVARIANCE_ENABLE="1",
                            HIP_VISIBLE_DEVICES="2,3", CUDA_VISIBLE_DEVICES="2,3")
                 for bad in (dict(HCU_GPU_IDS="2"), dict(HCU_GPU_IDS="1,2,3"),
                             dict(HIP_VISIBLE_DEVICES="2"), dict(CUDA_VISIBLE_DEVICES="0,1")):
