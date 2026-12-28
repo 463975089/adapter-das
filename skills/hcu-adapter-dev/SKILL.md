@@ -571,6 +571,8 @@ GLM-5.4 用 glm47 解析推理和工具，先检查权重中的模板是否默�
 仅纯文本对照组使用 `--language-model-only`，单独记录其精度和显存。
 在服务所在机器运行 `python -m tools.vllm_image_probe --model "$MODEL"`，
 核对相同问题换三张纯色图后均能答对。单独记录 Rust 预处理和引擎回答。
+升级处理器时加 `--sizes 224 448`，两组图片使用相同提示词，逐组检查三色回答。
+保留每组的 prompt token 数以定位缩放差异，单一分辨率通过不能替代另一组。
 仅预处理 HTTP 200、文本评测或图文请求返回空答案均不能视为视觉通过。
 Step-5 使用 step5 解析两者，检查生成提示是否带思考起始标记。两者的工具探针和
 EvalScope 编程评测按官方采样核对 temperature 1、top_p 0.95。Step-5 用 top_k 0。
