@@ -244,9 +244,12 @@ _CI_SERVER_SECONDS = 150
 
 
 def _shutdown_escalation(path):
-    # The vLLM launcher can return zero after force-killing EngineCore.
+    # Core tracks EngineCore and the Rust frontend with separate managers.
+    # Either can kill a child while the launcher still returns zero.
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
+            if "[shutdown] Subprocess manager: force killing remaining processes" in line:
+                return "frontend"
             if "[shutdown] Process manager: force killing remaining process" in line:
                 return "engine"
             if "[shutdown] Executor: workers still running after" in line:

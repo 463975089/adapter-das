@@ -238,6 +238,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
             for role, message in [
+                ("frontend", "Subprocess manager: force killing remaining processes count=1"),
+                ("engine", "Process manager: force killing remaining processes count=1"),
                 ("engine", "Process manager: force killing remaining process EngineCore"),
                 ("worker", "Executor: workers still running after SIGTERM"),
             ]:

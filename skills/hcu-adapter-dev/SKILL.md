@@ -105,7 +105,9 @@ FULL、PIECEWISE 和实际补齐档位，按回执逐长度核对预填充次数
 L2 每次启动真实服务前都要复查本次使用的物理卡，包括 eager 后的默认图和切换前端时。
 正常结束只向本次服务主进程发 SIGTERM。CI 使用官方 VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS，
 未指定时给 90 秒清理 worker 和 EngineCore，外层最多等 150 秒。保持官方请求排空配置。
-记录退出码、耗时和内部强杀。主进程返回 0 仍要检查 worker、EngineCore 和剩余进程组。
+记录退出码、耗时和内部强杀。主进程返回 0 仍要检查 worker、EngineCore、Rust 前端
+和剩余进程组。Core 0.36 的 Process manager 管理引擎进程，Subprocess manager
+单独管理 Rust 前端。两种强制清理日志都要判失败，不能以父进程返回码代替。
 发生升级信号、超时或非零退出时判失败。取消和超时只回收本次进程组。复核显存独立执行。
 排查时用同模型对照 Rust 和 Python，分别记录前端、worker、EngineCore、主进程和显存。
 禁止用固定 sleep、提前强杀、跳过析构或只检查显存空闲来代替退出检查。
