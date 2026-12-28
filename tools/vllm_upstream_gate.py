@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -170,6 +171,27 @@ def execution_environment(view):
     return env
 
 
+@contextmanager
+def preload_environment(case, env):
+    """Keep the runner's scratch mount, but shorten paths seen by AF_UNIX."""
+    root = env.get("TMPDIR") or tempfile.gettempdir()
+    # The upstream fixture adds vllm_ipc_<random>/ and a device-specific
+    # socket name. Linux sockaddr_un.sun_path includes the terminating NUL.
+    suffix = "/vllm_ipc_XXXXXXXX/vllm_weight_cache_" + "0" * 32 + "_draft.sock"
+    if (not sys.platform.startswith("linux")
+            or not any(node.startswith("tests/model_executor/model_loader/test_weight_cache.py::")
+                       for node in case["nodeids"])
+            or len(os.fsencode(os.path.abspath(root) + suffix)) < 108):
+        yield env
+        return
+    # A private alias survives until all pytest descendants have exited.
+    # Keep the source checkout, report paths and the parent environment intact.
+    with tempfile.TemporaryDirectory(prefix="pc", dir="/tmp") as directory:
+        alias = Path(directory) / "t"
+        alias.symlink_to(Path(root).absolute(), target_is_directory=True)
+        yield {**env, "TMPDIR": str(alias)}
+
+
 def trials(cases, env):
     """Paired checks use separate processes and the same upstream assertions."""
     for case in cases:
@@ -243,8 +265,9 @@ def run(data, upstream, output, *, collect_only=False, model_root=None):
                            "--junitxml=" + str(output / f"{cid}.xml"), "-q", "-rs", *case["nodeids"]]
                 if collect_only:
                     command.append("--collect-only")
-                with (output / f"{cid}.log").open("w", encoding="utf-8") as log:
-                    rc = execute(command, view, trial_env, log, case["timeout"])
+                with (output / f"{cid}.log").open("w", encoding="utf-8") as log, \
+                        preload_environment(case, trial_env) as child_env:
+                    rc = execute(command, view, child_env, log, case["timeout"])
                 try:
                     observed = json.loads(report.read_text(encoding="utf-8"))
                 except (OSError, ValueError):

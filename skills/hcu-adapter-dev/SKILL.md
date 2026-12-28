@@ -261,6 +261,10 @@ L2 对比 eager 和默认图时先看 `graphs.dispatches`，再看 `probe_differ
 分别去掉 PP、MTP 或只改注意力后端，保留每轮完整结果。双机正式窗口只走 FULL
 时单独复测 D 端短输入，不把直连结果计入双机调度。TP2 preload 超时先区分
 子进程清理和父进程退出，保留上游超时值和原始失败，绑核对照独立报告。
+若 TP2 preload 在 serving 或 unresponsive-sibling 阶段报 `AF_UNIX path too long`，
+核对 CI 的 TMPDIR 字节长度。只为上游权重缓存测试创建私有短路径别名，保留
+原暂存盘和设备绑定。复跑 startup、serving、unresponsive-sibling 三项，检查
+JUnit、summary.json 和测试进程退出。不能仅以 observe 作业的退出码判断结果。
 
 空批次线性层先探测 Core 的 apply_flattened。已能处理零 token 时保留原实现。核对二维、三维、非连续和预量化输入，检查输出宽度、单次调用及异常传播。诊断时用总开关或 HCU_DISABLE_OPS=vllm_empty_linear 单独关闭，正常启动不添加开关。容器重启后重新检查内存盘、模型索引与实际导入版本，跨节点先核对权重版本。
 
@@ -580,6 +584,8 @@ P 端计数反映传输提交次数，合批可能影响次数。D 端回执和�
 
 GLM-5.4 用 glm47 解析推理和工具，先检查权重中的模板是否默认 max 且保留历史思考。
 带视觉权重的 GLM-5.4 默认保留图文输入。单机 DP+EP 不要求禁用视觉。
+优先使用 Core 的 KV 自动分配。不要从其他模型沿用固定 KV 字节数。对比显式预算时
+先核对当前上下文和 KV 类型所需容量，分别记录权重加载、KV 初始化和图文精度。
 仅纯文本对照组使用 `--language-model-only`，单独记录其精度和显存。
 在服务所在机器运行 `python -m tools.vllm_image_probe --model "$MODEL"`，
 核对相同问题换三张纯色图后均能答对。单独记录 Rust 预处理和引擎回答。
