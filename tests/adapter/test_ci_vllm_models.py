@@ -273,16 +273,93 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual("temperature" in request, not native)
                 self.assertFalse({"top_p", "top_k"} & request.keys())
 
+    def test_graph_observation_preserves_core_defaults_across_model_manifests(self):
+        for path in sorted(suite.DEFAULT_MANIFEST.parent.glob("vllm_*.json")):
+            if "models" not in json.loads(path.read_text(encoding="utf-8")):
+                continue
+            for case in suite.load_models(path):
+                with self.subTest(manifest=path.name, model=case["id"]):
+                    # The graph arm of --compare-graphs clears the eager fixture flag.
+                    native = dict(case, eager=False, verify_graphs=False)
+                    observed = dict(native, verify_graphs=True)
+                    args = (case["path"], 8000, "test")
+                    cmd = suite.server_argv(native, *args)
+                    graph = suite.server_argv(observed, *args)
+                    self.assertEqual(graph.count("--cudagraph-metrics"), 1)
+                    graph.remove("--cudagraph-metrics")
+                    if case.get("rust"):
+                        idx = graph.index("--worker-extension-cls")
+                        del graph[idx:idx+2]
+                    self.assertEqual(graph, cmd)
+                    for flag in ("--enforce-eager", "--compilation-config", "--cudagraph-mode",
+                                 "--mm-encoder-attn-backend"):
+                        self.assertNotIn(flag, cmd)
+                    self.assertEqual(cmd.count("--attention-backend"), int("attention_backend" in case))
+                    self.assertEqual(cmd.count("--speculative-config"), int("mtp" in case))
+                    if "mtp" in case:
+                        spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
+                        self.assertEqual(spec, {"method": "mtp", "num_speculative_tokens": case["mtp"]})
+
     def test_q35_mtp_uses_native_sampling_and_reserves_fp8_for_explicit_runs(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_q35_mtp_v036.json"))
-        self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2])
+        self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2, 2, 2])
         for case in cases:
             self.assertTrue(case["model_sampling"])
             self.assertEqual(case["mtp"], 3)
             self.assertTrue(case["enable_expert_parallel"])
-            self.assertNotIn("--enforce-eager", suite.server_argv(case, "/model", 8000, "test"))
+            self.assertFalse(case.get("eager"))
         self.assertTrue(cases[-1]["explicit_only"])
         self.assertEqual(cases[-1]["expected_weight_format"], "fp8")
+        flash = [c for c in cases if c.get("verify_mtp_attention")]
+        self.assertEqual({c["path"] for c in flash},
+                         {"Qwen3.5-35B-A3B", "Qwen3.5-35B-A3B-Channel-INT8-w8a8"})
+        for case in flash:
+            self.assertTrue(case["explicit_only"])
+            cmd = suite.server_argv(case, "/model", 8000, "test")
+            self.assertEqual(cmd[cmd.index("--attention-backend") + 1], "FLASH_ATTN")
+
+    def test_mtp_attention_requires_target_and_draft_rows(self):
+        case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
+        prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
+        visual = prefix + "27 | FLASH_ATTN | visual.blocks.[0-26].attn.attn\n"
+        gdn = prefix + "30 | GDN_ATTN | language_model.model.layers.[0-38 (30)].linear_attn\n"
+        target = prefix + "10 | FLASH_ATTN | language_model.model.layers.[3-39 (10)].self_attn.attn\n"
+        draft = prefix + "1 | FLASH_ATTN | model.layers.[0].self_attn.attn\n"
+        for log in ("", "--attention-backend FLASH_ATTN", visual + gdn, visual + draft,
+                    target, target + draft.replace("FLASH_ATTN", "TRITON_ATTN"),
+                    target.replace("FLASH_ATTN", "TRITON_ATTN") + draft,
+                    target + draft + draft.replace("FLASH_ATTN", "TRITON_ATTN"),
+                    target + draft.replace("pid=17", "pid=18")):
+            with self.subTest(log=log), self.assertRaisesRegex(suite.SuiteError, "MTP attention"):
+                suite.runtime_evidence(case, log, {})
+        evidence = suite.runtime_evidence(case, visual + gdn + target + draft, {})
+        self.assertEqual(evidence["mtp_attention"], {"target": "FLASH_ATTN", "draft": "FLASH_ATTN"})
+        grouped = prefix + "37 | FLASH_ATTN | visual.blocks.[0-26].attn.attn, " + target.split("|")[-1].strip()
+        self.assertEqual(suite.runtime_evidence(case, grouped + "\r\n" + gdn + draft, {}), evidence)
+        for kv in ("fp8_e5m2", "fp8_e4m3"):
+            tagged = (target + draft).replace("FLASH_ATTN", f"FLASH_ATTN [kv_cache={kv}]")
+            self.assertEqual(suite.runtime_evidence(case, tagged, {}), evidence)
+            single = tagged.replace("Worker_TP0_EP0", "EngineCore")
+            self.assertEqual(suite.runtime_evidence(case, single, {}), evidence)
+            for bad in (single.replace("pid=17", "pid=18", 1),
+                        single.replace("EngineCore", "Worker_TP0_EP0", 1),
+                        single.replace("EngineCore", "APIServer")):
+                with self.assertRaisesRegex(suite.SuiteError, "MTP attention"):
+                    suite.runtime_evidence(case, bad, {})
+            with self.assertRaisesRegex(suite.SuiteError, "observed TRITON_ATTN"):
+                suite.runtime_evidence(case, tagged.replace("FLASH_ATTN", "TRITON_ATTN", 1), {})
+        self.assertNotIn("mtp_attention", suite.runtime_evidence({"mtp": 3}, visual, {}))
+
+    def test_mtp_attention_needs_explicit_dense_backend_and_positive_width(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for change in (dict(attention_backend="FLASH_ATTN"), dict(mtp=3),
+                           dict(mtp=3, attention_backend="TRITON_MLA"), dict(verify_mtp_attention="yes")):
+                model = dict(id="probe", path="local", tp=1, verify_mtp_attention=True)
+                model.update(change)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(change=change), self.assertRaisesRegex(suite.SuiteError, "verify_mtp_attention"):
+                    suite.load_models(path)
 
     def test_model_sampling_must_be_boolean(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -926,6 +1003,31 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
 
+    def test_graph_coverage_explains_the_requested_mode(self):
+        config = ("Graph capturing finished in 2 secs\n"
+                  "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
+        full = "| 1 | 1 | 0 | FULL | 7 |\n"
+        pw = "| 5 | 8 | 3 | PIECEWISE | 2 |\n"
+        none = "| 86 | 86 | 0 | NONE | 25 |\n"
+        for rows, missing in ((full, ["PIECEWISE"]), (pw, ["FULL"]),
+                              ("", ["FULL", "PIECEWISE"]), (full + pw, [])):
+            report = suite.graph_evidence(config + rows + none)
+            self.assertEqual(report.get("coverage_issues", []),
+                             [f"no {mode} dispatch observed" for mode in missing])
+            self.assertEqual(report["verdict"], "FAIL" if missing else "PASS")
+        for mode, rows in (("PIECEWISE", pw), ("FULL", full)):
+            single = config.replace("FULL_AND_PIECEWISE", mode)
+            report = suite.graph_evidence(single + rows, expected_mode=mode)
+            self.assertEqual(report["verdict"], "PASS")
+            self.assertNotIn("coverage_issues", report)
+            report = suite.graph_evidence(single + full + pw, expected_mode=mode)
+            other = "FULL" if mode == "PIECEWISE" else "PIECEWISE"
+            self.assertEqual(report["coverage_issues"], [f"unexpected {other} dispatch"])
+        report = suite.graph_evidence(config.split("\n", 1)[1] + full + pw)
+        self.assertEqual(report["coverage_issues"], ["no capture completion recorded"])
+        report = suite.graph_evidence(config.replace("FULL_AND_PIECEWISE", "FULL") + full + pw)
+        self.assertEqual(report["coverage_issues"], ["expected FULL_AND_PIECEWISE, logged FULL"])
+
     def test_graph_window_keeps_rows_with_their_server_and_table(self):
         start = "Graph capturing finished in 2 secs\n"
         prefix = "(APIServer pid=42) INFO 12-27 16:12:35 [cuda_graph.py:122] "
@@ -993,6 +1095,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         report = suite.graph_evidence(start + window, previous_log=start)
         self.assertEqual(report["worker_adjustments"], [
             dict(requested="FULL_AND_PIECEWISE", backend="Step5CSABackend", resolved="PIECEWISE")
+        ])
+        self.assertEqual(report["coverage_issues"], [
+            "no FULL dispatch observed", "Step5CSABackend changed FULL_AND_PIECEWISE to PIECEWISE"
         ])
         self.assertEqual(report["verdict"], "FAIL")
         full = "| 1 | 1 | 0 | FULL | 1 |\n"

@@ -538,7 +538,9 @@ def passed(args, result):
     if "unverified_graphs" in result:
         raise ValueError(f"Unverified chat window: {result['chat_window']}")
     if args.graph_logs and result["graphs"]["verdict"] != "PASS":
-        raise ValueError(f"Unexpected graph dispatches: {result['graphs']['dispatches']}")
+        graphs = result["graphs"]
+        details = ", ".join(graphs.get("coverage_issues", []))
+        raise ValueError(f"Unexpected graph dispatches: {graphs['dispatches']} {details}".rstrip())
     return (not result["truncated"] and not result["empty_answers"]
             and (args.minimum_passed is None or result["passed"] >= args.minimum_passed))
 

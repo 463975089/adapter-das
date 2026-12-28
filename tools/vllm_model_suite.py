@@ -436,9 +436,34 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
+def _mtp_attention_evidence(log, expected):
+    """Match both layer tables in one process. TP1 may run inside EngineCore."""
+    table = re.compile(
+        r"^\(((?:Worker\S*|EngineCore) pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
+    )
+    layer = re.compile(r"(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\.attn")
+    workers = {}
+    for worker, backend, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+        # Core groups visual and language layers when they share a backend.
+        for path in paths.split(","):
+            match = layer.fullmatch(path.strip())
+            if not match:
+                continue
+            role = "target" if match[1] else "draft"
+            if backend != expected:
+                raise SuiteError(f"MTP attention {role} expected {expected}, observed {backend}")
+            workers.setdefault(worker, {})[role] = backend
+    if not workers or any(len(rows) != 2 for rows in workers.values()):
+        raise SuiteError("MTP attention requires both target and draft self-attention in the same worker")
+    return next(iter(workers.values()))
+
+
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
+    if case.get("verify_mtp_attention"):
+        evidence["mtp_attention"] = _mtp_attention_evidence(log, case["attention_backend"])
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
     performance = case.get("performance_mode")
@@ -687,7 +712,16 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     if expected_mode not in expected:
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
-    ready = captured and set(modes) == {expected_mode} and used == expected[expected_mode]
+    issues = []
+    if not captured:
+        issues.append("no capture completion recorded")
+    if set(modes) != {expected_mode}:
+        logged = ", ".join(sorted(set(modes))) or "no mode"
+        issues.append(f"expected {expected_mode}, logged {logged}")
+    for mode in sorted(expected[expected_mode] - used):
+        issues.append(f"no {mode} dispatch observed")
+    for mode in sorted(used - expected[expected_mode]):
+        issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
     result["batches"] = [
         dict(mode=mode, tokens=tokens, padded=padded, count=count)
@@ -703,8 +737,12 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
             for requested, backend, resolved in sorted(adjustments)
         ]
         # Never claim full graph coverage when the worker rejected it.
-        ready = ready and all(mode == expected_mode for _, _, mode in adjustments)
-    result["verdict"] = "PASS" if ready else "FAIL"
+        for requested, backend, resolved in sorted(adjustments):
+            if resolved != expected_mode:
+                issues.append(f"{backend} changed {requested} to {resolved}")
+    if issues:
+        result["coverage_issues"] = issues
+    result["verdict"] = "FAIL" if issues else "PASS"
     return result
 
 
@@ -922,6 +960,8 @@ def probe_graph_window(before, after):
         raise SuiteError("probe window requires an append-only server log")
     evidence = graph_evidence(after.decode(errors="replace"),
                               previous_log=before.decode(errors="replace"))
+    # Keep the replay receipt independent of human-readable diagnostics.
+    evidence.pop("coverage_issues", None)
     evidence.update(start_byte=len(before), end_byte=len(after),
                     sha256=hashlib.sha256(after[len(before):]).hexdigest())
     return evidence
@@ -1486,6 +1526,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
+                     "verify_mtp_attention",
                      "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
@@ -1501,6 +1542,11 @@ def load_models(path):
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")
+        if model.get("verify_mtp_attention") and (
+            "mtp" not in model
+            or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
+        ):
+            raise SuiteError(f"verify_mtp_attention requires MTP and an explicit dense backend: {mid}")
         if (model.get("attention_backend") == "FLASHMLA_SPARSE"
                 and model.get("kv_cache_dtype") == "fp8_e5m2"):
             raise SuiteError(f"packed sparse MLA does not encode E5M2: {mid}")
