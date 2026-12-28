@@ -172,6 +172,23 @@ GLM-5.3-Flash 的模板即使收到 `enable_thinking=false` 也会产生思考�
 python -m tools.vllm_model_suite glm53-sparse --manifest tests/manifests/vllm_fp8_v036.json --devices 0,1,2,3 --model-root /llm-models --compare-frontends --out results/glm53
 ```
 
+### 在本地复现 CPU 作业
+
+从仓库根目录运行，使用独立的测试虚拟环境，依赖与
+`.github/workflows/adapter-cpu.yml` 一致。Node.js 用于执行配置界面实际导出的
+JavaScript，核对 emu、aiter 和 triton 三种 paged MQA 配置能否被 Python 重新加载。
+
+```bash
+node --version
+python -m tools.cpu_contracts check
+python -m tools.cpu_contracts run --workers 4 --junit cpu-results.xml
+```
+
+`run` 以测试子进程的环境检查 Adapter 导入路径。已安装 wheel 的 `.pth`
+可能在进入仓库前加载旧包。遇到路径冲突，在不含已安装 Adapter 的虚拟环境中重跑。
+测试进程会清除 `PYTHONPATH`。不要卸载运行推理服务所需的包。
+LightOp INT8 的模拟测试运行在 CPU，真实量化内核与图执行仍需 HCU 验证。
+
 ### 追踪 CPU 作业跳过的用例
 
 从 Adapter CPU 的 `adapter-cpu-results` 制品中取出 `cpu-results.xml`、

@@ -115,11 +115,42 @@ def findings(document=None):
     return problems
 
 
+def _child_env():
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTEST_ADDOPTS")}
+    env.update(PROBE_ENV)
+    return env
+
+
+def cpu_preflight():
+    """Check the checkout and the UI test runtime in a fresh CPU interpreter."""
+    # A wheel's startup .pth can import hcu_adapter before Python adds cwd.
+    # Looking at the parent process (which may have PYTHONPATH) can miss it.
+    probe = (
+        "import importlib.util, json, shutil; "
+        "spec = importlib.util.find_spec('hcu_adapter'); "
+        "print(json.dumps([spec and spec.origin, shutil.which('node')]))"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=_child_env(),
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        print(f"CPU interpreter preflight failed: {result.stderr}", file=sys.stderr)
+        return False
+    origin, node = json.loads(result.stdout.splitlines()[-1])
+    expected = ROOT / "hcu_adapter" / "__init__.py"
+    if not origin or Path(origin).resolve() != expected.resolve():
+        print(f"Expected {expected}, found {origin}. Run CPU tests in a clean venv without "
+              "an installed Adapter wheel.", file=sys.stderr)
+        return False
+    if not node:
+        print("Node.js is required on PATH for the paged MQA configuration UI tests.", file=sys.stderr)
+        return False
+    return True
+
+
 def run_one(path, timeout, junit=None):
     """Run one test file the way the CPU job does -- its own interpreter, no device, no plugins
     -- and summarize pytest's own last line. ``rc`` is None when the time box ran out."""
-    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTEST_ADDOPTS")}
-    env.update(PROBE_ENV)
+    env = _child_env()
     command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=line",
                "-rfE", "--color=no"]
     if junit:
@@ -256,6 +287,8 @@ def skip_report(junit, rechecks=()):
 
 def run(timeout, workers, junit):
     """The PR CPU job: every 'cpu' file in its own process, ``workers`` at a time."""
+    if not cpu_preflight():
+        return 1
     paths = load()["cpu"]
     work = Path(tempfile.mkdtemp(prefix="cpu-contracts-"))
 

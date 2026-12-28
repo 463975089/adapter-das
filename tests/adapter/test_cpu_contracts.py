@@ -102,11 +102,28 @@ def test_shipped_manifest_classifies_the_whole_tree():
     # Keep CPU-only regressions from drifting back into the GPU lane.
     for path in ("tests/adapter/test_ar_norm_install.py", "tests/adapter/test_hisparse_host_model.py",
                  "tests/adapter/test_hisparse_registered_span.py",
+                 "tests/adapter/test_vllm_input_quant_int8_lightop.py",
                  "tests/adapter/test_vllm_scaled_mm_bridge.py",
                  "tests/adapter/test_vllm_scaled_mm_failed_shapes.py",
                  "tests/kernels/test_dsv41_candidate_mask_oracle.py"):
         assert path in cpu, path
     assert all(reason.strip() for reason in gpu.values())
+
+
+@pytest.mark.parametrize("shadow, node, ok", [(True, True, False), (False, False, False), (False, True, True)])
+def test_cpu_preflight_checks_the_actual_child_environment(monkeypatch, shadow, node, ok):
+    def child(command, **kwargs):
+        assert "PYTHONPATH" not in kwargs["env"]
+        assert kwargs["env"]["HCU_ADAPTER_HOST"] == "none"
+        assert kwargs["cwd"] == cpu_contracts.ROOT
+        root = cpu_contracts.ROOT
+        package = (root / "old-wheel" if shadow else root) / "hcu_adapter" / "__init__.py"
+        output = json.dumps([str(package), "node" if node else None])
+        return cpu_contracts.subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setenv("PYTHONPATH", "stale")
+    monkeypatch.setattr(cpu_contracts.subprocess, "run", child)
+    assert cpu_contracts.cpu_preflight() is ok
 
 
 def test_the_cpu_job_takes_its_list_from_the_manifest():
