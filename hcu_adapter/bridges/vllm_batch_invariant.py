@@ -42,18 +42,23 @@ def install():
             or not callable(getattr(batch_invariant, "get_max_shared_memory_bytes", None))):
         return False
 
+    # Core caches this per-device property. Dynamo otherwise traces through
+    # that cache into a native op returning an int, breaking fullgraph capture.
+    # Defer the lookup until first use so registration cannot initialize HCU.
+    @torch.compiler.assume_constant_result
+    def shared_memory_limit():
+        return batch_invariant.get_max_shared_memory_bytes()
+
     @wraps(select)
     def choose(M, N, K, dtype, default):
         config = select(M, N, K, dtype, default)
         # Preserve upstream tuning, tile geometry and K reduction order.
-        # Core resolves the device limit before its first kernel launch.
-        # Query the same limit lazily so registration stays device-independent.
         if (config is default and dtype in (torch.bfloat16, torch.float16)
                 and config.get("BLOCK_SIZE_M") == 128
                 and config.get("BLOCK_SIZE_N") == 128
                 and config.get("BLOCK_SIZE_K") == 64
                 and config.get("num_stages") == 3
-                and 0 < batch_invariant.get_max_shared_memory_bytes() <= 64 * 1024):
+                and 0 < shared_memory_limit() <= 64 * 1024):
             return dict(config, num_stages=2)
         return config
 
