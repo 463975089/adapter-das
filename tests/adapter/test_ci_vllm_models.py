@@ -926,6 +926,31 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
 
+    def test_graph_coverage_explains_the_requested_mode(self):
+        config = ("Graph capturing finished in 2 secs\n"
+                  "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
+        full = "| 1 | 1 | 0 | FULL | 7 |\n"
+        pw = "| 5 | 8 | 3 | PIECEWISE | 2 |\n"
+        none = "| 86 | 86 | 0 | NONE | 25 |\n"
+        for rows, missing in ((full, ["PIECEWISE"]), (pw, ["FULL"]),
+                              ("", ["FULL", "PIECEWISE"]), (full + pw, [])):
+            report = suite.graph_evidence(config + rows + none)
+            self.assertEqual(report.get("coverage_issues", []),
+                             [f"no {mode} dispatch observed" for mode in missing])
+            self.assertEqual(report["verdict"], "FAIL" if missing else "PASS")
+        for mode, rows in (("PIECEWISE", pw), ("FULL", full)):
+            single = config.replace("FULL_AND_PIECEWISE", mode)
+            report = suite.graph_evidence(single + rows, expected_mode=mode)
+            self.assertEqual(report["verdict"], "PASS")
+            self.assertNotIn("coverage_issues", report)
+            report = suite.graph_evidence(single + full + pw, expected_mode=mode)
+            other = "FULL" if mode == "PIECEWISE" else "PIECEWISE"
+            self.assertEqual(report["coverage_issues"], [f"unexpected {other} dispatch"])
+        report = suite.graph_evidence(config.split("\n", 1)[1] + full + pw)
+        self.assertEqual(report["coverage_issues"], ["no capture completion recorded"])
+        report = suite.graph_evidence(config.replace("FULL_AND_PIECEWISE", "FULL") + full + pw)
+        self.assertEqual(report["coverage_issues"], ["expected FULL_AND_PIECEWISE, logged FULL"])
+
     def test_graph_window_keeps_rows_with_their_server_and_table(self):
         start = "Graph capturing finished in 2 secs\n"
         prefix = "(APIServer pid=42) INFO 12-27 16:12:35 [cuda_graph.py:122] "
@@ -993,6 +1018,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         report = suite.graph_evidence(start + window, previous_log=start)
         self.assertEqual(report["worker_adjustments"], [
             dict(requested="FULL_AND_PIECEWISE", backend="Step5CSABackend", resolved="PIECEWISE")
+        ])
+        self.assertEqual(report["coverage_issues"], [
+            "no FULL dispatch observed", "Step5CSABackend changed FULL_AND_PIECEWISE to PIECEWISE"
         ])
         self.assertEqual(report["verdict"], "FAIL")
         full = "| 1 | 1 | 0 | FULL | 1 |\n"

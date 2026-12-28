@@ -687,7 +687,16 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
     if expected_mode not in expected:
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
-    ready = captured and set(modes) == {expected_mode} and used == expected[expected_mode]
+    issues = []
+    if not captured:
+        issues.append("no capture completion recorded")
+    if set(modes) != {expected_mode}:
+        logged = ", ".join(sorted(set(modes))) or "no mode"
+        issues.append(f"expected {expected_mode}, logged {logged}")
+    for mode in sorted(expected[expected_mode] - used):
+        issues.append(f"no {mode} dispatch observed")
+    for mode in sorted(used - expected[expected_mode]):
+        issues.append(f"unexpected {mode} dispatch")
     result = {"captured": captured, "modes": sorted(set(modes)), "dispatches": counts}
     result["batches"] = [
         dict(mode=mode, tokens=tokens, padded=padded, count=count)
@@ -703,8 +712,12 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
             for requested, backend, resolved in sorted(adjustments)
         ]
         # Never claim full graph coverage when the worker rejected it.
-        ready = ready and all(mode == expected_mode for _, _, mode in adjustments)
-    result["verdict"] = "PASS" if ready else "FAIL"
+        for requested, backend, resolved in sorted(adjustments):
+            if resolved != expected_mode:
+                issues.append(f"{backend} changed {requested} to {resolved}")
+    if issues:
+        result["coverage_issues"] = issues
+    result["verdict"] = "FAIL" if issues else "PASS"
     return result
 
 
@@ -922,6 +935,8 @@ def probe_graph_window(before, after):
         raise SuiteError("probe window requires an append-only server log")
     evidence = graph_evidence(after.decode(errors="replace"),
                               previous_log=before.decode(errors="replace"))
+    # Keep the replay receipt independent of human-readable diagnostics.
+    evidence.pop("coverage_issues", None)
     evidence.update(start_byte=len(before), end_byte=len(after),
                     sha256=hashlib.sha256(after[len(before):]).hexdigest())
     return evidence

@@ -1432,10 +1432,11 @@ def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, cap
         "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
         "--expected-graph-mode", "FULL_AND_PIECEWISE",
     ])
-    with pytest.raises(ValueError, match="graph"):
+    with pytest.raises(ValueError, match="Unexpected graph dispatches.*no PIECEWISE dispatch observed"):
         main()
     result = json.loads(capsys.readouterr().out)
     assert result["graphs"]["verdict"] == "FAIL"
+    assert result["graphs"]["coverage_issues"] == ["no PIECEWISE dispatch observed"]
     assert result["graphs"]["dispatches"] == {"PIECEWISE": 0, "FULL": 130, "NONE": 0}
     assert result["graphs"]["batches"] == [
         {"mode": "FULL", "tokens": 6, "padded": 6, "count": 123},
