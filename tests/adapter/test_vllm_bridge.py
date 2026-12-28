@@ -711,6 +711,53 @@ def test_vllm_core_rms_norm_bf16(fused):
     torch.testing.assert_close(out, (ref * weight.float()).bfloat16(), rtol=1e-2, atol=1e-3)
 
 
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
+@pytest.mark.parametrize("transpose", (False, True))
+@torch.inference_mode()
+def test_core_batch_invariant_gemm_without_custom_ops(monkeypatch, dtype, transpose):
+    """Exercise Core's actual shared-memory allocation on HCU, including graph replay."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires HCU")
+    from importlib.metadata import version
+    from packaging.version import Version
+
+    if Version(version("vllm")).release[:2] != (0, 36):
+        pytest.skip("vLLM 0.36 batch-invariant GEMM contract")
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    from vllm.model_executor.determinism import batch_invariant as core
+    from hcu_adapter.bridges import vllm_batch_invariant
+
+    original = core._get_matmul_config
+    try:
+        vllm_batch_invariant.install()
+        # Exact integer dot products before the final output cast.
+        rng = torch.Generator().manual_seed(36)
+        x = torch.randint(-2, 3, (129, 256), generator=rng).float()
+        w = torch.randint(-2, 3, (256, 384), generator=rng).float()
+        a, b = x.to("cuda", dtype), w.to("cuda", dtype)
+        if transpose:
+            b = b.T.contiguous().T
+        expected = (x @ w).to(dtype)
+        full = core.matmul_persistent(a, b)
+        torch.testing.assert_close(full.cpu(), expected, rtol=0, atol=0)
+        if dtype == torch.float32:
+            narrow = core.matmul_persistent(a, b[:, :1].contiguous())
+            torch.testing.assert_close(narrow.cpu(), expected[:, :1], rtol=0, atol=0)
+        small = core.matmul_persistent(a[:5], b)
+        assert torch.equal(small.view(torch.uint8), full[:5].view(torch.uint8))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = core.matmul_persistent(a, b)
+        a.neg_()
+        graph.replay()
+        torch.testing.assert_close(replay.cpu(), -expected, rtol=0, atol=0)
+    finally:
+        core._get_matmul_config = original
+
+
 def test_sglang_calls_vllm_bridge_before_grammar_bridge(monkeypatch):
     from importlib import import_module
     from hcu_adapter.bridges import sglang_vendor_routes

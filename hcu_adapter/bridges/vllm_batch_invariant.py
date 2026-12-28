@@ -22,10 +22,12 @@ def prepare_flash_attention():
 
 
 def install():
+    """Keep Core's own GEMM launchable even when optional HCU ops are off."""
     from vllm import envs
 
+    # The stock 3-stage tile can exceed 64 KiB during worker initialization.
+    # Keep the launch guard separate from the optional FA policy.
     if (not getattr(envs, "VLLM_BATCH_INVARIANT", False)
-            or not hcu_env.vllm_custom_ops_allowed()
             or op_disabled("vllm_batch_invariant")):
         return False
 
@@ -53,13 +55,19 @@ def install():
     def choose(M, N, K, dtype, default):
         config = select(M, N, K, dtype, default)
         # Preserve upstream tuning, tile geometry and K reduction order.
-        if (config is default and dtype in (torch.bfloat16, torch.float16)
-                and config.get("BLOCK_SIZE_M") == 128
-                and config.get("BLOCK_SIZE_N") == 128
-                and config.get("BLOCK_SIZE_K") == 64
-                and config.get("num_stages") == 3
-                and 0 < shared_memory_limit() <= 64 * 1024):
-            return dict(config, num_stages=2)
+        if (config is not default or config.get("BLOCK_SIZE_M") != 128
+                or config.get("BLOCK_SIZE_N") != 128 or config.get("num_stages") != 3):
+            return config
+        if dtype in (torch.bfloat16, torch.float16) and config.get("BLOCK_SIZE_K") == 64:
+            stages = 2
+        elif dtype == torch.float32 and config.get("BLOCK_SIZE_K") == 32:
+            # Two stages still allocate 96 KiB on gfx936. Core already
+            # selects a different, smaller tile for the N=1 case.
+            stages = 1
+        else:
+            return config
+        if 0 < shared_memory_limit() <= 64 * 1024:
+            return dict(config, num_stages=stages)
         return config
 
     choose._hcu_stages = True

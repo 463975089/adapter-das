@@ -519,7 +519,8 @@ def test_invariant_kill_switch_leaves_fa_import_policy_untouched(startup, monkey
 
 
 @pytest.mark.parametrize("arch", sorted(host.SUPPORTED_HCU_ARCHES))
-def test_batch_invariant_stages_preserve_upstream_tuning(monkeypatch, arch):
+@pytest.mark.parametrize("master", ("0", "1"))
+def test_batch_invariant_stages_preserve_upstream_tuning(monkeypatch, arch, master):
     import sys
     from hcu_adapter.bridges import vllm_batch_invariant as bi
 
@@ -530,7 +531,7 @@ def test_batch_invariant_stages_preserve_upstream_tuning(monkeypatch, arch):
                         SimpleNamespace(batch_invariant=native))
     monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "fixture"))
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     assert not bi.install()
     envs.VLLM_BATCH_INVARIANT = True
     assert not bi.install()  # An upstream version without this selector.
@@ -545,9 +546,6 @@ def test_batch_invariant_stages_preserve_upstream_tuning(monkeypatch, arch):
     native._get_matmul_config = select
     assert not bi.install()  # No device limit helper.
     native.get_max_shared_memory_bytes = lambda: 65536
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert not bi.install()
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
     assert not bi.install()
     monkeypatch.delenv("HCU_DISABLE_OPS")
@@ -567,8 +565,14 @@ def test_batch_invariant_stages_preserve_upstream_tuning(monkeypatch, arch):
             changed = dict(fallback, **{field: fallback[field] // 2})
             assert choose(5, 512, 4096, dtype, changed) is changed
     assert choose(1, 512, 4096, torch.float32, fallback) is fallback
+    fp32 = dict(fallback, BLOCK_SIZE_K=32)
+    narrow = dict(fp32, BLOCK_SIZE_N=32, num_stages=2)
+    assert choose(129, 384, 256, torch.float32, fp32) == dict(fp32, num_stages=1)
+    assert choose(129, 1, 256, torch.float32, narrow) is narrow
+    assert choose(129, 384, 256, torch.bfloat16, fp32) is fp32
     native.get_max_shared_memory_bytes = lambda: 131072
     assert choose(1, 512, 4096, torch.bfloat16, fallback) is fallback
+    assert choose(129, 384, 256, torch.float32, fp32) is fp32
     native.get_max_shared_memory_bytes = lambda: 0
     assert choose(1, 512, 4096, torch.bfloat16, fallback) is fallback
     assert fallback == tuned and fallback["num_stages"] == 3
