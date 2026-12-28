@@ -57,3 +57,27 @@ class ImageProbeTests(unittest.TestCase):
                     self.reply("blue", model="different")]:
             rows = probe("test", lambda _: bad)
             self.assertFalse(any(row["passed"] for row in rows.values()))
+
+    def test_no_empty_or_overwritten_resolution_results(self):
+        for sizes in ([], [224, 448, 224]):
+            with self.assertRaises(ValueError):
+                check_sizes("test", lambda _: self.fail("unexpected request"), sizes)
+
+    def test_invalid_metadata_is_sanitized_even_on_correct_color(self):
+        reply = self.reply("blue", "private reason")
+        reply["usage"]["prompt_tokens"] = "private tokens"
+        rows = probe("test", lambda _: reply)
+        self.assertNotIn("private", str(rows))
+        self.assertIsNone(rows["blue"]["prompt_tokens"])
+        self.assertEqual(rows["blue"]["finish_reason"], "other")
+        self.assertFalse(rows["blue"]["passed"])
+        stopped = probe("test", lambda _: self.reply("blue", "length"))
+        self.assertEqual(stopped["blue"]["finish_reason"], "length")
+        self.assertFalse(stopped["blue"]["passed"])
+
+    def test_larger_images_do_not_mask_small_image_failures(self):
+        answers = iter(["red", "red", "green", "blue", "red", "green"])
+        report, passed = check_sizes("test", lambda _: self.reply(next(answers)), [224, 896])
+        self.assertFalse(passed)
+        self.assertTrue(all(row["passed"] for row in report[896].values()))
+        self.assertEqual(report[224]["blue"]["observed"], "red")

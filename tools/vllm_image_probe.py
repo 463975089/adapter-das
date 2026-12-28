@@ -9,6 +9,7 @@ import urllib.request
 import zlib
 
 COLORS = {"blue": (0, 0, 255), "red": (255, 0, 0), "green": (0, 255, 0)}
+SIZES = (224, 448, 896)
 PROMPT = "What solid color fills this image? Reply with only one English word."
 
 
@@ -36,18 +37,24 @@ def probe(model, post, size=224):
         # Limit diagnostics to a fixed vocabulary. Never log free-form output
         # or reasoning, even on a mismatch.
         label = answer.strip().lower().removesuffix(".") if isinstance(answer, str) else ""
-        tokens = reply["usage"]["prompt_tokens"]
+        tokens = reply["usage"].get("prompt_tokens")
+        if type(tokens) is not int or tokens <= 0:
+            tokens = None
+        finish = choice.get("finish_reason")
         rows[color] = {
-            "passed": (reply["model"] == model and choice["finish_reason"] == "stop"
-                       and label == color
-                       and type(tokens) is int and tokens > 0),
+            "passed": (reply["model"] == model and finish == "stop"
+                       and label == color and tokens is not None),
             "observed": label if label in COLORS else "other",
+            "finish_reason": finish if finish in ("stop", "length", "tool_calls") else "other",
             "prompt_tokens": tokens,
         }
     return rows
 
 
 def check_sizes(model, post, sizes):
+    sizes = tuple(sizes)
+    if not sizes or len(set(sizes)) != len(sizes) or any(s not in SIZES for s in sizes):
+        raise ValueError(f"expected distinct resolutions from {SIZES}")
     results = {size: probe(model, post, size) for size in sizes}
     passed = all(row["passed"] for rows in results.values() for row in rows.values())
     return results, passed
@@ -57,9 +64,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--sizes", nargs="+", type=int, choices=(224, 448), default=[224],
-                        help="Square PNG edge lengths. Use 224 448 for the GLM regression.")
+    parser.add_argument("--sizes", nargs="+", type=int, choices=SIZES, default=[224],
+                        help="Use 224 448 for GLM regression. Optionally append 896.")
     args = parser.parse_args()
+    if len(set(args.sizes)) != len(args.sizes):
+        parser.error("duplicate image sizes would overwrite earlier results")
 
     def post(body):
         request = urllib.request.Request(
@@ -69,7 +78,7 @@ def main():
             return json.load(response)
 
     results, passed = check_sizes(args.model, post, args.sizes)
-    # Retain the original JSON schema for single-resolution consumers.
+    # Retain the original top-level color keys for single-resolution consumers.
     print(json.dumps(results if len(results) > 1 else results[args.sizes[0]]))
     return 0 if passed else 1
 
