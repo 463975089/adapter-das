@@ -266,10 +266,15 @@ class OwnedServer:
             raise
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, exc_type, *_):
         try:
             if self.process is not None:
-                terminate_owned_group(self.process)
+                # Multi-stage workers can still be freeing KV after five seconds.
+                # Keep the short cancellation path for interrupted or failed jobs.
+                if exc_type is None and list(self.command[:2]) == ["vllm", "serve"]:
+                    terminate_owned_group(self.process, grace=30)
+                else:
+                    terminate_owned_group(self.process)
         finally:
             if self.log:
                 self.log.close()
@@ -1359,7 +1364,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             if expected:
                 result["weight_format"] = expected
             # A long eager or frontend run can outlive the initial CI reservation check.
-            require_idle(visibility)
+            require_idle(visibility, retries=15)
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)

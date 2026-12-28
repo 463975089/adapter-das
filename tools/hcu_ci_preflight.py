@@ -6,6 +6,7 @@
 import argparse
 import re
 import subprocess
+import time
 
 
 def _ids(requested):
@@ -33,6 +34,10 @@ def check_groups(reserved, groups):
         raise ValueError("unassigned reserved devices: " + ",".join(sorted(remaining, key=int)))
 
 
+class DeviceBusy(ValueError):
+    """A valid SMI row shows that a requested device is still occupied."""
+
+
 def check_devices(table, requested):
     ids = _ids(requested)
     rows = {}
@@ -58,15 +63,22 @@ def check_devices(table, requested):
             raise ValueError(f"device {device} absent from HCU SMI")
         memory, utilization = rows[device]
         if memory >= 5 or utilization != 0:
-            raise ValueError(f"reserved device {device} is busy; defer this job")
+            raise DeviceBusy(f"reserved device {device} is busy; defer this job")
     return ids
 
 
-def require_idle(requested):
-    """Check a fresh SMI snapshot. This does not replace a scheduler lease."""
-    result = subprocess.run(["rocm-smi"], capture_output=True, text=True,
-                            check=True, timeout=30)
-    return check_devices(result.stdout, requested)
+def require_idle(requested, *, retries=0):
+    """Recheck only busy devices after teardown. Invalid SMI data fails immediately."""
+    while True:
+        result = subprocess.run(["rocm-smi"], capture_output=True, text=True,
+                                check=True, timeout=30)
+        try:
+            return check_devices(result.stdout, requested)
+        except DeviceBusy:
+            if retries <= 0:
+                raise
+            retries -= 1
+            time.sleep(1)
 
 
 def main():
