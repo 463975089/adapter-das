@@ -30,6 +30,18 @@ MoE 必须有专家权重，不得因缺少专家而删除格式声明或退回�
 仅在明确要求批次不变时，由 Adapter 在首次间接导入 FA 之前按官方
 `VLLM_BATCH_INVARIANT=1` 补齐该开关。尊重显式 0 和总控回退，禁止修改已加载模块。
 通过 Plugin 核验实际生效值，并在新进程中逐字节对照单请求、混合批次与换输入图重放。
+模型端先在已预检且只可见两张空闲卡的环境里分别运行以下命令，MODEL 指向本地权重目录。
+
+```bash
+VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parallel-size 2 --out batch-graph.json
+VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parallel-size 2 --enforce-eager --out batch-eager.json
+```
+
+探针按卡型解析 FP8 KV，BF16 模型可另用 `--kv-cache-dtype auto` 做对照。
+每次只在同一进程内比较单请求、三条混批、四条换序混批和单请求复测。
+核对所有 TP rank 实际共同解码以及每步 token ID、前五个候选和返回的 logprob。
+探针禁用前缀缓存并限制并发为 8，仅用于诊断。保留独立的默认图 G5 和普通服务基线。
+禁止把单一执行模式的混批一致外推为 eager 与图模式逐位一致。
 同版本 Plugin 可能有多次构建。对照 `g5.json` 中的 `plugin_python` 及交付包摘要，
 用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
