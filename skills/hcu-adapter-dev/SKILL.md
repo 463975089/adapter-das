@@ -19,6 +19,9 @@ FULL、PIECEWISE 和实际补齐档位，按回执逐长度核对预填充次数
 配置档位或后续 logprobs 重放推断短请求的执行形状。两条同长请求只报合计。
 若机器有交还时限，按历史启动及清理耗时安排最后一组，预留退出时间。
 交还前复查本次任务的进程树和卡占用，不因 SSH 观察超时重启作业或中断他人任务。
+在 L2 清单指定 `expected_weight_format=bf16` 时，稠密模型与 KV 测试共用
+`dense_bf16_weight_count` 读取分片头。保留真实投影和未量化证据。
+MoE 必须有专家权重，不得因缺少专家而删除格式声明或退回稠密检查。
 同版本 Plugin 可能有多次构建。对照 `g5.json` 中的 `plugin_python` 及交付包摘要，
 用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，

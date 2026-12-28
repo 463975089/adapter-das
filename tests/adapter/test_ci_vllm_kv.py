@@ -119,7 +119,7 @@ class KVQualificationTests(unittest.TestCase):
             dtype = "I8" if fault == "int8" else "BF16"
             observed = ["gfx938"] if fault == "wrong-runner" else [arch]
             with patch.object(suite, "_device_arches", return_value=observed) as probe, \
-                    patch.object(suite, "_tensor_dtypes", return_value=[("layer.weight", dtype)]), \
+                    patch.object(suite, "_tensor_dtypes", return_value=[("layer.q_proj.weight", dtype)]), \
                     patch.object(suite.importlib.metadata, "version", return_value="0.36.0"), \
                     patch.object(suite, "run_case", side_effect=launch) as run, patch("builtins.print"):
                 code = kv.main(["--arch", arch, "--device", "7", "--model-root", tmp, "--out", str(out)])

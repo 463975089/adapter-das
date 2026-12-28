@@ -513,6 +513,38 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         with self.assertRaises(suite.SuiteError):
             suite.expert_weight_format({"quantization_config": compressed}, {"packed:I32"})
 
+    def test_dense_bf16_requires_real_projection_headers_without_expert_fallback(self):
+        from ci import vllm_kv_report as kv
+
+        dense = [("model.layers.0.self_attn.q_proj.weight", "BF16"),
+                 ("model.layers.0.mlp.down_proj.weight", "BF16"),
+                 ("model.norm.weight", "BF16"), ("model.rotary_emb.inv_freq", "F32")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite.write_json(root / "config.json", {"torch_dtype": "bfloat16"})
+            with patch.object(suite, "_tensor_dtypes", side_effect=lambda _: iter(dense)) as read:
+                self.assertFalse(suite.has_fp8_weights(root, expected="bf16"))
+                read.assert_called_once_with(root)
+                self.assertEqual(kv._bf16_weights(root), 3)
+            for extra, headers in (
+                ({}, []), ({}, dense[2:]),
+                ({"num_experts": 8}, dense),
+                ({"text_config": {"n_routed_experts": 8}}, dense),
+                ({"text_config": {"quantization_config": {"quant_method": "awq"}}}, dense),
+                ({}, dense + [("linear.weight", "I8")]),
+                ({}, dense + [("linear.weight_packed", "I32")]),
+                ({}, dense + [("linear.qweight", "I32")]),
+                ({}, dense + [("linear.weight_scale", "BF16")]),
+                ({}, dense + [("other", "F8_E4M3")]),
+            ):
+                suite.write_json(root / "config.json", dict(extra, torch_dtype="bfloat16"))
+                with self.subTest(config=extra, headers=headers), \
+                        patch.object(suite, "_tensor_dtypes", side_effect=lambda _: iter(headers)):
+                    with self.assertRaises(suite.SuiteError):
+                        suite.has_fp8_weights(root, expected="bf16")
+                    with self.assertRaises(suite.SuiteError):
+                        kv._bf16_weights(root)
+
     def test_w8a8_requires_channel_int8_with_matching_scales_before_launch(self):
         weights = dict(type="int", num_bits=8, strategy="channel", dynamic=False, symmetric=True)
         inputs = dict(type="int", num_bits=8, strategy="token", dynamic=True, symmetric=True)

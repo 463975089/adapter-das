@@ -1158,6 +1158,31 @@ def _check_w8a8(config, tensors):
         raise SuiteError("expected w8a8 I8 Linear weights paired with BF16 weight_scale tensors")
 
 
+def dense_bf16_weight_count(config, tensors):
+    """Validate dense projections independently of the compute and KV dtypes."""
+    sections = (config, config.get("text_config") or {})
+    if any(section.get("quantization_config") for section in sections):
+        raise SuiteError("expected unquantized weights")
+    if any(section.get(key) for section in sections
+           for key in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")):
+        raise SuiteError("missing expert weights in declared MoE checkpoint")
+    count = 0
+    projection = False
+    for name, dtype in tensors:
+        if (dtype.startswith("F8") or ".experts." in name
+                or name.endswith((".weight_packed", ".qweight", ".qzeros", ".weight_scale"))):
+            raise SuiteError(f"unexpected dense BF16 tensor: {name}")
+        if name.endswith(".weight"):
+            if dtype != "BF16":
+                raise SuiteError(f"expected BF16 weights, found {dtype}")
+            count += 1
+            projection |= name.endswith(("_proj.weight", ".query_key_value.weight",
+                                         ".dense_h_to_4h.weight", ".dense_4h_to_h.weight"))
+    if not projection:
+        raise SuiteError("no dense BF16 projection weights found")
+    return count
+
+
 def has_fp8_weights(path, *, expected=None):
     """Use both the quantization declaration and the actual stored dtypes."""
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
@@ -1168,10 +1193,17 @@ def has_fp8_weights(path, *, expected=None):
     if expected is None:
         return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
     seen = set()
-    for name, dtype in _tensor_dtypes(path):
+    tensors = _tensor_dtypes(path)
+    if expected == "bf16":
+        # Keep only header metadata, so each shard is opened once.
+        tensors = list(tensors)
+    for name, dtype in tensors:
         fp8 |= dtype.startswith("F8")
         if ".experts." in name and name.endswith((".weight", ".weight_packed", ".down_proj", ".gate_up_proj")):
             seen.add("packed:" + dtype if name.endswith(".weight_packed") else dtype)
+    if expected == "bf16" and not seen and not fp8:
+        dense_bf16_weight_count(config, tensors)
+        return False
     actual = expert_weight_format(config, seen)
     if actual != expected or fp8 != (expected == "fp8"):
         raise SuiteError(f"expected {expected} weights, found {actual}, FP8 present={fp8}")

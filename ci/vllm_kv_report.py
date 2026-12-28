@@ -19,19 +19,7 @@ def _bf16_weights(path):
     # The dense checkpoint has no expert tensors. A BF16 compute dtype alone
     # would also admit W8A8, W4A8 and FP8 checkpoints.
     config = json.loads((path / "config.json").read_text(encoding="utf-8"))
-    if any(section.get("quantization_config") for section in (config, config.get("text_config") or {})):
-        raise ValueError("expected unquantized weights")
-    count = 0
-    for name, dtype in suite._tensor_dtypes(path):
-        if name.endswith(".weight_packed") or dtype.startswith("F8"):
-            raise ValueError("packed or FP8 tensors in BF16 checkpoint")
-        if name.endswith(".weight"):
-            if dtype != "BF16":
-                raise ValueError(f"expected BF16 weights, found {dtype}")
-            count += 1
-    if not count:
-        raise ValueError("no BF16 weights found")
-    return count
+    return suite.dense_bf16_weight_count(config, suite._tensor_dtypes(path))
 
 
 def _verify_pair(root, arch, device, kv):
