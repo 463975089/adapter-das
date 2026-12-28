@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb89c8446e 100644
+index d887addec840bdf535352a7b3730bdee53389ab7..b6b25b3a1d3a0a3ae8b8ea736a87511e27b2bbd2 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -114,6 +114,29 @@ endif()
+@@ -114,6 +114,28 @@ endif()
  #
  find_package(Torch REQUIRED)
 
@@ -21,7 +21,6 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
 +    endif()
 +  endif()
 +  set(HIP_SUPPORTED_ARCHS "gfx928;gfx92a;gfx936;gfx938;gfx946")
-+  add_compile_definitions(DCU_ASM)
 +  get_target_property(DTK_HIP_OPTIONS torch_hip INTERFACE_COMPILE_OPTIONS)
 +  if(DTK_HIP_OPTIONS)
 +    list(REMOVE_ITEM DTK_HIP_OPTIONS "-std=c++17")
@@ -32,7 +31,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
  # Supported NVIDIA architectures.
  # This check must happen after find_package(Torch) because that's when CMAKE_CUDA_COMPILER_VERSION gets defined
  if(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
-@@ -257,6 +280,12 @@ endif()
+@@ -257,6 +279,12 @@ endif()
  # The final set of arches is stored in `VLLM_GPU_FLAGS`.
  #
  get_torch_gpu_compiler_flags(VLLM_GPU_FLAGS ${VLLM_GPU_LANG})
@@ -45,7 +44,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
 
  #
  # Set nvcc parallelism.
-@@ -415,7 +444,15 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
+@@ -415,7 +443,15 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
      endif()
    endforeach()
 
@@ -62,7 +61,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
      message(STATUS "Enabling C extension.")
      define_extension_target(
        _C
-@@ -470,7 +507,9 @@ endif() # _C HIP endif
+@@ -470,7 +506,9 @@ endif() # _C HIP endif
  # TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
  # object libraries linked into them (currently 2.11). Objects linked into one
  # library must be built against the same version.
@@ -73,7 +72,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
 
  if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
    #
-@@ -1110,7 +1149,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+@@ -1110,7 +1148,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
    # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
    # which is currently set to 2.11.
    target_compile_definitions(_C_stable_libtorch PRIVATE
@@ -82,7 +81,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
 
    # Needed to use cuda/hip APIs from C-shim
    if(VLLM_GPU_LANG STREQUAL "CUDA")
-@@ -1295,7 +1334,7 @@ define_extension_target(
+@@ -1295,7 +1333,7 @@ define_extension_target(
  # _moe_C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
  # which is currently set to 2.11.
  target_compile_definitions(_moe_C_stable_libtorch PRIVATE
@@ -91,7 +90,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
 
  # Needed to use cuda/hip APIs from C-shim
  if(VLLM_GPU_LANG STREQUAL "CUDA")
-@@ -1424,7 +1463,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
+@@ -1424,7 +1462,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
      # The skinny GEMMs only use the stable ABI and are linked into
      # _C_stable_libtorch, so they build against its TORCH_TARGET_VERSION.
      target_compile_definitions(_rocm_C_skinny PRIVATE
@@ -100,7 +99,7 @@ index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb
      target_link_libraries(_rocm_C_skinny PRIVATE torch)
      target_link_libraries(_C_stable_libtorch PRIVATE _rocm_C_skinny)
    else()
-@@ -1500,7 +1539,8 @@ if (VLLM_GPU_LANG STREQUAL "HIP")
+@@ -1500,7 +1538,8 @@ if (VLLM_GPU_LANG STREQUAL "HIP")
  endif()
 
  # For CUDA and HIP builds also build the triton_kernels external package.

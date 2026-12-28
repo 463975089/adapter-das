@@ -7,6 +7,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+海光加速卡统一称为 HCU。新增标识符、代码注释、测试、文档、日志、提交和 MR
+使用 HCU 命名。移植时先检查旧宏和接口的实际使用处，删除无效定义。确需
+保留的外部 ABI 名称须说明来源并按仓库合规流程复核，不改写外部 ABI。
+
 Adapter 和 Plugin 后续开发都从各自最新的 `upstream/main` 建分支，经个人
 fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目标版本。
 主线 vLLM 版本从 `ci/line_card.json` 的 `targets.vllm.version` 读取。
