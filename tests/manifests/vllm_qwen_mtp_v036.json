@@ -6,6 +6,7 @@
     "expected_dtype": "bfloat16",
     "max_model_len": 16384,
     "max_num_seqs": 64,
+    "verify_prefix_cache": true,
     "reasoning_parser": "qwen3",
     "chat_max_tokens": 8192,
     "model_sampling": true,

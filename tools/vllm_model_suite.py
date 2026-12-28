@@ -1039,7 +1039,7 @@ def exercise_tools(config, path, port, name):
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs")
+             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "prefix-cache")
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
@@ -1445,6 +1445,12 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 result["tools"] = evidence
                 if all(evidence[key]["tool_ok"] is True for key in ("normal", "stream")):
                     result["gates"]["tools"] = "PASS"
+            if case.get("verify_prefix_cache"):
+                from tools import vllm_prefix_probe
+
+                result["gates"]["prefix-cache"] = "FAIL"
+                result["prefix_cache"] = vllm_prefix_probe.run(name, port)
+                result["gates"]["prefix-cache"] = result["prefix_cache"]["verdict"]
             if observe:
                 from tools import vllm_observation
 
@@ -1553,7 +1559,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint",
+                     "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint", "verify_prefix_cache",
                      "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")

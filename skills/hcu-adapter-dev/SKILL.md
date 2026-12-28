@@ -30,6 +30,12 @@ Qwen4、Qwen3.8 的本轮容量对照要求 `--max-num-seqs 64` 或更大。
 ETP 分片分别证明卸载、同机 DP 共享和跨 DP 分片。KV 卸载优先验证
 Mooncake Store 的写入和回读。图文、思考、流式和非流式工具调用分别留证。
 
+常规组保留上游 Prefix Cache 默认值。用独占服务执行
+`python -m tools.vllm_prefix_probe --model "$MODEL"`，对同一引擎依次发冷请求、
+原样重放和独立盐值的冷请求。两次冷请求命中须为零，热请求须有正增量，
+三次输出 token ID 完全一致。按引擎核对查询量，拒绝指标缺失或被其他请求污染。
+该项通过只证明相同输入复用，块内分叉还须另测不同后缀和分叉位置。
+
 先在独立环境[复现 CPU 作业](../../docs/frameworks/vllm-ci-gates.md#在本地复现-cpu-作业)。
 检查 Node.js 和测试子进程实际导入的 Adapter 路径。保留 LightOp INT8 模拟测试的
 CPU 分类。安装包验证另用服务环境，分别记录源码和 wheel 的结果。
