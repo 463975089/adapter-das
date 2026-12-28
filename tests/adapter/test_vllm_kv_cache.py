@@ -71,23 +71,22 @@ assert r.localize_kv_cache_config(None, cache) is cache
                    capture_output=True, text=True, timeout=30)
 
 
-@pytest.mark.parametrize("arch,version,explicit,live,enabled,should_set", [
-    ("gfx938", "26.10", "", False, True, True),
-    ("gfx938", "26.10", "expandable_segments:True", False, True, False),
-    ("gfx938", "26.10", "expandable_segments:False", False, True, False),
-    ("gfx936", "26.10", "", False, True, True),
-    ("gfx936", "26.10", "expandable_segments:True", False, True, False),
-    ("gfx936", "26.10", "", False, False, False),
-    ("gfx936", "26.11", "", False, True, False),
-    ("gfx928", "26.10", "", False, True, False),
-    ("gfx938", "26.11", "", False, True, False),
-    ("gfx938", "26.10", "", True, True, False),
-    ("gfx938", "26.10", "", None, True, False),
-    ("gfx938", "26.10", "", False, False, False),
+@pytest.mark.parametrize("arch,explicit,live,enabled,master,should_set", [
+    ("gfx938", "", False, True, "1", True),
+    ("gfx938", "expandable_segments:True", False, True, "1", False),
+    ("gfx938", "expandable_segments:False", False, True, "1", False),
+    ("gfx936", "", False, True, "1", True),
+    ("gfx936", "expandable_segments:True", False, True, "1", False),
+    ("gfx936", "", False, False, "1", False),
+    ("gfx928", "", False, True, "1", False),
+    ("gfx938", "", True, True, "1", False),
+    ("gfx938", "", None, True, "1", False),
+    ("gfx938", "", False, False, "1", False),
+    ("gfx938", "", False, True, "0", False),
+    ("gfx936", "", False, True, "0", False),
 ])
-def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, enabled, should_set):
-    from pathlib import Path
-
+def test_extensible_allocator_guard(monkeypatch, arch, explicit, live, enabled, master, should_set):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     keys = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
     for key in keys:
         monkeypatch.delenv(key, raising=False)
@@ -103,7 +102,6 @@ def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, 
     props = SimpleNamespace(gcnArchName=arch + ":sramecc+")
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
         cuda=SimpleNamespace(get_device_properties=lambda device: props)))
-    monkeypatch.setattr(Path, "read_text", lambda self: version)
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(enable_extensible_kv_cache=enabled), device=0)
     registry.configure_extensible_allocator(worker)
@@ -112,116 +110,60 @@ def test_extensible_allocator_guard(monkeypatch, arch, version, explicit, live, 
     assert all(key not in os.environ for key in keys[:-1])
 
 
-@pytest.mark.parametrize("driver,arch,enabled,util,size,expected", [
-    ("6.4.3-V2.1.2", "gfx938", True, None, None, 0.95),
-    ("6.4.2-V2.1.0", "gfx938", True, None, None, None),
-    ("6.4.3-V2.1.2", "gfx936", True, None, None, None),
-    ("6.4.3-V2.1.2", "gfx938", False, None, None, None),
-    ("6.4.3-V2.1.2", "gfx938", True, 0.85, None, 0.85),
-    ("6.4.3-V2.1.2", "gfx938", True, 0.95, None, 0.95),
-    ("6.4.3-V2.1.2", "gfx938", True, None, 8192, None),
+@pytest.mark.parametrize("arch,enabled,master,util,size,free,requested,apply", [
+    ("gfx938", True, "1", None, None, 100, 100, True),
+    ("gfx938", True, "1", None, None, 100, 90, False),
+    ("gfx938", True, "1", None, None, 0, 100, False),
+    ("gfx938", True, "1", None, None, 101, 100, False),
+    ("gfx938", True, "0", None, None, 80, 100, False),
+    ("gfx936", True, "1", None, None, 80, 100, False),
+    ("gfx938", False, "1", None, None, 80, 100, False),
+    ("gfx938", True, "1", 0.85, None, 80, 100, False),
+    ("gfx938", True, "1", 0.98, None, 80, 100, False),
+    ("gfx938", True, "1", None, 8192, 80, 100, False),
 ])
-def test_driver_specific_headroom(monkeypatch, driver, arch, enabled, util, size, expected):
-    from pathlib import Path
+def test_auto_headroom(monkeypatch, arch, enabled, master, util, size, free, requested, apply):
     from hcu_adapter.bridges import vllm as bridge
 
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
     cache = SimpleNamespace(enable_extensible_kv_cache=enabled, gpu_memory_utilization=util,
                             kv_cache_memory_bytes=size)
-    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
-    monkeypatch.setattr(Path, "read_text", lambda _: driver + "\n")
     worker = SimpleNamespace(
         cache_config=cache, init_snapshot=SimpleNamespace(total_memory=100),
-        init_free_memory=100, _external_weight_charges=SimpleNamespace(current_bytes=0),
-        _resolve_requested_memory=lambda: 95, requested_memory=100,
+        init_free_memory=free, _external_weight_charges=SimpleNamespace(current_bytes=0),
+        _resolve_requested_memory=lambda: 95, requested_memory=requested,
     )
     registry.configure_vmm_budget(worker)
-    assert cache.gpu_memory_utilization == expected
-    assert worker.requested_memory == (95 if util is None and expected == 0.95 else 100)
+    registry.configure_vmm_budget(worker)
+    assert cache.gpu_memory_utilization == (0.95 if apply else util)
+    assert worker.requested_memory == (95 if apply else requested)
 
 
-@pytest.mark.parametrize("free,external", [(89, 0), (69, 20), (40, 43)])
-def test_vmm_reserves_physical_memory_after_communication(monkeypatch, free, external):
+@pytest.mark.parametrize("tp,ep,layers", [
+    (1, False, ["linear_attention", "indexed_attention"]),
+    (2, True, ["linear_attention", "full_attention"]),
+    (2, False, ["full_attention"]),
+    (4, True, None),
+])
+@pytest.mark.parametrize("total,free,external", [(96, 89, 0), (96, 69, 20), (96, 40, 43), (144, 120, 8)])
+def test_vmm_reserves_physical_memory_after_communication(monkeypatch, tp, ep, layers, total, free, external):
     import math
-    from pathlib import Path
     from hcu_adapter.bridges import vllm as bridge
 
     gib = 1 << 30
-    monkeypatch.setattr(Path, "read_text", lambda _: "6.4.3-V2.1.2")
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture="gfx938"))
     cache = SimpleNamespace(enable_extensible_kv_cache=True, gpu_memory_utilization=None,
                             kv_cache_memory_bytes=None)
     worker = SimpleNamespace(
-        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=96 * gib),
+        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=total * gib),
         init_free_memory=free * gib, _external_weight_charges=SimpleNamespace(current_bytes=external * gib),
-        _resolve_requested_memory=lambda: math.ceil(96 * gib * cache.gpu_memory_utilization) - external * gib,
-        requested_memory=(96 - external) * gib,
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp, enable_expert_parallel=ep),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(layer_types=layers)),
+        _resolve_requested_memory=lambda: math.ceil(total * gib * cache.gpu_memory_utilization) - external * gib,
+        requested_memory=(total - external) * gib,
     )
     registry.configure_vmm_budget(worker)
     assert abs(worker.requested_memory - free * gib * 0.95) <= 1
     assert cache.gpu_memory_utilization <= 0.95
-
-
-@pytest.mark.parametrize("arch,driver,tp,layers,util,size,enabled,apply", [
-    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention", "indexed_attention"], None, None, True, True),
-    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention", "full_attention"], None, None, True, True),
-    ("gfx938", "6.4.2-V2.1.0", 2, ["linear_attention"], None, None, True, False),
-    ("gfx938", "6.4.2-V2.1.0", 1, ["full_attention"], None, None, True, False),
-    ("gfx938", "6.4.2-V2.1.0", 1, None, None, None, True, False),
-    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention"], 0.98, None, True, False),
-    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention"], None, 8192, True, False),
-    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention"], None, None, False, False),
-    ("gfx936", "6.4.2-V2.1.0", 1, ["linear_attention"], None, None, True, False),
-    ("gfx938", "other", 1, ["linear_attention"], None, None, True, False),
-])
-def test_unsharded_linear_prefill_budget(monkeypatch, arch, driver, tp, layers, util, size, enabled, apply):
-    from pathlib import Path
-    from hcu_adapter.bridges import vllm as bridge
-
-    monkeypatch.setattr(Path, "read_text", lambda _: driver)
-    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
-    cache = SimpleNamespace(enable_extensible_kv_cache=enabled, gpu_memory_utilization=util,
-                            kv_cache_memory_bytes=size)
-    worker = SimpleNamespace(
-        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=144),
-        init_free_memory=120, _external_weight_charges=SimpleNamespace(current_bytes=8),
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(layer_types=layers)),
-        _resolve_requested_memory=lambda: 144 * cache.gpu_memory_utilization - 8, requested_memory=136,
-    )
-    registry.configure_vmm_budget(worker)
-    assert worker.requested_memory == pytest.approx(114 if apply else 136)
-    assert cache.gpu_memory_utilization == (pytest.approx(122 / 144) if apply else util)
-
-
-@pytest.mark.parametrize("tp,ep,layers,master,util,size,apply", [
-    (2, True, ["linear_attention", "indexed_attention"], "1", None, None, True),
-    (2, True, ["linear_attention", "full_attention"], None, None, None, True),
-    (2, True, ["linear_attention"], "0", None, None, False),
-    (2, False, ["linear_attention"], None, None, None, False),
-    (4, True, ["linear_attention"], None, None, None, False),
-    (2, True, ["full_attention"], None, None, None, False),
-    (2, True, ["linear_attention"], None, 0.88, None, False),
-    (2, True, ["linear_attention"], None, None, 8192, False),
-])
-def test_tp_ep_linear_prefill_budget(monkeypatch, tp, ep, layers, master, util, size, apply):
-    from pathlib import Path
-    from hcu_adapter.bridges import vllm as bridge
-
-    if master is None:
-        monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
-    monkeypatch.setattr(Path, "read_text", lambda _: "6.4.2-V2.1.0")
-    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture="gfx938"))
-    cache = SimpleNamespace(enable_extensible_kv_cache=True, gpu_memory_utilization=util,
-                            kv_cache_memory_bytes=size)
-    worker = SimpleNamespace(
-        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=96),
-        init_free_memory=89, _external_weight_charges=SimpleNamespace(current_bytes=0),
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp, enable_expert_parallel=ep),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(layer_types=layers)),
-        _resolve_requested_memory=lambda: 96 * cache.gpu_memory_utilization, requested_memory=96,
-    )
-    registry.configure_vmm_budget(worker)
-    assert worker.requested_memory == pytest.approx(89 * 0.95 if apply else 96)
-    assert cache.gpu_memory_utilization == (pytest.approx(89 * 0.95 / 96) if apply else util)
