@@ -213,10 +213,12 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
     monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx938"))
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
     assert indexer.matches(cfg)
+    parallel.prefill_context_parallel_size = 8
+    assert indexer.matches(cfg)
     for obj, key, value in (
         (text, "index_topk", 1024), (text, "index_head_dim", 64),
         (text, "index_n_heads", 16), (model, "quantization", "fp8"),
-        (parallel, "prefill_context_parallel_size", 8),
+
         (parallel, "decode_context_parallel_size", 2),
         (text if family == "glm_moe_dsa" else target.hf_config, "model_type", "deepseek_v32"),
     ):
@@ -225,3 +227,11 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
             assert not indexer.matches(cfg)
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
     assert not indexer.matches(cfg)
+
+
+@pytest.mark.parametrize("shard", [False, True])
+def test_glm_indexer_uses_core_pcp_gather_only_for_pcp(shard):
+    from hcu_adapter.features.dsa.glm_sparse_indexer import _pcp_options
+
+    assert _pcp_options(False, shard) == {}
+    assert _pcp_options(True, shard) == dict(use_pcp=True, pcp_shard_decode_requests=shard)

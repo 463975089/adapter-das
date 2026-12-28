@@ -11,6 +11,13 @@ logger = logging.getLogger("hcu.adapter")
 _registered = None
 
 
+def _pcp_options(use_pcp, shard_decode):
+    # Keep the old Core call shape when no context gather is needed.
+    if not use_pcp:
+        return {}
+    return dict(use_pcp=True, pcp_shard_decode_requests=shard_decode)
+
+
 def _register(dispatch_key):
     global _registered
     if _registered is not None:
@@ -91,6 +98,7 @@ def _register(dispatch_key):
         hidden: torch.Tensor, prefix: LayerNameType, cache: torch.Tensor,
         q: torch.Tensor, k: torch.Tensor | None, weights: torch.Tensor,
         output: torch.Tensor, max_len: int, max_total: int, skip_insert: bool,
+        use_pcp: bool, shard_decode: bool,
     ) -> None:
         metadata_map = get_forward_context().attn_metadata
         if isinstance(metadata_map, dict):
@@ -107,13 +115,14 @@ def _register(dispatch_key):
         native(
             hidden, prefix, cache, q, None if k is None else k.contiguous(), weights,
             128, "ue8m0", 2048, 128, max_len, max_total, output,
-            skip_k_cache_insert=skip_insert,
+            skip_k_cache_insert=skip_insert, **_pcp_options(use_pcp, shard_decode),
         )
 
-    def fake(hidden, prefix, cache, q, k, weights, output, max_len, max_total, skip_insert):
+    def fake(hidden, prefix, cache, q, k, weights, output, max_len, max_total,
+             skip_insert, use_pcp, shard_decode):
         core.rocm_aiter_sparse_attn_indexer_fake(
             hidden, prefix, cache, q, k, weights, 128, "ue8m0", 2048, 128,
-            max_len, max_total, output, skip_k_cache_insert=skip_insert,
+            max_len, max_total, output, skip_k_cache_insert=skip_insert, **_pcp_options(use_pcp, shard_decode),
         )
 
     def forward(layer, hidden_states, q_quant, k, weights):
@@ -130,6 +139,7 @@ def _register(dispatch_key):
             hidden_states, _encode_layer_name(layer.k_cache.prefix),
             layer.k_cache.kv_cache, q_quant, k, weights, layer.topk_indices_buffer,
             layer.max_model_len, layer.max_total_seq_len, layer.skip_k_cache_insert,
+            layer.use_pcp, bool(getattr(layer, "pcp_shard_decode_requests", False)),
         )
         return layer.topk_indices_buffer
 
@@ -157,7 +167,6 @@ def matches(config):
             family = getattr(getattr(target, "hf_config", None), "model_type", None)
         if (family != "glm_moe_dsa"
                 or getattr(model, "quantization", None) != "hcu_channel_w4a8"
-                or config.parallel_config.prefill_context_parallel_size != 1
                 or config.parallel_config.decode_context_parallel_size != 1):
             return False
     if (getattr(text, "index_n_heads", None), getattr(text, "index_head_dim", None),
@@ -180,9 +189,16 @@ def prepare(layer, config):
         layer.compress_ratio != 1 or layer.topk_tokens != 2048 or layer.head_dim != 128
         or layer.use_fp4_cache or layer.quant_block_size != 128 or layer.scale_fmt != "ue8m0"
         or layer.candidate_blocks is not None or layer.candidate_block_size
-        or layer.candidate_write or layer.dcp_world_size != 1 or layer.use_pcp
+        or layer.candidate_write or layer.dcp_world_size != 1
+        or (layer.use_pcp and (layer.skip_k_cache_insert
+            or config.model_config.quantization != "hcu_channel_w4a8"))
     ):
-        raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no PCP and no candidate blocks or writes")
+        raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no candidate blocks or writes and Core K insertion for packed PCP")
+    if layer.use_pcp:
+        from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+        params = inspect.signature(core.rocm_aiter_sparse_attn_indexer).parameters
+        if not {"use_pcp", "pcp_shard_decode_requests"} <= params.keys():
+            raise ValueError("GLM DSA PCP requires the Core parallel indexer ABI")
     add_indexer_split(config.compilation_config)
     _register(current_platform.dispatch_key)
 

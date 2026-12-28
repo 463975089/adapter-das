@@ -20,6 +20,10 @@ fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目�
 gfx938 和 gfx946 都要检查缺少模块及元数据时的插件路径。普通安装保留配套包。
 分别记录隔离测试、已装包测试和真机结果。专用算子的形状与硬件限制单独验证。
 GLM-5.3 的 TP8、TP8+MTP3 和 DP8+EP8 低延时 MTP3 分开测试，分别记录命令及证据。
+PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动时增加 `--cudagraph-metrics`，
+使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp` 分别验证，
+核对实际通信后端和每个引擎的起草计数。PCP 仅在 Core 日志明确降级时单列 PIECEWISE，
+不得把它标成 FULL 通过。复核时保留原服务日志、前后指标与 checkpoint.json。
 
 以目标版本的 `vllm serve --help=all`、配置解析代码和实际生效值为准。先跑
 默认组。MR 同时提供可复制的最短服务命令和单独的测试参数。移除冗余变量、
