@@ -132,6 +132,12 @@ FLASH_ATTN 和 TRITON_ATTN。TRITON_ATTN、后端留空和 MLA 应保留上游�
 打包 W4A8 的 DeepGEMM 验证保留 `--moe-backend deep_gemm`，不能从通信
 参数推断走了 AITER。把 DeepEP 专项和 Mooncake P 高吞吐、D 低延时单独记录。
 
+单机 IFB 在专用空闲服务上执行 `python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8`。
+按部署实际 DP 数调整参数。用同一 rank 的长请求流和短请求检查重叠，短请求答对后
+长流必须仍有有效输出。两次指标采集须覆盖全部引擎，只有目标 rank 增加一次 stop
+和一次 length。其他流量、计数器重置或串行完成均需排查。单独核验图回放和专家布局，
+请求重叠不证明 HT、LL 选择，也不能代替 PD 分离测试。
+
 要单独判断 RoPE 的影响，保留相同的 RMS 设置，把第二项替换为
 `--compilation-config '{"custom_ops":["+silu_and_mul","+rotary_embedding"]}'`。
 在同一卡型和同一权重上对照只开 SiLU 的结果。记录首个分歧 token 和两侧
@@ -571,6 +577,8 @@ GLM-5.4 用 glm47 解析推理和工具，先检查权重中的模板是否默�
 仅纯文本对照组使用 `--language-model-only`，单独记录其精度和显存。
 在服务所在机器运行 `python -m tools.vllm_image_probe --model "$MODEL"`，
 核对相同问题换三张纯色图后均能答对。单独记录 Rust 预处理和引擎回答。
+升级处理器时加 `--sizes 224 448`，两组图片使用相同提示词，逐组检查三色回答。
+保留每组的 prompt token 数以定位缩放差异，单一分辨率通过不能替代另一组。
 仅预处理 HTTP 200、文本评测或图文请求返回空答案均不能视为视觉通过。
 Step-5 使用 step5 解析两者，检查生成提示是否带思考起始标记。两者的工具探针和
 EvalScope 编程评测按官方采样核对 temperature 1、top_p 0.95。Step-5 用 top_k 0。
