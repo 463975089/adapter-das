@@ -18,6 +18,7 @@ def startup(**args):
     ("tp", "tensor_parallel_size", None, None, 1),
     ("pcp", "prefill_context_parallel_size", "deepep_high_throughput", "DeepEPHT", 1),
     ("dp", "data_parallel_size", "deepep_low_latency", "DeepEPLL", 8),
+    ("ifb", "data_parallel_size", "allgather_reducescatter", "AgRs", 8),
 ])
 def test_independent_layouts(layout, axis, backend, manager, engines):
     kw = {axis: 8}
@@ -37,6 +38,32 @@ def test_independent_layouts(layout, axis, backend, manager, engines):
             probe.check_layout(startup(**{**kw, **extra}) + line, "m", layout, 8, 3)
     with pytest.raises(ValueError, match="one vLLM"):
         probe.check_layout(log + log, "m", layout, 8, 3)
+
+
+@pytest.mark.parametrize("backend", [None, "auto", "allgather_reducescatter"])
+def test_ifb_requires_resolved_manager_independent_of_moe(backend):
+    options = dict(data_parallel_size=4, enable_expert_parallel=True)
+    if backend is not None:
+        options["all2all_backend"] = backend
+    agrs = "Using AgRsAll2AllManager all2all manager.\n"
+    ll = "Using DeepEPLLAll2AllManager all2all manager.\n"
+    for moe in ("auto", "deep_gemm"):
+        log = startup(**options, moe_backend=moe)
+        assert probe.check_layout(log + agrs * 2, "m", "ifb", 4, 3) == 4
+        for wrong in ("", ll, agrs + ll):
+            with pytest.raises(ValueError, match="manager"):
+                probe.check_layout(log + wrong, "m", "ifb", 4, 3)
+        with pytest.raises(ValueError, match="manager"):
+            probe.check_layout(log + agrs, "m", "dp", 4, 3)
+        with pytest.raises(ValueError, match="manager"):
+            probe.resolve_graph_mode(log + agrs, log + agrs + ll, "ifb", 4)
+
+
+@pytest.mark.parametrize("backend", ["deepep_low_latency", "deepep_auto", "deepep_high_throughput"])
+def test_ifb_rejects_explicit_deepep_even_with_agrs_log(backend):
+    log = startup(data_parallel_size=8, enable_expert_parallel=True, all2all_backend=backend)
+    with pytest.raises(ValueError, match="manager"):
+        probe.check_layout(log + "Using AgRsAll2AllManager all2all manager.\n", "m", "ifb", 8, 3)
 
 
 def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):

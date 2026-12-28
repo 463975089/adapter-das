@@ -26,9 +26,13 @@ L1 用只安装 Core 和 Adapter 的环境复测 `test_vllm_bridge.py`。确认�
 两组结果分列。不得为通过 vLLM 的 L1 临时安装配套包。
 GLM-5.3 的 TP8、TP8+MTP3 和 DP8+EP8 低延时 MTP3 分开测试，分别记录命令及证据。
 PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动时增加 `--cudagraph-metrics`，
-使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp` 分别验证，
+使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp|ifb` 分别验证，
 核对实际通信后端和每个引擎的起草计数。PCP 仅在 Core 日志明确降级时单列 PIECEWISE，
-不得把它标成 FULL 通过。复核时保留原服务日志、前后指标、`checkpoint.json`
+不得把它标成 FULL 通过。单机 DP+EP 的 IFB 基准使用 `--layout ifb`，
+EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅在日志确认
+`AgRsAll2AllManager` 时认定为 allgather_reducescatter。单独核对 MoE 后端。
+不得用 IFB 结果替代 DeepEP 低延时或 PD 分离测试。
+复核时保留原服务日志、前后指标、`checkpoint.json`
 和 `answers.json`。原始运行和 `--replay` 都要核对全部预热和正式请求的序号、
 结束原因、输出长度和摘要。出现错误答案时收齐其他请求与结束指标，仍须判失败。
 同一服务可以连续测多轮。每轮使用新目录，核对起始与结束日志的长度和摘要。

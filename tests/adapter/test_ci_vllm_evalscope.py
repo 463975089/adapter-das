@@ -1159,6 +1159,7 @@ def _frontend_logs(frontend):
     ("tp", None), ("dp", None), ("pcp", None), ("pcp", "no_warning"),
     ("pcp", "late_warning"), ("pcp", "other_pid"), ("pcp", "no_manager"),
     ("dp", "missing_engine"), ("tp", "restart"), ("tp", "missing_chat"),
+    ("ifb", None), ("ifb", "missing_engine"), ("ifb", "no_manager"),
 ])
 def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     from tools import vllm_evalscope as single
@@ -1171,6 +1172,10 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
                    speculative_config=dict(method="mtp", num_speculative_tokens=3))
     if layout == "tp":
         options.update(tensor_parallel_size=8)
+    elif layout == "ifb":
+        options.update(data_parallel_size=8, enable_expert_parallel=True)
+        if fault != "no_manager":
+            start += "Using AgRsAll2AllManager all2all manager.\n"
     else:
         pcp = layout == "pcp"
         options.update(enable_expert_parallel=True, prefill_context_parallel_size=8 if pcp else 1,
@@ -1193,7 +1198,7 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     Path("start").write_text(start)
     Path("end").write_text(start + access * (31 if fault == "missing_chat" else 32)
                            + graph + (entry if fault == "restart" else ""))
-    engines = 8 if layout == "dp" else 1
+    engines = 8 if layout in ("dp", "ifb") else 1
     ranks = range(engines - int(fault == "missing_engine"))
     Path("before").write_text("".join(samples.positions(i, 1, (0, 0, 0)) for i in ranks))
     Path("after").write_text("".join(samples.positions(i, 5) for i in ranks))

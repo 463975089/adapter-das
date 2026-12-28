@@ -9,8 +9,10 @@ from pathlib import Path
 
 if __package__:
     from tools.vllm_output_diagnostics import repeated_tail
+    from tools.vllm_parallel_profile import PROFILES, check_layout, resolve_graph_mode
 else:
     from vllm_output_diagnostics import repeated_tail
+    from vllm_parallel_profile import PROFILES, check_layout, resolve_graph_mode
 
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
@@ -449,7 +451,7 @@ def parse_args(argv=None):
                              "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
-    parser.add_argument("--mtp-layout", choices=("tp", "pcp", "dp"),
+    parser.add_argument("--mtp-layout", choices=PROFILES,
                         help="Verify the single-node Python MTP layout and derive graph "
                              "coverage from the same service's Core startup records")
     parser.add_argument("--parallel-size", type=int, help="Expected size of the MTP layout axis")
@@ -513,8 +515,6 @@ def validate(args):
         before, after = (path.read_text(encoding="utf-8", errors="replace")
                          for path in args.graph_logs)
     if args.mtp_layout:
-        from tools.vllm_parallel_profile import check_layout, resolve_graph_mode
-
         engines = check_layout(before, args.model, args.mtp_layout, args.parallel_size,
                                args.draft_width)
         if args.expected_decode_engines not in (None, engines):

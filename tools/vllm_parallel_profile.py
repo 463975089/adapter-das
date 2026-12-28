@@ -11,7 +11,9 @@ PROFILES = {
     "tp": ("tensor_parallel_size", None, None),
     "pcp": ("prefill_context_parallel_size", "deepep_high_throughput", "DeepEPHT"),
     "dp": ("data_parallel_size", "deepep_low_latency", "DeepEPLL"),
+    "ifb": ("data_parallel_size", "allgather_reducescatter", "AgRs"),
 }
+_MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
 
 def _startup(log, *, layerwise=False):
@@ -54,22 +56,27 @@ def _check_axes(log, args, model, layout, size, width):
     axis, backend, manager = PROFILES[layout]
     if args.get("model") != model or args.get("nnodes", 1) != 1:
         raise ValueError("unexpected model or node count")
-    axes = [entry[0] for entry in PROFILES.values()] + [
-        "pipeline_parallel_size", "decode_context_parallel_size"]
+    axes = {entry[0] for entry in PROFILES.values()}
+    axes.update(("pipeline_parallel_size", "decode_context_parallel_size"))
     if size < 2 or any(args.get(key, 1) != (size if key == axis else 1) for key in axes):
         raise ValueError("parallel sizes do not match the selected profile")
     if args.get("enable_expert_parallel", False) != bool(backend):
         raise ValueError("unexpected expert parallel setting")
-    if backend and (args.get("all2all_backend") != backend
-                    or f"Using {manager}All2AllManager all2all manager." not in log):
-        raise ValueError("missing requested DeepEP manager")
+    if backend:
+        # Core omits default options from startup. Only the IFB reference
+        # accepts auto, and it still needs the resolved communication manager.
+        requested = args.get("all2all_backend", "auto")
+        if requested != backend and not (layout == "ifb" and requested == "auto"):
+            raise ValueError(f"unexpected all2all backend for {manager} manager")
+        if set(_MANAGER.findall(log)) != {f"{manager}All2AllManager"}:
+            raise ValueError(f"missing or conflicting {manager} manager")
     spec = args.get("speculative_config") or {}
     if (not isinstance(spec, dict) or width < 1 or spec.get("method") != "mtp"
             or spec.get("num_speculative_tokens") != width):
         raise ValueError("MTP configuration mismatch")
     if not args.get("cudagraph_metrics") or args.get("enforce_eager"):
         raise ValueError("graph dispatch metrics required")
-    return size if layout == "dp" else 1
+    return size if axis == "data_parallel_size" else 1
 
 
 def check_layerwise_startup(log, model, side, size, width, device):
@@ -102,6 +109,9 @@ def resolve_graph_mode(before, after, layout, size):
     delta = after[len(before):]
     if re.search(r"\[startup\.py:\d+\] non-default args:", delta):
         raise ValueError("unexpected server startup in parallel window")
+    manager = PROFILES[layout][2]
+    if manager and set(_MANAGER.findall(delta)) - {f"{manager}All2AllManager"}:
+        raise ValueError("conflicting all2all manager in parallel window")
     if layout == "pcp":
         if "Overriding cudagraph_mode to PIECEWISE." in delta:
             raise ValueError("late PCP graph override in parallel window")

@@ -419,11 +419,18 @@ python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
   --require-thinking --require-reasoning-content --minimum-passed 32
 ```
 
-同一入口支持 `--mtp-layout tp`、`pcp` 和 `dp`。分别检查纯 TP、EP 配合
-DeepEP 高吞吐、EP 配合 DeepEP 低延时。DP 检查每个解码引擎。指标中每个草稿位置均须
+同一入口支持 `--mtp-layout tp`、`pcp`、`dp` 和 `ifb`。四项分别检查纯 TP、
+PCP+EP 的 DeepEP 高吞吐、DP+EP 的 DeepEP 低延时和单机 DP+EP 的
+allgather_reducescatter。后两项都要检查每个解码引擎。指标中每个草稿位置均须
 有接受记录。窗口内必须恰好有 32 个成功的聊天请求。默认要求 FULL 和 PIECEWISE，
 只有同一服务在窗口开始前明确记录 Core 的 PCP 限制，才按 PIECEWISE 验收。
 此时无需再传 `--expected-graph-mode`。该检查不用于分离的 P/D 服务。
+
+单机 IFB 基准可省略 `--all2all-backend`，也可显式选择 `auto` 或
+`allgather_reducescatter`。用 `python -m tools.vllm_parallel_probe --layout ifb`
+做短请求检查时，和 EvalScope 一样，启动日志必须已有 `AgRsAll2AllManager`。
+记录缺失、出现其他通信管理器或配置 KV 传输时均不通过。MoE 计算后端单独选择，
+不能从通信后端推断是否用了 AITER 或 DeepGEMM。
 
 回到推理容器，从 Adapter 仓库运行。这里以 32 为严格门槛。正式 CI 要在运行前确定
 对应场景的门槛。报告检查遇到截断、缺题、计分不一致或思考证据不足时返回非零。
