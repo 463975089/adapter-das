@@ -122,10 +122,14 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
     return result, outputs[2]
 
 
-def sweep(fetch, generate, tokens, unit):
-    """Hold the continuation fixed while moving the cache boundary by one unit."""
+def _check_sweep(tokens, unit):
     if not _token_ids(tokens) or type(unit) is not int or unit < 10 or len(tokens) < 6 * unit:
         raise ValueError("need six match units with space for a partial unit and eight generated tokens")
+
+
+def sweep(fetch, generate, tokens, unit):
+    """Hold the continuation fixed while moving the cache boundary by one unit."""
+    _check_sweep(tokens, unit)
     # Leave a partial unit after the boundary. Even the eight generated tokens
     # of the primer cannot fill this unit and leak into the expected hit count.
     midpoint = len(tokens) // (2 * unit) * unit
@@ -148,11 +152,44 @@ def sweep(fetch, generate, tokens, unit):
                 verdict="PASS" if passed else "FAIL")
 
 
-def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None):
+def suffix_layout(size, unit):
+    """Return the primer length, warm hit count and replay hit count."""
+    # A replay must compute at least the last token. Even an aligned prompt
+    # therefore has a non-empty suffix.
+    replay = (size - 1) // unit * unit
+    warm = replay // (2 * unit) * unit
+    return warm + min(unit // 2, unit - 9), warm, replay
+
+
+def sweep_suffixes(fetch, generate, tokens, tail, unit):
+    """Hold both cache boundaries fixed and vary the uncached part of the replay."""
+    _check_sweep(tokens, unit)
+    primer_size, warm, replay = suffix_layout(len(tokens), unit)
+    primer = tokens[:primer_size]
+    if not _token_ids(tail) or len(tokens) + len(tail) < replay + unit:
+        raise ValueError("insufficient tokenized input for the complete suffix sweep")
+    source = tokens + tail
+    rows = []
+    for n in range(1, unit + 1):
+        full = source[:replay + n]
+        row, _ = _measure(fetch, lambda salt: generate(salt, primer),
+                          lambda salt: generate(salt, full),
+                          expected_prompts=(primer, full, full, full))
+        row["suffix_tokens"] = n
+        if row["hits"] != [0, warm, 0, replay]:
+            row["verdict"] = "FAIL"
+        rows.append(row)
+    anchor = rows[len(tokens) - replay - 1]
+    return dict(match_unit=unit, reference_tokens=len(tokens), suffixes=rows,
+                cold_reference_sha256=anchor["cold_reference_sha256"],
+                verdict="PASS" if all(r["verdict"] == "PASS" for r in rows) else "FAIL")
+
+
+def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, sweep_suffix_unit=None):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
-    if extend_prompt and sweep_match_unit is not None:
-        raise ValueError("use separate runs for extension and boundary checks")
+    if sum((extend_prompt, sweep_match_unit is not None, sweep_suffix_unit is not None)) > 1:
+        raise ValueError("use separate runs for extension, boundary and suffix checks")
     base = f"http://127.0.0.1:{port}"
     prompt = ("Here is an archive of numbered entries.\n"
               + "".join(f"Entry {i} has been checked.\n" for i in range(420))
@@ -177,9 +214,18 @@ def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None):
     def fetch():
         return counters(request(base + "/metrics"), model, rank)
 
-    if sweep_match_unit is not None:
+    if sweep_match_unit is not None or sweep_suffix_unit is not None:
         encoded = json.loads(request(base + "/tokenize", dict(model=model, prompt=extended)))
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
+        if sweep_suffix_unit is not None:
+            # Tokenize a separate tail without BOS. Never retokenize or modify
+            # the input shared with the text and adjacent-boundary controls.
+            _check_sweep(tokens, sweep_suffix_unit)
+            tail_text = "".join(f" {i}," for i in range(16, 16 + sweep_suffix_unit))
+            extra = json.loads(request(base + "/tokenize", dict(
+                model=model, prompt=tail_text, add_special_tokens=False)))
+            tail = extra.get("tokens") if isinstance(extra, dict) else None
+            return sweep_suffixes(fetch, generate, tokens, tail, sweep_suffix_unit)
         return sweep(fetch, generate, tokens, sweep_match_unit)
 
     return measure(fetch, generate, extend=(lambda salt: generate(salt, extended)) if extend_prompt else None)
@@ -195,8 +241,10 @@ if __name__ == "__main__":
                        help="prime a shorter prompt before testing a continuation")
     modes.add_argument("--sweep-match-unit", type=int,
                        help="verify two adjacent cache boundaries with the same tokenized continuation")
+    modes.add_argument("--sweep-suffix-unit", type=int,
+                       help="check all replay suffix lengths from one token to the server match unit")
     args = parser.parse_args()
     report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt,
-                 sweep_match_unit=args.sweep_match_unit)
+                 sweep_match_unit=args.sweep_match_unit, sweep_suffix_unit=args.sweep_suffix_unit)
     print(json.dumps(report))
     raise SystemExit(0 if report["verdict"] == "PASS" else 1)

@@ -551,14 +551,22 @@ MODEL=/llm-models/qwen3.8/Qwen3.8-27B
 python -m tools.vllm_prefix_probe --model "$MODEL"
 python -m tools.vllm_prefix_probe --model "$MODEL" --extend-prompt
 python -m tools.vllm_prefix_probe --model "$MODEL" --sweep-match-unit 64
+python -m tools.vllm_prefix_probe --model "$MODEL" --sweep-suffix-unit 64
 ```
 
 `verify_prefix_cache` 用例开启共享检查点并指定匹配粒度时，模型套件独立记录
-`prefix-cache`、`prefix-extension` 和 `prefix-boundaries`，逐项比较 eager 与默认图。
+`prefix-cache`、`prefix-extension`、`prefix-boundaries` 和 `prefix-suffixes`，逐项比较 eager 与默认图。
 边界探针将同一段长文本分词一次。两轮各自使用新的盐值，按顺序发送较短提示、
 同盐完整输入、换盐完整输入和原盐完整输入。两次冷请求须零命中，热请求须精确命中
 预期边界，重放须对齐且不能退回更短的前缀。所有完整输入的八个输出 ID 须一致。
 报告保留计数和首次差异位置，省略文本、盐值和 ID。
+
+后缀探针固定两次命中的位置，每档做 4 次独立计量，粒度 64 时共 256 次请求。
+以分词后长 4,155 的提示为例，预热输入长 2,080，四次命中应为 0、2,048、0、4,096。
+完整输入从 4,097 增至 4,160，重放时实际剩余 1 到 64 个 token。额外文本单独分词，
+不加 BOS。每档都核对回显、命中和输出，配对运行还会逐档比较独立冷请求的摘要。
+原长度对应的一档必须与文本追加取得同一个冷参考。检查失败时保留其他长度的结果。
+这两项专项探针参数传给 `tools.vllm_prefix_probe`，服务命令仍用上游匹配粒度参数。
 
 CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预热请求生成的部分，
 这些 token 也必须实际相同。每组独立冷请求的输入与八个输出 ID 仅保留一个

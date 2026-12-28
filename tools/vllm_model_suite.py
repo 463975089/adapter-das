@@ -1043,7 +1043,7 @@ def exercise_tools(config, path, port, name):
     return evidence
 
 
-_PREFIX_GATES = ("prefix-cache", "prefix-extension", "prefix-boundaries")
+_PREFIX_GATES = ("prefix-cache", "prefix-extension", "prefix-boundaries", "prefix-suffixes")
 
 
 def _prefix_reference(run, gate):
@@ -1054,6 +1054,29 @@ def _prefix_reference(run, gate):
     digest = receipt.get("cold_reference_sha256")
     if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         return None
+    if gate == "prefix-suffixes":
+        from tools.vllm_prefix_probe import suffix_layout
+
+        unit, size = receipt.get("match_unit"), receipt.get("reference_tokens")
+        rows = receipt.get("suffixes")
+        if (type(unit) is not int or unit < 10 or type(size) is not int or size < 6 * unit
+                or not isinstance(rows, list) or len(rows) != unit):
+            return None
+        primer_size, warm, replay = suffix_layout(size, unit)
+        refs = []
+        for n, row in enumerate(rows, 1):
+            if (not isinstance(row, dict) or row.get("verdict") != "PASS"
+                    or row.get("identical_token_ids") is not True or row.get("first_mismatch_1based")
+                    or row.get("prompt_tokens") != primer_size or type(row.get("suffix_tokens")) is not int
+                    or row.get("suffix_tokens") != n or row.get("extended_tokens") != replay + n
+                    or row.get("hits") != [0, warm, 0, replay]
+                    or not isinstance(row.get("cold_reference_sha256"), str)
+                    or not re.fullmatch("[0-9a-f]{64}", row["cold_reference_sha256"])):
+                return None
+            refs.append(row["cold_reference_sha256"])
+        if len(set(refs)) != unit or refs[size - replay - 1] != digest:
+            return None
+        return size, tuple(refs)
     if gate == "prefix-boundaries":
         unit = receipt.get("match_unit")
         rows = receipt.get("boundaries")
@@ -1074,6 +1097,9 @@ def _paired_gates(first, second):
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
+    if "prefix-boundaries" in gates:
+        # Two receipts from before the length sweep do not prove coverage.
+        gates.setdefault("prefix-suffixes", "FAIL")
     for gate in _PREFIX_GATES:
         if gates.get(gate) == "PASS":
             ref = _prefix_reference(first, gate)
@@ -1569,15 +1595,18 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["prefix_extension"] = vllm_prefix_probe.run(name, port, extend_prompt=True)
                     result["gates"]["prefix-extension"] = result["prefix_extension"]["verdict"]
                     if "prefix_match_unit" in case:
-                        result["gates"]["prefix-boundaries"] = "FAIL"
-                        result["prefix_boundaries"] = vllm_prefix_probe.run(
-                            name, port, sweep_match_unit=case["prefix_match_unit"])
-                        result["gates"]["prefix-boundaries"] = result["prefix_boundaries"]["verdict"]
-                        # Text and tokenized versions of the same continuation
-                        # must agree on their independent cold reference too.
-                        if (result["prefix_extension"]["cold_reference_sha256"]
-                                != result["prefix_boundaries"]["cold_reference_sha256"]):
-                            result["gates"]["prefix-boundaries"] = "FAIL"
+                        unit = case["prefix_match_unit"]
+                        for gate, options in (("prefix-boundaries", dict(sweep_match_unit=unit)),
+                                              ("prefix-suffixes", dict(sweep_suffix_unit=unit))):
+                            result["gates"][gate] = "FAIL"
+                            receipt = vllm_prefix_probe.run(name, port, **options)
+                            result[gate.replace("-", "_")] = receipt
+                            # Compare the full continuation from the text and
+                            # tokenized controls even if other suffixes differ.
+                            if (receipt["match_unit"] == unit and receipt["cold_reference_sha256"]
+                                    == result["prefix_extension"]["cold_reference_sha256"]
+                                    and _prefix_reference(result, gate) is not None):
+                                result["gates"][gate] = "PASS"
             if observe:
                 from tools import vllm_observation
 
