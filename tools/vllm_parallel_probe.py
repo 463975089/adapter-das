@@ -32,8 +32,7 @@ def _indices(engines):
     return range(51, 51 + 2 * engines), range(max(4, engines * 3))
 
 
-def _verify_answers(out, start, engines):
-    answers = json.loads((out / "answers.json").read_text(encoding="utf-8"))
+def _verify_answers(answers, start, engines):
     if answers.get("checkpoint") != start:
         raise ValueError("answer receipts do not match the measured log")
     warmup, measured = _indices(engines)
@@ -57,8 +56,16 @@ def _verify_answers(out, start, engines):
 
 def verify(log, out, model, layout, size, width):
     start = json.loads((out / "checkpoint.json").read_text(encoding="utf-8"))
-    prefix = log[:start["length"]]
-    if log_checkpoint(prefix) != start:
+    answers = json.loads((out / "answers.json").read_text(encoding="utf-8"))
+    end = answers.get("end")
+    # A second probe on the same service may append valid dispatch tables.
+    # Do not attribute them to this round, even on a delayed replay.
+    if (not isinstance(start, dict) or not isinstance(end, dict)
+            or type(start.get("length")) is not int or type(end.get("length")) is not int
+            or not 0 < start["length"] < end["length"] <= len(log)):
+        raise ValueError("server log changed or measurement boundaries are missing")
+    prefix, log = log[:start["length"]], log[:end["length"]]
+    if log_checkpoint(prefix) != start or log_checkpoint(log) != end:
         raise ValueError("server log changed during the measurement")
     engines = check_layout(prefix, model, layout, size, width)
     mode, override = resolve_graph_mode(prefix, log, layout, size)
@@ -71,7 +78,7 @@ def verify(log, out, model, layout, size, width):
     if graph["verdict"] != "PASS":
         raise ValueError("missing measured graph dispatch")
     return dict(layout=layout, size=size, model=model, spec=spec, graphs=graph,
-                core_pcp_restriction=override, **_verify_answers(out, start, engines))
+                core_pcp_restriction=override, **_verify_answers(answers, start, engines))
 
 
 def measure(base, server_log, out, model, engines):
@@ -103,9 +110,12 @@ def measure(base, server_log, out, model, engines):
         # workers' results or the final MTP and graph evidence.
         rows = list(pool.map(request, measured))
         answers = dict(checkpoint=start, warmup=warm, measured=rows)
-        (out / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
-        time.sleep(18)
-        snapshot("after")
+        try:
+            time.sleep(18)
+            snapshot("after")
+            answers["end"] = log_checkpoint(server_log.read_text(encoding="utf-8", errors="replace"))
+        finally:
+            (out / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
 
 
 def main():

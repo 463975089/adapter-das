@@ -48,33 +48,49 @@ def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
         return [dict(index=i, output=probe.log_checkpoint(str(316782 + i)), finish="stop",
                      prompt_tokens=10 + i, completion_tokens=12) for i in indices]
 
-    answers = dict(checkpoint=probe.log_checkpoint(log), warmup=rows([51, 52]),
+    measured_log = log + "dispatch"
+    answers = dict(checkpoint=probe.log_checkpoint(log), end=probe.log_checkpoint(measured_log),
+                   warmup=rows([51, 52]),
                    measured=rows(range(4)))
     path.write_text(json.dumps(answers))
     calls = []
     monkeypatch.setattr(probe, "inspect_speculative", lambda paths, **kw: calls.append(kw) or {})
-    monkeypatch.setattr(probe, "graph_evidence", lambda *a, **kw: {"verdict": "PASS"})
-    report = probe.verify(log + "dispatch", tmp_path, "m", "tp", 8, 3)
+    windows = []
+
+    def capture(text, *, previous_log, expected_mode):
+        windows.append((previous_log, text))
+        return {"verdict": "PASS"}
+
+    monkeypatch.setattr(probe, "graph_evidence", capture)
+    report = probe.verify(measured_log + "later dispatch", tmp_path, "m", "tp", 8, 3)
+    assert windows == [(log, measured_log)]
     assert report["requests"] == 4 and report["longest_prompt"] == 13
     assert calls[0]["require_all_draft_positions"] and calls[0]["require_active_decode_engines"]
+    for changed in (log, log + "dispAtch", log + "dispatc"):
+        with pytest.raises(ValueError, match="changed"):
+            probe.verify(changed, tmp_path, "m", "tp", 8, 3)
     with pytest.raises(ValueError, match="changed"):
         probe.verify("new\n" + log, tmp_path, "m", "tp", 8, 3)
     for bad in (dict(answers, checkpoint=probe.log_checkpoint("other")), dict(answers, warmup=[]),
+                {k: v for k, v in answers.items() if k != "end"},
+                dict(answers, end=probe.log_checkpoint(log)), dict(answers, end={"length": True}),
                 dict(answers, measured=rows([0, 1, 2, 2])),
                 dict(answers, measured=[dict(a, finish="length") for a in rows(range(4))]),
                 dict(answers, measured=[dict(a, prompt_tokens=True) for a in rows(range(4))])):
         path.write_text(json.dumps(bad))
         with pytest.raises(ValueError):
-            probe.verify(log, tmp_path, "m", "tp", 8, 3)
+            probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
     path.unlink()
     with pytest.raises(FileNotFoundError):
-        probe.verify(log, tmp_path, "m", "tp", 8, 3)
+        probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
+    path.write_text(json.dumps(answers))
     monkeypatch.setattr(probe, "graph_evidence", lambda *a, **kw: {"verdict": "FAIL"})
     with pytest.raises(ValueError, match="dispatch"):
-        probe.verify(log, tmp_path, "m", "tp", 8, 3)
+        probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
 
 
-def test_wrong_dp_answer_keeps_metrics_and_fails_replay(monkeypatch, tmp_path):
+@pytest.mark.parametrize("missing_metrics", [False, True])
+def test_wrong_dp_answer_keeps_evidence_and_fails_replay(monkeypatch, tmp_path, missing_metrics):
     def reply(base, route, body, timeout):
         i = body["seed"] - 42
         answer = "wrong" if i in (14, 52) else f" {316782 + i}\n"
@@ -84,6 +100,10 @@ def test_wrong_dp_answer_keeps_metrics_and_fails_replay(monkeypatch, tmp_path):
 
     class Opener:
         def open(self, url, timeout):
+            if (tmp_path / "before").exists():
+                if missing_metrics:
+                    raise TimeoutError("final metrics")
+                log.write_text("prefix dispatch")
             return io.BytesIO(b"metrics")
 
     log = tmp_path / "log"
@@ -91,14 +111,23 @@ def test_wrong_dp_answer_keeps_metrics_and_fails_replay(monkeypatch, tmp_path):
     monkeypatch.setattr(probe, "http_json", reply)
     monkeypatch.setattr(probe.time, "sleep", lambda _: None)
     monkeypatch.setattr(probe.urllib.request, "build_opener", lambda _: Opener())
+    if missing_metrics:
+        with pytest.raises(TimeoutError, match="final metrics"):
+            probe.measure("test", log, tmp_path, "m", 8)
+        answers = json.loads((tmp_path / "answers.json").read_text())
+        assert len(answers["measured"]) == 24 and "end" not in answers
+        with pytest.raises(ValueError, match="boundaries"):
+            probe.verify("prefix dispatch", tmp_path, "m", "dp", 8, 3)
+        return
     probe.measure("test", log, tmp_path, "m", 8)
     raw = (tmp_path / "answers.json").read_text()
+    assert json.loads(raw)["end"] == probe.log_checkpoint("prefix dispatch")
     assert not any(value in raw for value in ("wrong", "private trace", '"316782"'))
     assert len(json.loads(raw)["measured"]) == 24
     for name in ("before", "after"):
         assert (tmp_path / name).read_bytes() == b"metrics"
     with pytest.raises(ValueError, match=r"probes \[52, 14\]"):
-        probe._verify_answers(tmp_path, probe.log_checkpoint("prefix"), 8)
+        probe._verify_answers(json.loads(raw), probe.log_checkpoint("prefix"), 8)
 
 
 @pytest.mark.parametrize("side,axis,rank,backend,manager,role", [
