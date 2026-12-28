@@ -31,26 +31,40 @@ def counters(text, model, rank):
     return values["vllm:prefix_cache_hits_total"], values["vllm:prefix_cache_queries_total"]
 
 
+def _token_ids(tokens):
+    return isinstance(tokens, list) and bool(tokens) and all(type(i) is int and i >= 0 for i in tokens)
+
+
 def measure(fetch, generate, *, extend=None):
     """Compare identical requests, optionally after priming a shorter prompt."""
+    report, _ = _measure(fetch, generate, extend)
+    return report
+
+
+def _measure(fetch, generate, extend, *, expected_prompts=None):
+    """Keep the independent cold reference in memory, outside the CI report."""
     first, fresh = secrets.token_hex(16), secrets.token_hex(16)
     hits, outputs, lengths = [], [], []
     requests = [(generate, first), (generate, first), (generate, fresh)]
     if extend is not None:
         requests = [(generate, first), (extend, first), (extend, fresh), (extend, first)]
-    for send, salt in requests:
+    for index, (send, salt) in enumerate(requests):
         h0, q0 = fetch()
         reply = send(salt)
-        choices = reply.get("choices")
+        choices = reply.get("choices") if isinstance(reply, dict) else None
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise ValueError("expected one completion")
         choice = choices[0]
         ids = choice.get("token_ids")
-        size = (reply.get("usage") or {}).get("prompt_tokens")
-        if (choice.get("finish_reason") != "length" or not isinstance(ids, list)
-                or len(ids) != 8 or not all(type(i) is int and i >= 0 for i in ids)
+        usage = reply.get("usage")
+        size = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        if (choice.get("finish_reason") != "length" or not _token_ids(ids) or len(ids) != 8
                 or type(size) is not int or size <= 0):
             raise ValueError("incomplete prefix probe or missing token IDs")
+        if expected_prompts is not None:
+            echoed = choice.get("prompt_token_ids")
+            if not _token_ids(echoed) or echoed != expected_prompts[index] or size != len(echoed):
+                raise ValueError("server did not confirm the exact prefix probe input")
         deadline = time.monotonic() + 15
         while True:
             h1, q1 = fetch()
@@ -84,18 +98,46 @@ def measure(fetch, generate, *, extend=None):
                 for name, left, right in (("warm_isolated", 1, 2), ("warm_replay", 1, 3),
                                           ("isolated_replay", 2, 3))
             }
-        return result
+        return result, outputs[2]
     if len(set(lengths)) != 1:
         raise ValueError("prefix prompt changed between runs")
     cold, warm, isolated = hits
     stable = outputs[0] == outputs[1] == outputs[2]
-    return dict(prompt_tokens=lengths[0], hits=hits, identical_token_ids=stable,
-                verdict="PASS" if cold == isolated == 0 and warm > 0 and stable else "FAIL")
+    result = dict(prompt_tokens=lengths[0], hits=hits, identical_token_ids=stable,
+                  verdict="PASS" if cold == isolated == 0 and warm > 0 and stable else "FAIL")
+    return result, outputs[2]
 
 
-def run(model, port, rank=0, *, extend_prompt=False):
+def sweep(fetch, generate, tokens, unit):
+    """Hold the continuation fixed while moving the cache boundary by one unit."""
+    if not _token_ids(tokens) or type(unit) is not int or unit < 10 or len(tokens) < 6 * unit:
+        raise ValueError("need six match units with space for a partial unit and eight generated tokens")
+    # Leave a partial unit after the boundary. Even the eight generated tokens
+    # of the primer cannot fill this unit and leak into the expected hit count.
+    midpoint = len(tokens) // (2 * unit) * unit
+    rows, cold = [], []
+    for boundary in (midpoint, midpoint + unit):
+        primer = tokens[:boundary + min(unit // 2, unit - 9)]
+        row, reference = _measure(fetch, lambda salt: generate(salt, primer),
+                                  lambda salt: generate(salt, tokens),
+                                  expected_prompts=(primer, tokens, tokens, tokens))
+        row["expected_warm_hits"] = boundary
+        _, warm, _, replay = row["hits"]
+        if warm != boundary or replay < boundary or replay % unit:
+            row["verdict"] = "FAIL"
+        cold.append(reference)
+        rows.append(row)
+    stable = cold[0] == cold[1]
+    passed = stable and all(row["verdict"] == "PASS" for row in rows)
+    return dict(match_unit=unit, boundaries=rows, identical_cold_outputs=stable,
+                verdict="PASS" if passed else "FAIL")
+
+
+def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
+    if extend_prompt and sweep_match_unit is not None:
+        raise ValueError("use separate runs for extension and boundary checks")
     base = f"http://127.0.0.1:{port}"
     prompt = ("Here is an archive of numbered entries.\n"
               + "".join(f"Entry {i} has been checked.\n" for i in range(420))
@@ -104,6 +146,8 @@ def run(model, port, rank=0, *, extend_prompt=False):
     def generate(salt, text=prompt):
         data = dict(model=model, prompt=text, temperature=0, max_tokens=8,
                     ignore_eos=True, return_token_ids=True, cache_salt=salt)
+        if isinstance(text, list):
+            data["add_special_tokens"] = False
         req = urllib.request.Request(
             base + "/v1/completions", data=json.dumps(data).encode(),
             headers={"Content-Type": "application/json", "X-data-parallel-rank": str(rank)})
@@ -113,11 +157,17 @@ def run(model, port, rank=0, *, extend_prompt=False):
             raise ValueError("unexpected prefix probe model")
         return answer
 
-    def extend(salt):
-        return generate(salt, prompt + " 8, 9, 10, 11, 12, 13, 14, 15,")
+    extended = prompt + " 8, 9, 10, 11, 12, 13, 14, 15,"
 
-    return measure(lambda: counters(request(base + "/metrics"), model, rank), generate,
-                   extend=extend if extend_prompt else None)
+    def fetch():
+        return counters(request(base + "/metrics"), model, rank)
+
+    if sweep_match_unit is not None:
+        encoded = json.loads(request(base + "/tokenize", dict(model=model, prompt=extended)))
+        tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
+        return sweep(fetch, generate, tokens, sweep_match_unit)
+
+    return measure(fetch, generate, extend=(lambda salt: generate(salt, extended)) if extend_prompt else None)
 
 
 if __name__ == "__main__":
@@ -125,9 +175,13 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--rank", type=int, default=0)
-    parser.add_argument("--extend-prompt", action="store_true",
-                        help="prime a shorter prompt before testing a continuation")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--extend-prompt", action="store_true",
+                       help="prime a shorter prompt before testing a continuation")
+    modes.add_argument("--sweep-match-unit", type=int,
+                       help="verify two adjacent cache boundaries with the same tokenized continuation")
     args = parser.parse_args()
-    report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt)
+    report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt,
+                 sweep_match_unit=args.sweep_match_unit)
     print(json.dumps(report))
     raise SystemExit(0 if report["verdict"] == "PASS" else 1)

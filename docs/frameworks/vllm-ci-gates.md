@@ -527,6 +527,44 @@ Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 
 PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
 下列双卡 G5 和四卡 PP 任务仅在手动选择时运行，常规 PR 标签和夜测范围保持不变。
 
+### 共享前缀检查点的相邻边界
+
+在独占的本地引擎上按顺序执行。以下示例使用 TP2、MTP3 和默认图策略。
+测试另开终端，在 Adapter 源码根目录执行。两处模型路径和匹配粒度必须相同。
+
+```bash
+vllm serve /llm-models/qwen3.8/Qwen3.8-27B \
+  -tp 2 \
+  --max-model-len 16384 \
+  --max-num-seqs 64 \
+  --prefix-match-unit 64 \
+  --enable-mamba-shared-prefix-checkpoint \
+  --reasoning-parser qwen3 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --model-loader-extra-config '{"enable_multithread_load":true}'
+```
+
+```bash
+MODEL=/llm-models/qwen3.8/Qwen3.8-27B
+python -m tools.vllm_prefix_probe --model "$MODEL"
+python -m tools.vllm_prefix_probe --model "$MODEL" --extend-prompt
+python -m tools.vllm_prefix_probe --model "$MODEL" --sweep-match-unit 64
+```
+
+`verify_prefix_cache` 用例开启共享检查点并指定匹配粒度时，模型套件独立记录
+`prefix-cache`、`prefix-extension` 和 `prefix-boundaries`，逐项比较 eager 与默认图。
+边界探针将同一段长文本分词一次。两轮各自使用新的盐值，按顺序发送较短提示、
+同盐完整输入、换盐完整输入和原盐完整输入。两次冷请求须零命中，热请求须精确命中
+预期边界，重放须对齐且不能退回更短的前缀。所有完整输入的八个输出 ID 须一致。
+报告保留计数和首次差异位置，省略文本、盐值和 ID。
+
+例如 4155 个输入 token、匹配粒度 64 时，两个预热长度分别为 2080 和 2144，
+预期命中 2048 和 2112。物理页长由模型与引擎决定。变更分块上限会改变预填充形状，
+须另记一组结果。探针要求输入至少六个匹配单元，单元至少十个 token，以免预热生成
+填满下一单元。此限制只适用于探针。任一检查失败时保留失败状态。
+
 ### 双卡默认图模式与 eager 的逐 token 对照
 
 在 `HCU MR CI (K8s)` 的 `Run workflow` 中，选择已包含两条 G5 入口及配套工作流的分支。

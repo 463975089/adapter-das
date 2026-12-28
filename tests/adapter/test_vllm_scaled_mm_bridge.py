@@ -505,7 +505,20 @@ def test_fa_import_policy(startup, monkeypatch, invariant, master, initial, load
     assert environment.get(name) == expected
 
 
-@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_invariant_kill_switch_leaves_fa_import_policy_untouched(startup, monkeypatch):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=SimpleNamespace(VLLM_BATCH_INVARIANT=True)))
+    monkeypatch.delitem(sys.modules, "flash_attn.flash_attn_interface", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
+    monkeypatch.delenv("FA_BATCH_INVARIANCE_ENABLE", raising=False)
+    bi.prepare_flash_attention()
+    assert "FA_BATCH_INVARIANCE_ENABLE" not in bi.os.environ
+
+
+@pytest.mark.parametrize("arch", sorted(host.SUPPORTED_HCU_ARCHES))
 def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, arch):
     import sys
     from hcu_adapter.bridges import vllm_batch_invariant as bi
@@ -528,13 +541,16 @@ def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, a
         return tuned if N == 256 else default
 
     native._get_matmul_config = select
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "fixture"))
+    assert not bi.install()  # No device limit helper.
+    native.get_max_shared_memory_bytes = lambda: 65536
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
     assert not bi.install()
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
     monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
     assert not bi.install()
     monkeypatch.delenv("HCU_DISABLE_OPS")
-    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx928", "fixture"))
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(False, None, "fixture"))
     assert not bi.install()
     assert native._get_matmul_config is select
 
@@ -550,6 +566,10 @@ def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, a
             changed = dict(fallback, **{field: fallback[field] // 2})
             assert choose(5, 512, 4096, dtype, changed) is changed
     assert choose(1, 512, 4096, torch.float32, fallback) is fallback
+    native.get_max_shared_memory_bytes = lambda: 131072
+    assert choose(1, 512, 4096, torch.bfloat16, fallback) is fallback
+    native.get_max_shared_memory_bytes = lambda: 0
+    assert choose(1, 512, 4096, torch.bfloat16, fallback) is fallback
     assert fallback == tuned and fallback["num_stages"] == 3
 
 

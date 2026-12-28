@@ -85,11 +85,49 @@ class PrefixProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "continuation"):
                 run(hits=(0, 64, 0, 64), sizes=sizes)
 
+    def sweep(self, *, second_hit=256, shift_output=False, shift_input=False, replay_hits=384):
+        counts = [0, 0]
+        tokens = list(range(421))
+        seen = []
+
+        def generate(salt, prompt):
+            i = len(seen)
+            seen.append((salt, prompt))
+            counts[0] += (0, 192, 0, replay_hits, 0, second_hit, 0, replay_hits)[i]
+            counts[1] += len(prompt)
+            actual = list(reversed(prompt)) if shift_input and i == 3 else prompt
+            return dict(choices=[dict(prompt_token_ids=actual, finish_reason="length",
+                                      token_ids=[int(shift_output and i >= 4)] * 8)],
+                        usage=dict(prompt_tokens=len(prompt)))
+
+        result = probe.sweep(lambda: tuple(counts), generate, tokens, 64)
+        self.assertEqual([row[1] for row in seen], [tokens[:224], tokens, tokens, tokens,
+                                                   tokens[:288], tokens, tokens, tokens])
+        self.assertEqual(len({salt for salt, _ in seen}), 4)
+        return result
+
+    def test_adjacent_match_units_need_distinct_hits_and_a_stable_cold_reference(self):
+        result = self.sweep()
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual([row["expected_warm_hits"] for row in result["boundaries"]], [192, 256])
+        self.assertEqual(self.sweep(second_hit=192)["verdict"], "FAIL")
+        self.assertEqual(self.sweep(replay_hits=383)["verdict"], "FAIL")
+        self.assertEqual(self.sweep(replay_hits=192)["verdict"], "FAIL")
+        drift = self.sweep(shift_output=True)
+        self.assertTrue(all(row["verdict"] == "PASS" for row in drift["boundaries"]))
+        self.assertFalse(drift["identical_cold_outputs"])
+        self.assertEqual(drift["verdict"], "FAIL")
+        with self.assertRaisesRegex(ValueError, "exact prefix"):
+            self.sweep(shift_input=True)
+        for tokens, unit in (([0] * 300, 64), ([True] * 400, 64), ([1] * 400, True)):
+            with self.assertRaises(ValueError):
+                probe.sweep(None, None, tokens, unit)
+
     def test_qwen_gate_is_present_on_both_runs(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json"))
         self.assertTrue(all(case["verify_prefix_cache"] for case in cases))
         self.assertTrue(any(case.get("enable_mamba_shared_prefix_checkpoint") for case in cases))
-        for gate in ("prefix-cache", "prefix-extension"):
+        for gate in ("prefix-cache", "prefix-extension", "prefix-boundaries"):
             ok = dict(gates={gate: "PASS"})
             self.assertEqual(suite._paired_gates(ok, ok)[gate], "PASS")
             self.assertEqual(suite._paired_gates(ok, dict(gates={}))[gate], "FAIL")

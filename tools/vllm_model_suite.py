@@ -1047,7 +1047,7 @@ def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
              for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs",
-                         "prefix-cache", "prefix-extension")
+                         "prefix-cache", "prefix-extension", "prefix-boundaries")
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
@@ -1463,6 +1463,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"]["prefix-extension"] = "FAIL"
                     result["prefix_extension"] = vllm_prefix_probe.run(name, port, extend_prompt=True)
                     result["gates"]["prefix-extension"] = result["prefix_extension"]["verdict"]
+                    if "prefix_match_unit" in case:
+                        result["gates"]["prefix-boundaries"] = "FAIL"
+                        result["prefix_boundaries"] = vllm_prefix_probe.run(
+                            name, port, sweep_match_unit=case["prefix_match_unit"])
+                        result["gates"]["prefix-boundaries"] = result["prefix_boundaries"]["verdict"]
             if observe:
                 from tools import vllm_observation
 
