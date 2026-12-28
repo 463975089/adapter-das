@@ -215,6 +215,28 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 with self.subTest(opts=opts), self.assertRaises(suite.SuiteError):
                     suite.load_models(path)
 
+    def test_recheck_selected_cards_before_each_real_launch(self):
+        # The first server exited, but another service took card 3 before graph replay.
+        idle = "2 0 0 0 0 0% 0%\n3 0 0 0 0 0% 0%\n4 0 0 0 0 99% 0%"
+        busy = idle.replace("3 0 0 0 0 0%", "3 0 0 0 0 69%")
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(suite, "serve_entrypoint", return_value="vllm"), \
+                patch.object(suite, "check_placement", return_value=False), \
+                patch.object(suite, "OwnedServer", side_effect=OSError("mock launch")) as server, \
+                patch.object(suite.subprocess, "run") as smi:
+            root = Path(tmp)
+            (root / "config.json").write_text('{"dtype":"bfloat16"}')
+            smi.side_effect = [subprocess.CompletedProcess([], 0, row) for row in (idle, busy)]
+            case = {"id": "tp", "path": ".", "tp": 2}
+            first = suite.run_case(case, root, root / "eager", devices=[2, 3, 4])
+            self.assertEqual(first["error"], "mock launch")
+            second = suite.run_case(case, root, root / "default", devices=[2, 3, 4])
+            self.assertEqual(second["verdict"], "FAIL")
+            self.assertIn("device 3 is busy", second["error"])
+            self.assertNotIn("pid", second)
+            server.assert_called_once()
+            self.assertEqual(smi.call_count, 2)
+
     def test_parallel_refuses_one_device_before_launch(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_parallel_models.json"))[1]
         with tempfile.TemporaryDirectory() as temp, patch.object(suite, "OwnedServer") as server:

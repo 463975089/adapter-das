@@ -62,6 +62,13 @@ def check_devices(table, requested):
     return ids
 
 
+def require_idle(requested):
+    """Check a fresh SMI snapshot. This does not replace a scheduler lease."""
+    result = subprocess.run(["rocm-smi"], capture_output=True, text=True,
+                            check=True, timeout=30)
+    return check_devices(result.stdout, requested)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devices", required=True)
@@ -71,9 +78,7 @@ def main():
     try:
         if args.group:
             check_groups(_ids(args.devices), args.group)
-        result = subprocess.run(["rocm-smi"], capture_output=True, text=True,
-                                check=True, timeout=30)
-        ids = check_devices(result.stdout, args.devices)
+        ids = require_idle(args.devices)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"HCU resource preflight failed: {exc}\n")
     print("HCU reserved-device preflight: PASS (" + ",".join(ids) + ")")
