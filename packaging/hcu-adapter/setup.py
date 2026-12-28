@@ -10,8 +10,5 @@ import _pin  # noqa: E402
 
 setup(
     version=_pin.adapter_version(),
-    install_requires=[
-        *_pin.base_dependencies(),
-        _pin.kernel_pin() + '; extra == "sglang-runtime" or extra == "sglang-diffusion"',
-    ],
+    install_requires=[_pin.kernel_pin(), *_pin.base_dependencies()],
 )

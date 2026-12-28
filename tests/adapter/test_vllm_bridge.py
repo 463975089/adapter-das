@@ -288,7 +288,7 @@ def test_platform_plugin_gates_once_and_returns_the_lazy_class_path(monkeypatch)
     assert calls == ["version"]
 
 
-@pytest.mark.parametrize("arch", ("gfx936", "gfx938"))
+@pytest.mark.parametrize("arch", ("gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"))
 @pytest.mark.parametrize("version", ("0.32.0+rocm723", "0.33.0", "0.36.0"))
 def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     monkeypatch, arch, version,
@@ -323,13 +323,15 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     )
     monkeypatch.setattr(bridge, "_require_vllm_hip_runtime_abi", lambda: calls.append("runtime-abi"))
     # Provider registration has its own contract tests; do not enter a real
-    # platform import from this guard/extension ordering double on either arch.
+    # platform import from this guard/extension ordering double on any arch.
     _stub_runtime_owners(monkeypatch, calls)
-    monkeypatch.setattr(
-        bridge,
-        "_installed_adapter_version",
-        lambda: (calls.append("adapter-version"), "0.1.0")[1],
-    )
+    def installed_version(name):
+        assert name == "hcu-adapter"
+        calls.append("adapter-version")
+        return "0.1.0"
+
+    monkeypatch.setattr(bridge.metadata, "version", installed_version)
+    monkeypatch.setitem(sys.modules, "sgl_kernel", None)
 
     def activate(context, *, health_check_sink):
         calls.append(

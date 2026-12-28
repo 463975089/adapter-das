@@ -37,10 +37,12 @@ dist/sgl_kernel-0.0.1+dtk2610.torch2130.<YYMMDDHHMM>.g<commit6>-cp312-cp312-linu
 dist/hcu_adapter-0.0.1+dtk2610.torch2130.<YYMMDDHHMM>.g<commit6>-py3-none-any.whl
 ```
 
-内核 wheel 的平台 tag 随构建 Python 版本变化（上例 py3.12）。
-基础 Adapter、`vllm-runtime` 和 `hcu-runtime` 不要求 `sgl-kernel`。
-vLLM 插件从 `hcu-adapter` 自身读取 Adapter 版本。SGLang 的两个 extra
-仍锁定同一批次的内核。确实需要可选原生扩展时，选用相同构建戳和 ABI 的内核。
+内核 wheel 的平台 tag 随构建 python 版本变化（上例 py3.12）。adapter 的元数据
+精确依赖同标签内核，两张必须成对安装：
+
+```text
+Requires-Dist: sgl-kernel ==0.0.1+dtk2610.torch2130.<同戳>
+```
 
 HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能经已缓存的
 `hcu_adapter` 包名导入：旧安装的 `sitecustomize` 即使在 HOSTnone 下也可能
@@ -100,30 +102,10 @@ dist/sgl_kernel-0.0.1+dtk2610.torch2130-cp312-cp312-linux_x86_64.whl
 dist/hcu_adapter-0.0.1+dtk2610.torch2130-py3-none-any.whl
 ```
 
-此时 SGLang 的两个 extra 仍钉精确版本 `sgl-kernel==0.0.1+dtk2610.torch2130`（不是公共版本
+此时 adapter 仍钉精确版本 `sgl-kernel==0.0.1+dtk2610.torch2130`（不是公共版本
 等号，避免装到不同平台或不同 build 的内核）。
 
 ## 5. 安装
-
-### 仅使用 vLLM
-
-在依赖齐全的 HCU 镜像内，将 vLLM、Adapter 和 Plugin 的目标 wheel 各放一份到 `/wheels`。
-从仓库外执行，避免源码目录中的 `sgl_kernel` 影响导入检查。
-
-```bash
-cd /tmp
-python3 -m pip install --no-index /wheels/vllm-0.36.0*.whl /wheels/hcu_adapter-*.whl /wheels/hcu_vllm_das_plugin-0.36.0*.whl
-python3 -m pip check
-vllm serve /models/Qwen3-8B
-```
-
-已安装的配套内核可以保留。可选功能若要求原生扩展，按需安装同批次内核。
-
-```bash
-python3 -m pip install --no-index /wheels/sgl_kernel-*.whl
-```
-
-### 使用 SGLang
 
 先装内核（`--no-deps` 防止它自身的 `torch==2.13.0` / `triton==3.7.0` 与
 镜像里已装的 DTK 栈重新解析），再装有运行时依赖的 adapter：
@@ -202,3 +184,27 @@ workflow 副本；Dockerfile 从 `packaging/hcu-adapter/VERSION` 读取本线路
 标识并等于 sglang 版本；main 的镜像 tag/插件版本由 `ci/line_version` 标识
 （`1.0.1.dev0`），sglang 依赖安装公网最新版本。
 手动触发 wheel 构建只保留 artifact，不做上传后版本改写。
+
+## vLLM 运行时隔离验证
+
+正常安装沿用上面的配套 wheel，保留 SGLang 和原生扩展所需的版本约束。
+vLLM 从 `hcu-adapter` 自身读取插件版本，无需导入 `sgl_kernel` 或读取其发行包元数据。
+该规则与 GPU 型号无关。下面的用例将 Adapter wheel 解压到独立目录，
+通过 Python 隔离模式排除源码和系统包，验证内核模块及其元数据均不可见。
+
+```bash
+python3 -m pytest -q tests/adapter/test_packaging.py -k vllm_bridge
+python3 -m pytest -q tests/adapter/test_vllm_bridge.py
+```
+
+在已装好配套 wheel 的镜像内，从仓库外验证服务。依次启动，先停止前一个进程。
+无需卸载现有软件。专用算子是否可用，仍取决于本地扩展及对应卡型的能力。
+
+```bash
+cd /tmp
+vllm serve /models/Qwen3-8B -tp 2 --max-model-len 16384 --max-num-seqs 64
+```
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /models/Qwen3-8B -tp 2 --max-model-len 16384 --max-num-seqs 64
+```

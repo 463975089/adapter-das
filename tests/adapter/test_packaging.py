@@ -9,7 +9,8 @@ Two wheels, independent version lines, one interlock:
                 sgl_kernel/version.py (kernel-line pairing)
   hcu-adapter = hcu_adapter/* + sitecustomize.py + vllm entry-points;
                 version single source: packaging/hcu-adapter/VERSION
-                SGLang extras pin sgl-kernel==<sgl_kernel version>
+                (sglang-line pairing); interlocks the kernel dist via
+                Requires-Dist: sgl-kernel==<sgl_kernel version>
 """
 
 # [L1 cold-curation 2026-11-17] 7 -> 3: keeps the stamped-pair interlock, the pure-shadow kernel wheel and the half-install sentinel; dropped faces stay in git history.
@@ -169,17 +170,8 @@ def _metadata(wheel):
 
 
 def _interlock_pin(metadata):
-    pins = [Requirement(r) for r in metadata.get_all("Requires-Dist", [])
-            if Requirement(r).name == "sgl-kernel"]
-    assert len(pins) == 1
-    pin = pins[0]
-    assert pin.marker is not None
-    extras = set(metadata.get_all("Provides-Extra", []))
-    required = {"sglang-runtime", "sglang-diffusion"}
-    assert required | {"vllm-runtime"} <= extras
-    for extra in extras | {""}:
-        assert pin.marker.evaluate({"extra": extra}) == (extra in required), extra
-    return pin
+    return next(Requirement(r) for r in metadata.get_all("Requires-Dist", [])
+                if Requirement(r).name == "sgl-kernel")
 
 
 def _pin_lib():
@@ -211,6 +203,7 @@ assert importlib.util.find_spec("sgl_kernel") is None
 assert not list(metadata.distributions(name="sgl-kernel"))
 from hcu_adapter.bridges.vllm import _installed_adapter_version
 assert _installed_adapter_version() == sys.argv[2]
+assert "sgl_kernel" not in sys.modules
 """, str(root), expected],
         cwd=tmp_path, check=True,
     )
@@ -252,7 +245,8 @@ def test_stamped_wheel_pair_pins_exact_matching_build(tmp_path, repo_copy):
     expected_adapter = f"{Version(_adapter_version()).public}+hcu.{stamp}"
     assert messages[0]["Version"] == expected_kernel
     assert messages[1]["Version"] == expected_adapter
-    pin = _interlock_pin(messages[1])
+    pin = next(Requirement(r) for r in messages[1].get_all("Requires-Dist", [])
+               if Requirement(r).name == "sgl-kernel")
     assert str(pin.specifier) == f"=={expected_kernel}"
     assert pin.specifier.contains(expected_kernel)
     assert not pin.specifier.contains(f"{Version(_kernel_version()).public}+hcu.other")

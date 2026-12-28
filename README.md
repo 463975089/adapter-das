@@ -9,18 +9,19 @@
 Adapter 与 `sgl-kernel` 使用各自配套的构建版本。SGLang 的版本独立维护。
 
 在已准备好匹配的 DTK、PyTorch、Triton 和运行依赖的干净环境中，
-vLLM 基础服务只需 HCU 版 vLLM、Adapter 和 Plugin 三个 wheel。
-每个包在 `/wheels` 目录只放一个版本。已有的 `sgl-kernel` 可以保留。
+将同一批次的四个 wheel 放在 `/wheels`，每个包只保留一个匹配版本。
 
 ```bash
-python3 -m pip install --no-index /wheels/vllm-0.36.0*.whl /wheels/hcu_adapter-*.whl /wheels/hcu_vllm_das_plugin-0.36.0*.whl
-python3 -m pip check
+python3 -m pip install --no-deps --no-index --find-links /wheels 'vllm==0.36.0'
+python3 -m pip install --no-deps /wheels/sgl_kernel-*.whl /wheels/hcu_adapter-*.whl
+python3 -m pip install --no-deps /wheels/hcu_vllm_das_plugin-0.36.0-*.whl
 vllm --version
 vllm serve /models/Qwen3-8B
 ```
 
-如需 `sgl-kernel` 提供的可选原生算子，按[构建说明](docs/build.md)安装配套 wheel。
-SGLang 的 `sglang-runtime` 和 `sglang-diffusion` 仍精确匹配内核版本。
+标准安装保留配套的 `sgl-kernel`。vLLM 启动时直接读取 `hcu-adapter` 的版本。
+各 HCU 卡型共用此逻辑。普通推理无需导入 `sgl_kernel`，原生扩展按需使用。
+[运行时隔离验证](docs/build.md#vllm-运行时隔离验证)说明如何在不改动镜像的情况下检查这一点。
 
 版本匹配允许本地 vLLM wheel 带 DTK 构建后缀。模型路径按实际挂载目录替换。
 停止 Python 服务后，可用同一模型验证随 vLLM wheel 打包的 Rust 前端。
