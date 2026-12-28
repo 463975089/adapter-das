@@ -1,51 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate one dedicated vLLM 0.36 TP, PCP+EP or DP+EP MTP service."""
 import argparse
-import ast
 import hashlib
 import json
-import re
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from tools.vllm_evalscope import inspect_speculative
-from tools.vllm_model_suite import _pcp_restriction, graph_evidence, http_json
-
-
-# Keep single-node reference profiles separate from disaggregated KV transfer.
-_PROFILES = {
-    "tp": ("tensor_parallel_size", None, None),
-    "pcp": ("prefill_context_parallel_size", "deepep_high_throughput", "DeepEPHT"),
-    "dp": ("data_parallel_size", "deepep_low_latency", "DeepEPLL"),
-}
-
-
-def check_layout(log, model, layout, size, width):
-    """Reject a different run, a mixed layout or a backend that did not initialize."""
-    entries = re.findall(r"\[startup\.py:\d+\] non-default args: (\{.*\})", log)
-    if len(entries) != 1 or len(entries[0]) > 65536:
-        raise ValueError("expected one vLLM 0.36 server startup")
-    args = ast.literal_eval(entries[0])
-    axis, backend, manager = _PROFILES[layout]
-    if args.get("model") != model or args.get("kv_transfer_config"):
-        raise ValueError("expected a single-node model without KV transfer")
-    axes = [entry[0] for entry in _PROFILES.values()] + [
-        "pipeline_parallel_size", "decode_context_parallel_size"]
-    if size < 2 or any(args.get(key, 1) != (size if key == axis else 1) for key in axes):
-        raise ValueError("parallel sizes do not match the selected profile")
-    if args.get("enable_expert_parallel", False) != bool(backend):
-        raise ValueError("unexpected expert parallel setting")
-    if backend and (args.get("all2all_backend") != backend
-                    or f"Using {manager}All2AllManager all2all manager." not in log):
-        raise ValueError("missing requested DeepEP manager")
-    spec = args.get("speculative_config") or {}
-    if width < 1 or spec.get("method") != "mtp" or spec.get("num_speculative_tokens") != width:
-        raise ValueError("MTP configuration mismatch")
-    if not args.get("cudagraph_metrics") or args.get("enforce_eager"):
-        raise ValueError("graph dispatch metrics required")
-    return size if layout == "dp" else 1
+from tools.vllm_model_suite import graph_evidence, http_json
+from tools.vllm_parallel_profile import PROFILES, check_layout, resolve_graph_mode
 
 
 def log_checkpoint(text):
@@ -53,22 +18,19 @@ def log_checkpoint(text):
 
 
 def verify(log, out, model, layout, size, width):
-    engines = check_layout(log, model, layout, size, width)
+    start = json.loads((out / "checkpoint.json").read_text(encoding="utf-8"))
+    prefix = log[:start["length"]]
+    if log_checkpoint(prefix) != start:
+        raise ValueError("server log changed during the measurement")
+    engines = check_layout(prefix, model, layout, size, width)
+    mode, override = resolve_graph_mode(prefix, log, layout, size)
     spec = inspect_speculative(
         [out / "before", out / "after"], model=model, draft_width=width,
         expected_decode_engines=engines, require_active_decode_engines=True,
         require_all_draft_positions=True,
     )
-    override = None
-    if layout == "pcp":
-        override = _pcp_restriction(log, ["--prefill-context-parallel-size", str(size)])
-    mode = "PIECEWISE" if override else "FULL_AND_PIECEWISE"
-    start = json.loads((out / "checkpoint.json").read_text(encoding="utf-8"))
-    prefix = log[:start["length"]]
-    if log_checkpoint(prefix) != start:
-        raise ValueError("server log changed during the measurement")
     graph = graph_evidence(log, previous_log=prefix, expected_mode=mode)
-    if graph["verdict"] != "PASS" or (override and override["verdict"] != "PASS"):
+    if graph["verdict"] != "PASS":
         raise ValueError("missing measured graph dispatch")
     return dict(layout=layout, size=size, model=model, spec=spec, graphs=graph,
                 core_pcp_restriction=override)
@@ -110,7 +72,7 @@ def measure(base, server_log, out, model, engines):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--layout", choices=_PROFILES, required=True)
+    parser.add_argument("--layout", choices=PROFILES, required=True)
     parser.add_argument("--size", type=int, default=8)
     parser.add_argument("--width", type=int, default=3)
     parser.add_argument("--port", type=int, default=8000)

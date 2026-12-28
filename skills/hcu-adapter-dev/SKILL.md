@@ -24,6 +24,13 @@ PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动
 使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp` 分别验证，
 核对实际通信后端和每个引擎的起草计数。PCP 仅在 Core 日志明确降级时单列 PIECEWISE，
 不得把它标成 FULL 通过。复核时保留原服务日志、前后指标与 checkpoint.json。
+单机 Python 服务做 HumanEval 32 时，用同一组追加式日志和投机指标验证并行配置。
+在 `python -m tools.vllm_evalscope` 后传入评测目录、模型和以下参数。TP、PCP、DP
+分别选择 `tp`、`pcp`、`dp`，按实测规模填写并行度和草稿宽度。例如 PCP8 + EP8 + MTP3
+使用 `--mtp-layout pcp --parallel-size 8 --draft-width 3 --graph-logs start.log end.log
+--speculative-metrics start.metrics end.metrics`。这条路径自动检查服务启动、前端、32 次
+请求、各引擎与草稿位置、图调度和通信后端。不得手填更低的图要求。精度门槛和思考
+配置按场景预先约定。双机传输仍用 Mooncake 与两端 RDMA 证据单独验收。
 
 以目标版本的 `vllm serve --help=all`、配置解析代码和实际生效值为准。先跑
 默认组。MR 同时提供可复制的最短服务命令和单独的测试参数。移除冗余变量、

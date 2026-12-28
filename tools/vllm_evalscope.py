@@ -449,8 +449,25 @@ def parse_args(argv=None):
                              "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
+    parser.add_argument("--mtp-layout", choices=("tp", "pcp", "dp"),
+                        help="Verify the single-node Python MTP layout and derive graph "
+                             "coverage from the same service's Core startup records")
+    parser.add_argument("--parallel-size", type=int, help="Expected size of the MTP layout axis")
     args = parser.parse_args(argv)
-    if bool(args.graph_logs) != bool(args.expected_graph_mode):
+    if args.mtp_layout:
+        if not args.parallel_size or args.parallel_size < 2:
+            parser.error("--mtp-layout requires --parallel-size >= 2")
+        if not args.graph_logs or not args.speculative_metrics or not args.draft_width:
+            parser.error("--mtp-layout requires --graph-logs, --speculative-metrics and --draft-width")
+        if args.expected_graph_mode or args.expected_frontend == "rust":
+            parser.error("--mtp-layout derives the graph mode for a Python API server")
+        args.verify_chat_window = True
+        args.expected_frontend = "python"
+        args.require_active_decode_engines = True
+        args.require_all_draft_positions = True
+    elif args.parallel_size is not None:
+        parser.error("--parallel-size requires --mtp-layout")
+    elif bool(args.graph_logs) != bool(args.expected_graph_mode):
         parser.error("--graph-logs and --expected-graph-mode must be supplied together")
     if args.verify_chat_window and not args.graph_logs:
         parser.error("--verify-chat-window requires --graph-logs")
@@ -479,7 +496,8 @@ def parse_args(argv=None):
         parser.error("--rdma-tx-counters requires --rdma-rx-counters")
     if args.rdma_rx_counters and (not args.mooncake_metrics or args.expected_decode_engines is None):
         parser.error("--rdma-rx-counters requires --mooncake-metrics and --expected-decode-engines")
-    if args.require_active_decode_engines and args.expected_decode_engines is None:
+    if (args.require_active_decode_engines and args.expected_decode_engines is None
+            and not args.mtp_layout):
         parser.error("--require-active-decode-engines requires --expected-decode-engines")
     return args
 
@@ -489,6 +507,22 @@ def validate(args):
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
+    engines = args.expected_decode_engines
+    mode = args.expected_graph_mode
+    if args.graph_logs:
+        before, after = (path.read_text(encoding="utf-8", errors="replace")
+                         for path in args.graph_logs)
+    if args.mtp_layout:
+        from tools.vllm_parallel_profile import check_layout, resolve_graph_mode
+
+        engines = check_layout(before, args.model, args.mtp_layout, args.parallel_size,
+                               args.draft_width)
+        if args.expected_decode_engines not in (None, engines):
+            raise ValueError("decode engine count conflicts with the verified MTP layout")
+        mode, override = resolve_graph_mode(before, after, args.mtp_layout, args.parallel_size)
+        result["parallel"] = dict(layout=args.mtp_layout, size=args.parallel_size,
+                                  decode_engines=engines, expected_graph_mode=mode,
+                                  core_pcp_restriction=override)
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(
             args.mooncake_metrics, draft_width=args.draft_width,
@@ -501,17 +535,14 @@ def validate(args):
     elif args.speculative_metrics:
         result["speculative"] = inspect_speculative(
             args.speculative_metrics, model=args.model, draft_width=args.draft_width,
-            expected_decode_engines=args.expected_decode_engines or 1,
+            expected_decode_engines=engines or 1,
             require_active_decode_engines=args.require_active_decode_engines,
             require_all_draft_positions=args.require_all_draft_positions,
         )
     if args.graph_logs:
         from tools.vllm_model_suite import graph_evidence
 
-        before, after = (path.read_text(encoding="utf-8", errors="replace")
-                         for path in args.graph_logs)
-        result["graphs"] = graph_evidence(after, previous_log=before,
-                                          expected_mode=args.expected_graph_mode)
+        result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode)
         if args.verify_chat_window:
             delta = after[len(before):]
             window = _chat_window(delta, result["total"], check_source=bool(args.expected_frontend))

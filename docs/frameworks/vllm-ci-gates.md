@@ -384,6 +384,24 @@ python -m tools.vllm_tool_probe 8000 /models/Qwen3-8B --compute-order --temperat
 python3 -m tools.vllm_evalscope_isolated "$CONTAINER" /tmp/he036/env --model /models/Qwen3-8B --api-url http://127.0.0.1:8000/v1 --api-key EMPTY --eval-type openai_api --dataset-args '{"humaneval":{"dataset_id":"/tmp/he036/he32"}}' --limit 32 --eval-batch-size 8 --generation-config '{"max_tokens":32768,"temperature":0.6,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"seed":0,"timeout":1800,"retries":0}' --work-dir qwen3 --no-timestamp
 ```
 
+对于单节点 Python MTP 服务，在启动时加入 `--cudagraph-metrics`。预热后等服务空闲，
+在同一个 32 题窗口前后各保存一次完整服务日志和 `/metrics`。例如评测 PCP8 + EP8 +
+MTP3 时，在 Adapter 仓库中运行下面的命令。将 `RUN` 和 `MODEL` 分别设为本轮 EvalScope
+输出目录和实际模型路径。以下示例预先要求 32 题全部通过，并检查思考计量及内容是否存在。
+
+```bash
+python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
+  --mtp-layout pcp --parallel-size 8 --draft-width 3 \
+  --graph-logs start.log end.log --speculative-metrics start.metrics end.metrics \
+  --require-thinking --require-reasoning-content --minimum-passed 32
+```
+
+同一入口支持 `--mtp-layout tp`、`pcp` 和 `dp`。分别检查纯 TP、EP 配合
+DeepEP 高吞吐、EP 配合 DeepEP 低延时。DP 检查每个解码引擎。指标中每个草稿位置均须
+有接受记录。窗口内必须恰好有 32 个成功的聊天请求。默认要求 FULL 和 PIECEWISE，
+只有同一服务在窗口开始前明确记录 Core 的 PCP 限制，才按 PIECEWISE 验收。
+此时无需再传 `--expected-graph-mode`。该检查不用于分离的 P/D 服务。
+
 回到推理容器，从 Adapter 仓库运行。这里以 32 为严格门槛。正式 CI 要在运行前确定
 对应场景的门槛。报告检查遇到截断、缺题、计分不一致或思考证据不足时返回非零。
 

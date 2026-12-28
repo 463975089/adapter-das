@@ -1155,6 +1155,78 @@ def _frontend_logs(frontend):
     return startup, access, graph
 
 
+@pytest.mark.parametrize("layout,fault", [
+    ("tp", None), ("dp", None), ("pcp", None), ("pcp", "no_warning"),
+    ("pcp", "late_warning"), ("pcp", "other_pid"), ("pcp", "no_manager"),
+    ("dp", "missing_engine"), ("tp", "restart"), ("tp", "missing_chat"),
+])
+def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
+    from tools import vllm_evalscope as single
+
+    monkeypatch.chdir(tmp_path)
+    samples = SpeculativeWindowTests()
+    make_run(tmp_path, model=samples.model, complete=True)
+    start, access, graph = _frontend_logs("python")
+    options = dict(model=samples.model, cudagraph_metrics=True,
+                   speculative_config=dict(method="mtp", num_speculative_tokens=3))
+    if layout == "tp":
+        options.update(tensor_parallel_size=8)
+    else:
+        pcp = layout == "pcp"
+        options.update(enable_expert_parallel=True, prefill_context_parallel_size=8 if pcp else 1,
+                       data_parallel_size=1 if pcp else 8,
+                       all2all_backend="deepep_high_throughput" if pcp else "deepep_low_latency")
+        if fault != "no_manager":
+            start += f"Using DeepEP{'HT' if pcp else 'LL'}All2AllManager all2all manager.\n"
+    entry = f"[startup.py:96] non-default args: {options!r}\n"
+    start += entry
+    if layout == "pcp":
+        warning = ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
+                   "Prefill context parallel (PCP) is enabled, which is incompatible with "
+                   "full CUDA graphs. Overriding cudagraph_mode to PIECEWISE.\n")
+        graph = "".join(line for line in graph.splitlines(keepends=True) if "| FULL |" not in line)
+        graph = graph.replace("FULL_AND_PIECEWISE", "PIECEWISE")
+        if fault == "late_warning":
+            graph = warning + graph
+        elif fault != "no_warning":
+            start += warning.replace("pid=42", "pid=94") if fault == "other_pid" else warning
+    Path("start").write_text(start)
+    Path("end").write_text(start + access * (31 if fault == "missing_chat" else 32)
+                           + graph + (entry if fault == "restart" else ""))
+    engines = 8 if layout == "dp" else 1
+    ranks = range(engines - int(fault == "missing_engine"))
+    Path("before").write_text("".join(samples.positions(i, 1, (0, 0, 0)) for i in ranks))
+    Path("after").write_text("".join(samples.positions(i, 5) for i in ranks))
+    args = single.parse_args([".", "--model", samples.model, "--mtp-layout", layout,
+                              "--parallel-size", "8", "--draft-width", "3",
+                              "--graph-logs", "start", "end",
+                              "--speculative-metrics", "before", "after"])
+    if fault:
+        with pytest.raises(ValueError):
+            single.passed(args, single.validate(args))
+        return
+    result = single.validate(args)
+    assert single.passed(args, result)
+    assert result["parallel"]["decode_engines"] == result["speculative"]["engines_checked"] == engines
+    assert result["parallel"]["expected_graph_mode"] == (
+        "PIECEWISE" if layout == "pcp" else "FULL_AND_PIECEWISE")
+    assert result["chat_window"]["frontend"] == "python"
+
+
+@pytest.mark.parametrize("options", [
+    ["--parallel-size", "8"], ["--mtp-layout", "tp"],
+    ["--mtp-layout", "tp", "--parallel-size", "8", "--expected-graph-mode", "PIECEWISE"],
+    ["--mtp-layout", "tp", "--parallel-size", "8", "--expected-frontend", "rust"],
+])
+def test_eval_rejects_invalid_mtp_profile(options):
+    from tools.vllm_evalscope import parse_args
+
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["run", "--model", "m", "--graph-logs", "a", "b",
+                    "--speculative-metrics", "s", "t", "--draft-width", "3", *options])
+    assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("frontend", ["python", "rust"])
 @pytest.mark.parametrize("missing", [None, "FULL", "PIECEWISE", "last_acceptance"])
 def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
