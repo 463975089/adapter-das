@@ -31,13 +31,16 @@ def counters(text, model, rank):
     return values["vllm:prefix_cache_hits_total"], values["vllm:prefix_cache_queries_total"]
 
 
-def measure(fetch, generate):
-    """Require cold, same-salt hit and independently salted cold generations."""
+def measure(fetch, generate, *, extend=None):
+    """Compare identical requests, optionally after priming a shorter prompt."""
     first, fresh = secrets.token_hex(16), secrets.token_hex(16)
     hits, outputs, lengths = [], [], []
-    for salt in (first, first, fresh):
+    requests = [(generate, first), (generate, first), (generate, fresh)]
+    if extend is not None:
+        requests = [(generate, first), (extend, first), (extend, fresh), (extend, first)]
+    for send, salt in requests:
         h0, q0 = fetch()
-        reply = generate(salt)
+        reply = send(salt)
         choices = reply.get("choices")
         if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
             raise ValueError("expected one completion")
@@ -63,6 +66,16 @@ def measure(fetch, generate):
         hits.append(h1 - h0)
         outputs.append(ids)
         lengths.append(size)
+    if extend is not None:
+        if not lengths[0] < lengths[1] == lengths[2] == lengths[3]:
+            raise ValueError("expected a longer, stable continuation prompt")
+        cold, warm, isolated, replay = hits
+        stable = outputs[1] == outputs[2] == outputs[3]
+        # A cached generation can also overlap the continuation. Report the
+        # observed count rather than assuming a particular physical block size.
+        ok = cold == isolated == 0 and warm > 0 and replay > 0 and stable
+        return dict(prompt_tokens=lengths[0], extended_tokens=lengths[1],
+                    hits=hits, identical_token_ids=stable, verdict="PASS" if ok else "FAIL")
     if len(set(lengths)) != 1:
         raise ValueError("prefix prompt changed between runs")
     cold, warm, isolated = hits
@@ -71,7 +84,7 @@ def measure(fetch, generate):
                 verdict="PASS" if cold == isolated == 0 and warm > 0 and stable else "FAIL")
 
 
-def run(model, port, rank=0):
+def run(model, port, rank=0, *, extend_prompt=False):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
     base = f"http://127.0.0.1:{port}"
@@ -79,8 +92,8 @@ def run(model, port, rank=0):
               + "".join(f"Entry {i} has been checked.\n" for i in range(420))
               + "Continue counting by ones: 1, 2, 3, 4, 5, 6, 7,")
 
-    def generate(salt):
-        data = dict(model=model, prompt=prompt, temperature=0, max_tokens=8,
+    def generate(salt, text=prompt):
+        data = dict(model=model, prompt=text, temperature=0, max_tokens=8,
                     ignore_eos=True, return_token_ids=True, cache_salt=salt)
         req = urllib.request.Request(
             base + "/v1/completions", data=json.dumps(data).encode(),
@@ -91,7 +104,11 @@ def run(model, port, rank=0):
             raise ValueError("unexpected prefix probe model")
         return answer
 
-    return measure(lambda: counters(request(base + "/metrics"), model, rank), generate)
+    def extend(salt):
+        return generate(salt, prompt + " 8, 9, 10, 11, 12, 13, 14, 15,")
+
+    return measure(lambda: counters(request(base + "/metrics"), model, rank), generate,
+                   extend=extend if extend_prompt else None)
 
 
 if __name__ == "__main__":
@@ -99,7 +116,9 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--rank", type=int, default=0)
+    parser.add_argument("--extend-prompt", action="store_true",
+                        help="prime a shorter prompt before testing a continuation")
     args = parser.parse_args()
-    report = run(args.model, args.port, args.rank)
+    report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt)
     print(json.dumps(report))
     raise SystemExit(0 if report["verdict"] == "PASS" else 1)

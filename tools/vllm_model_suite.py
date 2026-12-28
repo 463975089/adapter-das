@@ -1039,7 +1039,8 @@ def exercise_tools(config, path, port, name):
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "prefix-cache")
+             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs",
+                         "prefix-cache", "prefix-extension")
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
@@ -1451,6 +1452,10 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 result["gates"]["prefix-cache"] = "FAIL"
                 result["prefix_cache"] = vllm_prefix_probe.run(name, port)
                 result["gates"]["prefix-cache"] = result["prefix_cache"]["verdict"]
+                if case.get("enable_mamba_shared_prefix_checkpoint"):
+                    result["gates"]["prefix-extension"] = "FAIL"
+                    result["prefix_extension"] = vllm_prefix_probe.run(name, port, extend_prompt=True)
+                    result["gates"]["prefix-extension"] = result["prefix_extension"]["verdict"]
             if observe:
                 from tools import vllm_observation
 
