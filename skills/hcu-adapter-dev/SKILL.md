@@ -28,7 +28,10 @@ GLM-5.3 的 TP8、TP8+MTP3 和 DP8+EP8 低延时 MTP3 分开测试，分别记�
 PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动时增加 `--cudagraph-metrics`，
 使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp` 分别验证，
 核对实际通信后端和每个引擎的起草计数。PCP 仅在 Core 日志明确降级时单列 PIECEWISE，
-不得把它标成 FULL 通过。复核时保留原服务日志、前后指标与 checkpoint.json。
+不得把它标成 FULL 通过。复核时保留原服务日志、前后指标、`checkpoint.json`
+和 `answers.json`。原始运行和 `--replay` 都要核对全部预热和正式请求的序号、
+结束原因、输出长度和摘要。出现错误答案时收齐其他请求与结束指标，仍须判失败。
+区分截断、空答和编号错误。缺少输出证据的旧记录须重测，不得用 HTTP 200 代替。
 单机 Python 服务做 HumanEval 32 时，用同一组追加式日志和投机指标验证并行配置。
 在 `python -m tools.vllm_evalscope` 后传入评测目录、模型和以下参数。TP、PCP、DP
 分别选择 `tp`、`pcp`、`dp`，按实测规模填写并行度和草稿宽度。例如 PCP8 + EP8 + MTP3

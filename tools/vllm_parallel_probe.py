@@ -17,6 +17,44 @@ def log_checkpoint(text):
     return dict(length=len(text), sha256=hashlib.sha256(text.encode()).hexdigest())
 
 
+def _receipt(index, result):
+    """Keep evidence for the synthetic answer without recording the thinking trace."""
+    choice = result["choices"][0]
+    text = (choice["message"].get("content") or "").strip()
+    reason = choice.get("finish_reason")
+    return dict(index=index, output=log_checkpoint(text),
+                finish=reason if reason in ("stop", "length") else "other",
+                prompt_tokens=result["usage"]["prompt_tokens"],
+                completion_tokens=result["usage"]["completion_tokens"])
+
+
+def _indices(engines):
+    return range(51, 51 + 2 * engines), range(max(4, engines * 3))
+
+
+def _verify_answers(out, start, engines):
+    answers = json.loads((out / "answers.json").read_text(encoding="utf-8"))
+    if answers.get("checkpoint") != start:
+        raise ValueError("answer receipts do not match the measured log")
+    warmup, measured = _indices(engines)
+    failed = []
+    for key, indices in (("warmup", warmup), ("measured", measured)):
+        rows = answers.get(key)
+        if not isinstance(rows, list) or len(rows) != len(indices):
+            raise ValueError(f"incomplete {key} answer receipts")
+        for index, row in zip(indices, rows):
+            if (type(row.get("index")) is not int or row["index"] != index
+                    or any(type(row.get(k)) is not int or row[k] < 1
+                           for k in ("prompt_tokens", "completion_tokens"))):
+                raise ValueError(f"invalid {key} answer receipt at {index}")
+            if row.get("finish") != "stop" or row.get("output") != log_checkpoint(str(316782 + index)):
+                failed.append(index)
+    if failed:
+        raise ValueError(f"incorrect responses for probes {failed}")
+    return dict(requests=len(measured),
+                longest_prompt=max(row["prompt_tokens"] for row in answers["measured"]))
+
+
 def verify(log, out, model, layout, size, width):
     start = json.loads((out / "checkpoint.json").read_text(encoding="utf-8"))
     prefix = log[:start["length"]]
@@ -33,7 +71,7 @@ def verify(log, out, model, layout, size, width):
     if graph["verdict"] != "PASS":
         raise ValueError("missing measured graph dispatch")
     return dict(layout=layout, size=size, model=model, spec=spec, graphs=graph,
-                core_pcp_restriction=override)
+                core_pcp_restriction=override, **_verify_answers(out, start, engines))
 
 
 def measure(base, server_log, out, model, engines):
@@ -50,23 +88,24 @@ def measure(base, server_log, out, model, engines):
         result = http_json(base, "/v1/chat/completions", dict(
             model=model, messages=[dict(role="user", content=prompt)], max_tokens=2048,
             seed=42 + i, chat_template_kwargs={"enable_thinking": True}), timeout=420)
-        choice = result["choices"][0]
-        if (choice["finish_reason"] != "stop"
-                or (choice["message"].get("content") or "").strip() != value):
-            raise ValueError(f"incorrect response for probe {i}")
-        return result["usage"]["prompt_tokens"]
+        return _receipt(i, result)
 
     with ThreadPoolExecutor(max_workers=min(16, 2 * engines + 2)) as pool:
         # Initialize all engine counters, then separate warmup and measured tables.
-        list(pool.map(request, range(51, 51 + 2 * engines)))
+        warmup, measured = _indices(engines)
+        warm = list(pool.map(request, warmup))
         time.sleep(16)
         snapshot("before")
         text = server_log.read_text(encoding="utf-8", errors="replace")
-        (out / "checkpoint.json").write_text(json.dumps(log_checkpoint(text)), encoding="utf-8")
-        lengths = list(pool.map(request, range(max(4, engines * 3))))
+        start = log_checkpoint(text)
+        (out / "checkpoint.json").write_text(json.dumps(start), encoding="utf-8")
+        # A wrong answer must fail the run, but must not discard the other
+        # workers' results or the final MTP and graph evidence.
+        rows = list(pool.map(request, measured))
+        answers = dict(checkpoint=start, warmup=warm, measured=rows)
+        (out / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
         time.sleep(18)
         snapshot("after")
-    return dict(requests=len(lengths), longest_prompt=max(lengths))
 
 
 def main():
@@ -79,18 +118,16 @@ def main():
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--replay", action="store_true",
-                        help="verify saved metrics and graph evidence without new requests")
+                        help="verify saved responses, metrics and graph evidence without new requests")
     args = parser.parse_args()
     params = (args.model, args.layout, args.size, args.width)
-    measured = {}
     if not args.replay:
         engines = check_layout(args.server_log.read_text(encoding="utf-8", errors="replace"), *params)
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-        measured = measure(f"http://127.0.0.1:{args.port}", args.server_log, args.out,
-                           args.model, engines)
+        measure(f"http://127.0.0.1:{args.port}", args.server_log, args.out, args.model, engines)
     log = args.server_log.read_text(encoding="utf-8", errors="replace")
     report = verify(log, args.out, *params)
-    print(json.dumps({**report, **measured}, indent=2))
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

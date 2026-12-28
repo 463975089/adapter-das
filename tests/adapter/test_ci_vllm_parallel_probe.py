@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import io
 import json
 
 import pytest
@@ -41,16 +42,63 @@ def test_independent_layouts(layout, axis, backend, manager, engines):
 def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
     log = startup(tensor_parallel_size=8)
     (tmp_path / "checkpoint.json").write_text(json.dumps(probe.log_checkpoint(log)))
+    path = tmp_path / "answers.json"
+
+    def rows(indices):
+        return [dict(index=i, output=probe.log_checkpoint(str(316782 + i)), finish="stop",
+                     prompt_tokens=10 + i, completion_tokens=12) for i in indices]
+
+    answers = dict(checkpoint=probe.log_checkpoint(log), warmup=rows([51, 52]),
+                   measured=rows(range(4)))
+    path.write_text(json.dumps(answers))
     calls = []
     monkeypatch.setattr(probe, "inspect_speculative", lambda paths, **kw: calls.append(kw) or {})
     monkeypatch.setattr(probe, "graph_evidence", lambda *a, **kw: {"verdict": "PASS"})
-    probe.verify(log + "dispatch", tmp_path, "m", "tp", 8, 3)
+    report = probe.verify(log + "dispatch", tmp_path, "m", "tp", 8, 3)
+    assert report["requests"] == 4 and report["longest_prompt"] == 13
     assert calls[0]["require_all_draft_positions"] and calls[0]["require_active_decode_engines"]
     with pytest.raises(ValueError, match="changed"):
         probe.verify("new\n" + log, tmp_path, "m", "tp", 8, 3)
+    for bad in (dict(answers, checkpoint=probe.log_checkpoint("other")), dict(answers, warmup=[]),
+                dict(answers, measured=rows([0, 1, 2, 2])),
+                dict(answers, measured=[dict(a, finish="length") for a in rows(range(4))]),
+                dict(answers, measured=[dict(a, prompt_tokens=True) for a in rows(range(4))])):
+        path.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            probe.verify(log, tmp_path, "m", "tp", 8, 3)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        probe.verify(log, tmp_path, "m", "tp", 8, 3)
     monkeypatch.setattr(probe, "graph_evidence", lambda *a, **kw: {"verdict": "FAIL"})
     with pytest.raises(ValueError, match="dispatch"):
         probe.verify(log, tmp_path, "m", "tp", 8, 3)
+
+
+def test_wrong_dp_answer_keeps_metrics_and_fails_replay(monkeypatch, tmp_path):
+    def reply(base, route, body, timeout):
+        i = body["seed"] - 42
+        answer = "wrong" if i in (14, 52) else f" {316782 + i}\n"
+        message = dict(content=answer, reasoning="private trace")
+        return dict(choices=[dict(finish_reason="stop", message=message)],
+                    usage=dict(prompt_tokens=100, completion_tokens=13))
+
+    class Opener:
+        def open(self, url, timeout):
+            return io.BytesIO(b"metrics")
+
+    log = tmp_path / "log"
+    log.write_text("prefix")
+    monkeypatch.setattr(probe, "http_json", reply)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda _: Opener())
+    probe.measure("test", log, tmp_path, "m", 8)
+    raw = (tmp_path / "answers.json").read_text()
+    assert not any(value in raw for value in ("wrong", "private trace", '"316782"'))
+    assert len(json.loads(raw)["measured"]) == 24
+    for name in ("before", "after"):
+        assert (tmp_path / name).read_bytes() == b"metrics"
+    with pytest.raises(ValueError, match=r"probes \[52, 14\]"):
+        probe._verify_answers(tmp_path, probe.log_checkpoint("prefix"), 8)
 
 
 @pytest.mark.parametrize("side,axis,rank,backend,manager,role", [
