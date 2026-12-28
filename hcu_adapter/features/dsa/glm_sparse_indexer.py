@@ -147,8 +147,19 @@ def matches(config):
     if ARCH in (getattr(model.hf_config, "architectures", None) or ()):
         return True
     text = getattr(model, "hf_text_config", None)
-    if getattr(text, "model_type", None) not in ("glm_loop_text", "glm_loop_mtp"):
-        return False
+    family = getattr(text, "model_type", None)
+    if family not in ("glm_loop_text", "glm_loop_mtp"):
+        # Core's platform DSA reader consumes the same shuffled FP8 indexer
+        # cache for the packed backbone and its separately built MTP draft.
+        if family == "deepseek_mtp":
+            target = getattr(getattr(config, "speculative_config", None),
+                             "target_model_config", None)
+            family = getattr(getattr(target, "hf_config", None), "model_type", None)
+        if (family != "glm_moe_dsa"
+                or getattr(model, "quantization", None) != "hcu_channel_w4a8"
+                or config.parallel_config.prefill_context_parallel_size != 1
+                or config.parallel_config.decode_context_parallel_size != 1):
+            return False
     if (getattr(text, "index_n_heads", None), getattr(text, "index_head_dim", None),
             getattr(text, "index_topk", None)) != (32, 128, 2048):
         return False

@@ -196,3 +196,32 @@ def test_draft_keeps_packed_flashmla_backend(monkeypatch, explicit):
     if legacy.is_file():
         assert result.attention_config is not original.attention_config
     assert original.attention_config.backend == "FLASHMLA_SPARSE"
+
+
+@pytest.mark.parametrize("family", ["glm_moe_dsa", "deepseek_mtp"])
+def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family):
+    from hcu_adapter.bridges import vllm
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+    from hcu_adapter.infra import hcu_env
+
+    text = NS(model_type=family, index_n_heads=32, index_head_dim=128, index_topk=2048)
+    target = NS(hf_config=NS(model_type="glm_moe_dsa"))
+    model = NS(hf_config=text, hf_text_config=text, quantization="hcu_channel_w4a8")
+    parallel = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    cfg = NS(model_config=model, parallel_config=parallel,
+             speculative_config=NS(target_model_config=target))
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx938"))
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    assert indexer.matches(cfg)
+    for obj, key, value in (
+        (text, "index_topk", 1024), (text, "index_head_dim", 64),
+        (text, "index_n_heads", 16), (model, "quantization", "fp8"),
+        (parallel, "prefill_context_parallel_size", 8),
+        (parallel, "decode_context_parallel_size", 2),
+        (text if family == "glm_moe_dsa" else target.hf_config, "model_type", "deepseek_v32"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not indexer.matches(cfg)
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not indexer.matches(cfg)
