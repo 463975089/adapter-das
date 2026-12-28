@@ -478,6 +478,54 @@ def test_v036_zero_points_follow_tuning_parameters():
     assert bridge.requires_native_scaled_mm(params, (), dict(azp_adj=torch.tensor(0)))
 
 
+@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
+def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, arch):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    envs = SimpleNamespace(VLLM_BATCH_INVARIANT=False)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    native = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.determinism",
+                        SimpleNamespace(batch_invariant=native))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert not bi.install()
+    envs.VLLM_BATCH_INVARIANT = True
+    assert not bi.install()  # An upstream version without this selector.
+
+    fallback = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
+                    GROUP_SIZE_M=8, num_stages=3, num_warps=8)
+    tuned = fallback.copy()
+
+    def select(M, N, K, dtype, default):
+        return tuned if N == 256 else default
+
+    native._get_matmul_config = select
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not bi.install()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
+    assert not bi.install()
+    monkeypatch.delenv("HCU_DISABLE_OPS")
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx928", "fixture"))
+    assert not bi.install()
+    assert native._get_matmul_config is select
+
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "fixture"))
+    assert bi.install()
+    assert not bi.install()
+    choose = native._get_matmul_config
+    for dtype in (torch.bfloat16, torch.float16):
+        for rows in (1, 5, 8, 129):
+            assert choose(rows, 512, 4096, dtype, fallback) == dict(fallback, num_stages=2)
+            assert choose(rows, 256, 4096, dtype, fallback) is tuned
+        for field in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "num_stages"):
+            changed = dict(fallback, **{field: fallback[field] // 2})
+            assert choose(5, 512, 4096, dtype, changed) is changed
+    assert choose(1, 512, 4096, torch.float32, fallback) is fallback
+    assert fallback == tuned and fallback["num_stages"] == 3
+
+
 def test_empty_linear_restores_width_and_keeps_upstream_paths(startup, monkeypatch):
     from hcu_adapter.bridges import vllm_empty_linear as empty
 

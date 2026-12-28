@@ -22,6 +22,10 @@ FULL、PIECEWISE 和实际补齐档位，按回执逐长度核对预填充次数
 在 L2 清单指定 `expected_weight_format=bf16` 时，稠密模型与 KV 测试共用
 `dense_bf16_weight_count` 读取分片头。保留真实投影和未量化证据。
 MoE 必须有专家权重，不得因缺少专家而删除格式声明或退回稠密检查。
+单独复测官方 `VLLM_BATCH_INVARIANT=1` 时，保留未开启的对照组。gfx936、gfx938
+按实际共享内存限额复测官方持久矩阵乘，分开记录 BF16、FP16、FP32、转置及连续权重、
+不同批量的公共前缀和改变输入后的图重放。保留官方调优结果和 K 归约顺序。
+独立内核数值测试不能替代整机启动、默认图和 G5。不可把此诊断开关加到日常服务命令。
 同版本 Plugin 可能有多次构建。对照 `g5.json` 中的 `plugin_python` 及交付包摘要，
 用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
