@@ -1043,14 +1043,42 @@ def exercise_tools(config, path, port, name):
     return evidence
 
 
+_PREFIX_GATES = ("prefix-cache", "prefix-extension", "prefix-boundaries")
+
+
+def _prefix_reference(run, gate):
+    """Compare independent cold requests, never engine-specific hit counts."""
+    receipt = run.get(gate.replace("-", "_"))
+    if not isinstance(receipt, dict) or receipt.get("verdict") != "PASS":
+        return None
+    digest = receipt.get("cold_reference_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        return None
+    if gate == "prefix-boundaries":
+        unit = receipt.get("match_unit")
+        rows = receipt.get("boundaries")
+        if (type(unit) is not int or unit < 10 or not isinstance(rows, list) or len(rows) != 2
+                or receipt.get("identical_cold_outputs") is not True
+                or any(not isinstance(row, dict) or row.get("cold_reference_sha256") != digest
+                       or row.get("verdict") != "PASS" for row in rows)):
+            return None
+        return digest, unit
+    return digest, None
+
+
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
              for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs",
-                         "prefix-cache", "prefix-extension", "prefix-boundaries")
+                         *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
+    for gate in _PREFIX_GATES:
+        if gates.get(gate) == "PASS":
+            ref = _prefix_reference(first, gate)
+            if ref is None or ref != _prefix_reference(second, gate):
+                gates[gate] = "FAIL"
     return gates
 
 
@@ -1468,6 +1496,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                         result["prefix_boundaries"] = vllm_prefix_probe.run(
                             name, port, sweep_match_unit=case["prefix_match_unit"])
                         result["gates"]["prefix-boundaries"] = result["prefix_boundaries"]["verdict"]
+                        # Text and tokenized versions of the same continuation
+                        # must agree on their independent cold reference too.
+                        if (result["prefix_extension"]["cold_reference_sha256"]
+                                != result["prefix_boundaries"]["cold_reference_sha256"]):
+                            result["gates"]["prefix-boundaries"] = "FAIL"
             if observe:
                 from tools import vllm_observation
 

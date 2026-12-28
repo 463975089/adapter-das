@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure automatic prefix caching on one isolated local vLLM engine."""
 import argparse
+import hashlib
 import json
 import math
 import secrets
@@ -35,6 +36,12 @@ def _token_ids(tokens):
     return isinstance(tokens, list) and bool(tokens) and all(type(i) is int and i >= 0 for i in tokens)
 
 
+def _reference(prompt, output):
+    """Bind the synthetic cold input and its completion without retaining either."""
+    encoded = json.dumps([prompt, output], separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def measure(fetch, generate, *, extend=None):
     """Compare identical requests, optionally after priming a shorter prompt."""
     report, _ = _measure(fetch, generate, extend)
@@ -44,7 +51,7 @@ def measure(fetch, generate, *, extend=None):
 def _measure(fetch, generate, extend, *, expected_prompts=None):
     """Keep the independent cold reference in memory, outside the CI report."""
     first, fresh = secrets.token_hex(16), secrets.token_hex(16)
-    hits, outputs, lengths = [], [], []
+    hits, outputs, lengths, prompts = [], [], [], []
     requests = [(generate, first), (generate, first), (generate, fresh)]
     if extend is not None:
         requests = [(generate, first), (extend, first), (extend, fresh), (extend, first)]
@@ -61,10 +68,11 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
         if (choice.get("finish_reason") != "length" or not _token_ids(ids) or len(ids) != 8
                 or type(size) is not int or size <= 0):
             raise ValueError("incomplete prefix probe or missing token IDs")
-        if expected_prompts is not None:
-            echoed = choice.get("prompt_token_ids")
-            if not _token_ids(echoed) or echoed != expected_prompts[index] or size != len(echoed):
-                raise ValueError("server did not confirm the exact prefix probe input")
+        echoed = choice.get("prompt_token_ids")
+        if (not _token_ids(echoed) or size != len(echoed)
+                or (expected_prompts is not None and echoed != expected_prompts[index])):
+            raise ValueError("server did not confirm the exact prefix probe input")
+        prompts.append(echoed)
         deadline = time.monotonic() + 15
         while True:
             h1, q1 = fetch()
@@ -80,15 +88,20 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
         hits.append(h1 - h0)
         outputs.append(ids)
         lengths.append(size)
+    reference = _reference(prompts[2], outputs[2])
     if extend is not None:
-        if not lengths[0] < lengths[1] == lengths[2] == lengths[3]:
+        if not (lengths[0] < lengths[1] and prompts[1] == prompts[2] == prompts[3]):
             raise ValueError("expected a longer, stable continuation prompt")
         cold, warm, isolated, replay = hits
+        # Cached generation can also overlap the next input. Never credit
+        # tokens beyond the primer and its actual generated continuation.
+        if (prompts[0] + outputs[0])[:warm] != prompts[1][:warm]:
+            raise ValueError("reported prefix hit extends beyond common input tokens")
         stable = outputs[1] == outputs[2] == outputs[3]
-        # A cached generation can also overlap the continuation. Report the
-        # observed count rather than assuming a particular physical block size.
+        # Report the observed count rather than assuming a physical block size.
         ok = cold == isolated == 0 and warm > 0 and replay > 0 and stable
         result = dict(prompt_tokens=lengths[0], extended_tokens=lengths[1],
+                      cold_reference_sha256=reference,
                       hits=hits, identical_token_ids=stable, verdict="PASS" if ok else "FAIL")
         if not stable:
             # Compare the same longer prompt only. Keep generated content out of CI reports.
@@ -99,11 +112,12 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
                                           ("isolated_replay", 2, 3))
             }
         return result, outputs[2]
-    if len(set(lengths)) != 1:
+    if not prompts[0] == prompts[1] == prompts[2]:
         raise ValueError("prefix prompt changed between runs")
     cold, warm, isolated = hits
     stable = outputs[0] == outputs[1] == outputs[2]
     result = dict(prompt_tokens=lengths[0], hits=hits, identical_token_ids=stable,
+                  cold_reference_sha256=reference,
                   verdict="PASS" if cold == isolated == 0 and warm > 0 and stable else "FAIL")
     return result, outputs[2]
 
@@ -130,6 +144,7 @@ def sweep(fetch, generate, tokens, unit):
     stable = cold[0] == cold[1]
     passed = stable and all(row["verdict"] == "PASS" for row in rows)
     return dict(match_unit=unit, boundaries=rows, identical_cold_outputs=stable,
+                cold_reference_sha256=rows[0]["cold_reference_sha256"] if stable else None,
                 verdict="PASS" if passed else "FAIL")
 
 
