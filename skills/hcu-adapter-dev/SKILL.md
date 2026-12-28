@@ -7,6 +7,16 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+升级时先保留 [双卡默认 G5](../../docs/frameworks/vllm-ci-gates.md#双卡默认图模式与-eager-的逐-token-对照)
+两份独立报告。手动运行 `vllm-g5-gfx936`，覆盖 W8A8、E5M2、FLASH_ATTN 和
+TRITON_ATTN。再运行 `vllm-g5-gfx938`，覆盖 BF16、E4M3、FLASHMLA、EP、MTP3
+和 Python、Rust。两台机器有空闲卡时并行跑两个架构。只要有一项缺失或失败，
+就保留未通过状态。每次用新目录，逐项核对服务名、引擎版本、注意力层清单、
+实际 FULL 和 PIECEWISE 调度，以及原始和重放回执。普通 PR 检查通过不能替代这两项。
+记录 `runtime.observed_config` 的编译策略，和实际执行的层后端分别报告。
+单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
+诊断结果单列。禁止依靠修改全局默认或加模型特例掩盖原始差异。
+
 在 CI 仓库变量 `HCU_VLLM_MODEL_ROOT` 中指定当前挂载根目录。L1.5、L2、
 并行、数值和观测任务共用它，服务命令保留原生参数。夜测汇总和通知都须从
 PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID。

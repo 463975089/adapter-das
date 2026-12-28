@@ -63,9 +63,9 @@ permissions:
 jobs:
   validate:
     name: vLLM ${{ inputs.suite == 'models' && 'L2 e2e models' || inputs.suite == 'upstream' && 'L1.5 upstream gate' || inputs.suite }}
-    # Optional repository JSON maps each vllm-kv-gfx* lane to an existing
-    # reserved single-card runner. Always verify its actual device before serving.
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && startsWith(inputs.suite, 'vllm-kv-') && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
+    # Map each manual KV or G5 suite name to a reserved runner for that
+    # architecture. G5 requires two devices, even on the fallback runner.
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && (startsWith(inputs.suite, 'vllm-kv-') || startsWith(inputs.suite, 'vllm-g5-')) && fromJSON(vars.HCU_VLLM_KV_RUNNERS || '{}')[inputs.suite]) || ((startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) || startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'models' || inputs.suite == 'vllm-comm' || inputs.suite == 'parallel') && 'hygon-bw1100-4card' || 'hygon-bw1100-1card' }}
     timeout-minutes: 240
     container:
       image: ${{ inputs.image }}
@@ -74,8 +74,8 @@ jobs:
         shell: bash
     env:
       HCU_ADAPTER_HOST: none
-      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
-      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      HIP_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
+      CUDA_VISIBLE_DEVICES: ${{ (startsWith(inputs.suite, 'vllm-pp-mtp-') || (inputs.suite == 'upstream' && inputs.nightly)) && '0,1,2,3' || (inputs.suite == 'parallel' && inputs.nightly) && '0,1,2' || (startsWith(inputs.suite, 'vllm-g5-') || inputs.suite == 'vllm-preload' || inputs.suite == 'vllm-mooncake' || inputs.suite == 'parallel' || inputs.suite == 'vllm-comm') && '0,1' || '0' }}
       RELAY_PP: ${{ inputs.nightly && '3' || '2' }}
       HCU_VLLM_MODEL_ROOT: ${{ vars.HCU_VLLM_MODEL_ROOT || (inputs.suite == 'vllm-preload' && '/models') || '/public/opendas/DL_DATA/llm-models' }}
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
@@ -98,6 +98,7 @@ jobs:
         run: |
           case "$SUITE" in
             vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
+            vllm-g5-gfx936|vllm-g5-gfx938) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
             vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
             vllm-pp-mtp-bf16|vllm-pp-mtp-fp8|vllm-pp-mtp-w4a8|vllm-pp-mtp-slimquant|vllm-pp-mtp-bf16-rust|vllm-pp-mtp-fp8-rust|vllm-pp-mtp-w4a8-rust|vllm-pp-mtp-slimquant-rust) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 2 ;;
             upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
@@ -262,6 +263,19 @@ jobs:
               from ci.vllm_preload_report import validate_reuse
               value = validate_reuse(path.parent / 'reuse', os.environ['HCU_VLLM_MODEL_ROOT'],
                                      os.environ['HIP_VISIBLE_DEVICES'])
+          elif suite.startswith('vllm-g5-'):
+              from ci.vllm_g5_report import verify_report
+              arch = suite.removeprefix('vllm-g5-')
+              try:
+                  value = verify_report(path.parent, arch, os.environ['HIP_VISIBLE_DEVICES'])
+                  items = {case['id']: case['verdict'] for case in value['cases']}
+                  if value['arch'] != arch or not items or len(items) != len(value['cases']):
+                      raise ValueError('G5 report does not match the requested architecture or cases')
+                  value['items'] = items
+                  if set(items.values()) != {'PASS'}:
+                      value['verdict'] = 'FAIL'
+              except (OSError, ValueError, KeyError, TypeError) as exc:
+                  value = {'verdict': 'FAIL', 'arch': arch, 'items': {'evidence': 'FAIL'}, 'error': str(exc)}
           elif suite == 'upstream' and (gate == 'skipped' or not root):
               stage = 'setup'
               if os.environ['UPSTREAM_CHECKOUT'] == 'failure':
@@ -311,6 +325,8 @@ jobs:
               raise SystemExit('Missing or failed four-device PP/MTP evidence')
           if suite.startswith('vllm-kv-') and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or failed target HCU FP8 KV evidence')
+          if suite.startswith('vllm-g5-') and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or failed two-device G5 evidence')
           PY
       - name: Upload validation evidence
         if: always() && (inputs.suite != 'upstream' || steps.upstream_results.outcome == 'success')

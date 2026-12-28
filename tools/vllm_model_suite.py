@@ -33,6 +33,10 @@ GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
 GRAPH_PROMPTS = ("1 + 2 =", "4 + 5 =")
 GRAPH_BUDGET = 4
 RMS_KERNEL = {"ir_op_priority": {"rms_norm": ["vllm_c"], "fused_add_rms_norm": ["vllm_c"]}}
+SINGLE_RMS_KERNELS = {
+    "rms-only-vllm-c": {"ir_op_priority": {"rms_norm": ["vllm_c"]}},
+    "fused-rms-only-vllm-c": {"ir_op_priority": {"fused_add_rms_norm": ["vllm_c"]}},
+}
 SILU_CONFIG = {"custom_ops": ["+silu_and_mul"]}
 SILU_ROPE_CONFIG = {"custom_ops": ["+silu_and_mul", "+rotary_embedding"]}
 PAIRED_OP_CONFIGS = (SILU_CONFIG, SILU_ROPE_CONFIG)
@@ -343,12 +347,14 @@ def _graph_diagnostic(config):
     return _valid_prefill_sizes(config[PREFILL_SIZES])
 
 
-def _compilation_list(line, field):
+def _compilation_field(line, field):
     # Core's repr includes enums such as <CompilationMode.VLLM_COMPILE: 3>.
-    # Tokenize the outer dict, decoding only the requested list literal.
+    # Tokenize the outer dict, decoding only the requested value.
     marker = re.search(r"\bcompilation_config=(?=\{)", line)
     if not marker:
         return None
+    pattern = {"backend": r"""["']([\w.-]+)["']""",
+               "mode": r"<CompilationMode\.([A-Z_]+): \d+>"}.get(field, r"(\[[^\[\]]*\])")
     config = line[marker.end():]
     depth = 0
     found = None
@@ -361,13 +367,52 @@ def _compilation_list(line, field):
                 if depth == 0:
                     return found if token.string == "}" else None
             elif depth == 1 and token.string in (f"'{field}'", f'"{field}"'):
-                match = re.match(r"\s*:\s*(\[[^\[\]]*\])\s*[,}]", config[token.end[1]:])
+                match = re.match(r"\s*:\s*" + pattern + r"\s*[,}]", config[token.end[1]:])
                 if found is not None or not match:
                     return None
-                found = ast.literal_eval(match[1])
-    except (tokenize.TokenError, ValueError, SyntaxError):
+                found = match[1] if field in ("backend", "mode") else ast.literal_eval(match[1])
+    except (tokenize.TokenError, TypeError, ValueError, SyntaxError, RecursionError):
         return None
     return None
+
+
+def _observed_priority(text):
+    """Parse Core's dataclass repr without executing logged expressions."""
+    if not re.fullmatch(r"IrOpPriorityConfig\([^()]*\)", text):
+        return None
+    try:
+        call = ast.parse(text, mode="eval").body
+        orders = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+    except (SyntaxError, TypeError, ValueError, RecursionError):
+        return None
+    if (call.args or not orders or len(orders) != len(call.keywords)
+            or any(not name or not isinstance(order, list) or not order
+                   or not all(isinstance(item, str) and item for item in order)
+                   for name, order in orders.items())):
+        return None
+    return orders
+
+
+def _observed_config(log, configs):
+    """Best-effort startup policy, independent of gates and per-layer kernel dispatch."""
+    observed = {}
+    final = "Final IR op priority after setting platform defaults: "
+    priorities = [_observed_priority(line.partition(final)[2].strip())
+                  for line in log.splitlines() if final in line]
+    for line in configs:
+        if "kernel_config=KernelConfig(ir_op_priority=" in line:
+            match = re.search(r"\bkernel_config=KernelConfig\(ir_op_priority=(IrOpPriorityConfig\([^()]*\))", line)
+            priorities.append(_observed_priority(match[1]) if match else None)
+    if priorities and priorities[0] and all(value == priorities[0] for value in priorities):
+        observed["ir_op_priority"] = priorities[0]
+    for field in ("backend", "mode", "custom_ops"):
+        values = [_compilation_field(line, field) for line in configs]
+        if not values or values[0] is None or any(value != values[0] for value in values):
+            continue
+        if field == "custom_ops" and not all(isinstance(op, str) and op for op in values[0]):
+            continue
+        observed[field if field == "custom_ops" else "compilation_" + field] = values[0]
+    return observed
 
 
 def _vllm_c_priorities(line, operators):
@@ -400,8 +445,8 @@ def runtime_evidence(case, log, model_config):
     paired = _paired_ops(compiler)
     if case.get("eager"):
         compiler = paired
+    configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
     if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
-        configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
         if not configs:
             raise SuiteError("missing engine configuration evidence")
         if performance:
@@ -410,7 +455,10 @@ def runtime_evidence(case, log, model_config):
             if set(modes) != {performance}:
                 raise SuiteError("engine did not confirm performance mode")
             evidence["performance_mode"] = performance
-        operators = list(RMS_KERNEL["ir_op_priority"]) if case.get("kernel_config") else []
+        kernel = case.get("kernel_config")
+        if kernel and kernel != RMS_KERNEL and kernel not in SINGLE_RMS_KERNELS.values():
+            raise SuiteError("unsupported RMS priority diagnostic")
+        operators = list(kernel["ir_op_priority"]) if kernel else []
         if paired == SILU_ROPE_CONFIG:
             operators.append("rotary_embedding")
         if operators:
@@ -419,7 +467,7 @@ def runtime_evidence(case, log, model_config):
                 raise SuiteError("inconsistent engine IR op priorities")
             evidence["ir_op_priority"] = priorities[0]
         if paired:
-            ops = [_compilation_list(line, "custom_ops") for line in configs]
+            ops = [_compilation_field(line, "custom_ops") for line in configs]
             requested = paired["custom_ops"]
             if any(not entry or not all(isinstance(op, str) for op in entry)
                    or any(entry.count(op) != 1 or "-" + op[1:] in entry for op in requested)
@@ -427,7 +475,7 @@ def runtime_evidence(case, log, model_config):
                 raise SuiteError("engine did not confirm " + ", ".join(requested))
             evidence["custom_ops"] = ops[0]
         if (compiler and PREFILL_SIZES in compiler) or (performance and not case.get("eager")):
-            sizes = [_compilation_list(line, PREFILL_SIZES) for line in configs]
+            sizes = [_compilation_field(line, PREFILL_SIZES) for line in configs]
             target = (compiler or {}).get(PREFILL_SIZES, sizes[0])
             if any(not _valid_prefill_sizes(row) or row != target for row in sizes):
                 raise SuiteError("engine did not confirm prefill capture sizes")
@@ -473,6 +521,9 @@ def runtime_evidence(case, log, model_config):
         if not match:
             raise SuiteError("no Triton AWQ linear layers recorded")
         evidence["triton_w4a16_layers"] = int(match[1])
+    observed = _observed_config(log, configs)
+    if observed:
+        evidence["observed_config"] = observed
     return evidence
 
 
@@ -796,10 +847,15 @@ def _top5_diagnostics(eager, default):
             "max_abs_logprob_delta": largest, "max_delta_at": location}
 
 
+def sampling_expectations():
+    return [{"prompts": count, "completion_tokens": count * 32} for count in (8, 7, 6, 1, 8)]
+
+
 def exercise_sampling(base, name):
     """Vary batch width after KV warmup and require every completion to finish."""
     evidence = []
-    for turn, count in enumerate((8, 7, 6, 1, 8)):
+    for turn, expected in enumerate(sampling_expectations()):
+        count = expected["prompts"]
         prompts = [f"Round {turn}, row {i}. Count from 1 to 100:" for i in range(count)]
         response = http_json(base, "/v1/completions", {
             "model": name, "prompt": prompts, "temperature": 0.6, "seed": 0,
@@ -807,7 +863,7 @@ def exercise_sampling(base, name):
         })
         choices = response.get("choices") or []
         tokens = (response.get("usage") or {}).get("completion_tokens")
-        if (len(choices) != count or tokens != 32 * count
+        if (len(choices) != count or tokens != expected["completion_tokens"]
                 or any(not isinstance(c, dict) or type(c.get("index")) is not int
                        or c.get("finish_reason") != "length"
                        or not isinstance(c.get("text"), str) or not c["text"].strip()
@@ -1184,17 +1240,16 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 wait_ready(server, base, name, startup_timeout)
                 ready = round(time.monotonic() - started, 3)
             finally:
-                result["startup"] = startup_metrics(
-                    (output/"server.log").read_text(errors="replace"),
-                    case.get("weight_loading", "default"), ready,
-                )
-            if ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype") or case.get("kv_cache_dtype", "auto") != "auto"
-                    or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
-                                                 "kernel_config", "performance_mode"))):
-                result["runtime"] = runtime_evidence(
-                    case, (output/"server.log").read_text(errors="replace"),
-                    json.loads((path/"config.json").read_text()),
-                )
+                startup_log = (output/"server.log").read_text(errors="replace")
+                result["startup"] = startup_metrics(startup_log, case.get("weight_loading", "default"), ready)
+            verify = ("rust" in case or "expected_weight_format" in case or case.get("expected_dtype")
+                      or case.get("kv_cache_dtype", "auto") != "auto"
+                      or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
+                                                   "kernel_config", "performance_mode")))
+            model_config = json.loads((path/"config.json").read_text()) if verify else {}
+            runtime = runtime_evidence(case, startup_log, model_config)
+            if runtime:
+                result["runtime"] = runtime
             if case.get("max_model_len") == -1:
                 result["context_length"] = auto_fit_evidence(
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
@@ -1433,7 +1488,8 @@ def main(argv=None):
                             help="graph backend, prefill sizes, or paired +silu_and_mul with optional "
                                  "+rotary_embedding and prefill sizes")
     parser.add_argument("--kernel-config", type=json.loads, default=argparse.SUPPRESS,
-                        help="paired vllm_c priority for rms_norm and fused_add_rms_norm")
+                        help="paired vllm_c priority for both RMSNorm operators, or just rms_norm or "
+                             "fused_add_rms_norm with --compare-graphs --probe-logprobs alone")
     parser.add_argument("--performance-mode", choices=("interactivity",),
                         help="paired --compare-graphs diagnostic using Core's own capture sizes")
     diagnostic.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
@@ -1463,14 +1519,21 @@ def main(argv=None):
     paired = _paired_ops(compiler)
     silu = paired is not None
     rms = hasattr(args, "kernel_config")
-    if rms and (not args.compare_graphs or args.kernel_config != RMS_KERNEL or hasattr(args, "hf_overrides")
-                or (hasattr(args, "compilation_config") and not silu)):
+    single_rms = next((label for label, config in SINGLE_RMS_KERNELS.items()
+                       if rms and args.kernel_config == config), None)
+    if single_rms:
+        if (not args.compare_graphs or not args.probe_logprobs or hasattr(args, "hf_overrides")
+                or hasattr(args, "compilation_config") or args.performance_mode
+                or args.no_async_scheduling or args.weight_loading is not None):
+            parser.error("single RMS priority requires --compare-graphs --probe-logprobs without other diagnostics")
+    elif rms and (not args.compare_graphs or args.kernel_config != RMS_KERNEL or hasattr(args, "hf_overrides")
+                  or (hasattr(args, "compilation_config") and not silu)):
         parser.error("--kernel-config requires paired vllm_c RMS priority, optionally with a paired SiLU diagnostic")
     if args.performance_mode and (not args.compare_graphs or hasattr(args, "hf_overrides")
                                   or (compiler and compiler not in PAIRED_OP_CONFIGS)):
         parser.error("--performance-mode requires --compare-graphs with only optional paired operator settings")
     if rms or silu or args.performance_mode:
-        labels = (("rms-vllm-c", rms), ("silu", silu), ("rope", paired == SILU_ROPE_CONFIG),
+        labels = ((single_rms or "rms-vllm-c", rms), ("silu", silu), ("rope", paired == SILU_ROPE_CONFIG),
                   ("prefill-sizes", silu and PREFILL_SIZES in compiler), ("interactivity", args.performance_mode))
         args.out /= "diag-" + "-".join(name for name, active in labels if active)
     if args.gsm8k and not args.observe:
@@ -1493,6 +1556,10 @@ def main(argv=None):
     summary["unselected_explicit"] = [c["id"] for c in cases if c.get("explicit_only") and c["id"] not in ids]
     try:
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
+        try:
+            summary["packages"]["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
+        except importlib.metadata.PackageNotFoundError:
+            pass  # Adapter-only runs are supported.
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
             if args.no_async_scheduling:

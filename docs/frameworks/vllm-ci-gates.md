@@ -467,7 +467,47 @@ Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 
 复用 vLLM 安装流程核验包来源及版本互锁。仅跑 vLLM 时无需解析 SGLang tag。
 双卡通信在四卡池显式使用 0,1，模型就绪、小模型观察和数值对照各申请单卡。
 PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
-单卡与双卡扩展任务也纳入 Nightly。以下四卡任务仅在手动选择时运行，常规 PR 标签和 SGLang 保持原有测试范围。
+下列双卡 G5 和四卡 PP 任务仅在手动选择时运行，常规 PR 标签和夜测范围保持不变。
+
+### 双卡默认图模式与 eager 的逐 token 对照
+
+在 `HCU MR CI (K8s)` 的 `Run workflow` 中选择一项。两个架构各运行一次才覆盖下表。
+每项在同一对卡上依次跑两个用例，每个用例先跑 eager，再跑 Core 默认图模式。
+
+| lane | 模型目录 | 两个必测用例 | KV |
+|---|---|---|---|
+| `vllm-g5-gfx936` | `Qwen3-8B-Channel-INT8-w8a8` | Python 的 FLASH_ATTN 和 TRITON_ATTN | E5M2 |
+| `vllm-g5-gfx938` | `GLM-4.7-Flash` | Python 和 Rust 的 FLASHMLA，BF16 权重，EP 和 MTP3 | E4M3 |
+
+设置仓库变量 `HCU_VLLM_MODEL_ROOT` 为模型目录的父目录。用 `HCU_VLLM_KV_RUNNERS`
+的同名键指定对应的双卡或多卡 runner。未指定时沿用四卡池，仅使用预留的 0、1 卡。
+若基础镜像没有预装 vLLM 和 hcu-vllm-das-plugin 0.36.0，将仓库变量
+`HCU_VLLM_CI_IMAGE` 设为包含这两个包的兼容镜像。手动 G5 的 L0、构建与验收共用它。
+加载模型前核对两个包的版本和每张卡的实际架构。
+
+在已安装配套 wheel 的容器中，从 Adapter 仓库根目录执行对应的一条命令。
+示例假设两张卡已分配且空闲，每次使用新的输出目录。
+
+```bash
+HCU_GPU_IDS=0,1 HCU_VLLM_MODEL_ROOT=/model OUTPUT_DIR=results/g5-936 bash ci/vllm_extended.sh vllm-g5-gfx936
+
+HCU_GPU_IDS=0,1 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/g5-938 bash ci/vllm_extended.sh vllm-g5-gfx938
+```
+
+`g5.json` 给出两个用例的结论。汇总步骤会重读 `paired/<用例>/{eager,default}/` 中的
+`server.log` 和 `result.json`，核对本次服务名、版本、权重、实际注意力层、KV、
+前端、采样和图调度。GLM 还要求 MTP3 有实际接受量。两次短输入均须有原始请求和
+重放回执。即使服务都成功，空格、标点或 token 切分有差异也会判失败。
+top-5 候选及对数概率差异用于定位。HumanEval 32 仍需独立评测。
+
+定位 RMSNorm 时用独立目录分别运行下列命令。比较 `runtime.observed_config` 中的
+编译后端、模式、custom_ops 和 IR 优先级。它们记录启动配置，不能证明某一层的实际算子。
+
+```bash
+python -m tools.vllm_model_suite glm47-fp8-tp2 --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --devices 0,1 --out results/glm-rms --compare-graphs --probe-logprobs --kernel-config '{"ir_op_priority":{"rms_norm":["vllm_c"]}}'
+
+python -m tools.vllm_model_suite glm47-fp8-tp2 --manifest tests/manifests/vllm_fp8_v036.json --model-root /models --devices 0,1 --out results/glm-fused --compare-graphs --probe-logprobs --kernel-config '{"ir_op_priority":{"fused_add_rms_norm":["vllm_c"]}}'
+```
 
 ### 四卡 PP2 + TP2 + EP + MTP3
 

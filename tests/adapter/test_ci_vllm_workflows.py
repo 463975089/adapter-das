@@ -234,6 +234,101 @@ class WorkflowTests(unittest.TestCase):
                 self.summarize(steps, temp, lane, "success", **env)
             self.assertEqual(json.loads((root / "workflow-summary.json").read_text())["verdict"], "FAIL")
 
+    def test_g5_is_manual_and_uses_the_architecture_runner_with_two_devices(self):
+        import yaml
+
+        workflows = ROOT / ".github/workflows"
+        pr = (workflows / "pr-hcu-test.yml").read_text(encoding="utf-8")
+        nightly = (workflows / "hcu-nightly-test.yml").read_text(encoding="utf-8")
+        job = yaml.safe_load((workflows / "vllm-validation.yml").read_text(encoding="utf-8"))["jobs"]["validate"]
+        manual = pr.split("  vllm-extended:")[1]
+        self.assertIn("startsWith(inputs.lane, 'vllm-g5-') && vars.HCU_VLLM_CI_IMAGE", pr)
+        self.assertIn('image="$G5_IMAGE"', pr)
+        self.assertIn("github.event_name == 'workflow_dispatch'", manual)
+        self.assertNotIn("vllm-g5-", pr.split("  workflow_dispatch:")[0] + nightly)
+        self.assertIn("vars.HCU_VLLM_KV_RUNNERS", job["runs-on"])
+        self.assertIn("startsWith(inputs.suite, 'vllm-g5-')", job["runs-on"])
+        self.assertIn("'hygon-bw1100-4card'", job["runs-on"])
+        for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            self.assertRegex(job["env"][key], r"startsWith\(inputs.suite, 'vllm-g5-'\)[^)]*\) && '0,1'")
+        check = next(s for s in job["steps"] if s.get("name") == "Validate suite and reserved device")
+        for lane in ("vllm-g5-gfx936", "vllm-g5-gfx938"):
+            self.assertIn(lane, pr.split("  workflow_dispatch:")[1].split("permissions:")[0])
+            self.assertIn(lane, manual)
+            rule = next(line for line in check["run"].splitlines() if lane in line)
+            self.assertIn('"$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0', rule)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_g5_controller_uses_the_reserved_pair_and_preserves_failure(self):
+        stub = '''
+        python3() {
+          if [[ $2 == tools.hcu_ci_preflight ]]; then [[ $4 == "$HCU_GPU_IDS" ]]; return; fi
+          [[ $HIP_VISIBLE_DEVICES == 2,3 && $CUDA_VISIBLE_DEVICES == 2,3 ]]
+          [[ -z ${HCU_ADAPTER_HOST+x} && -z ${VLLM_PLUGINS+x} ]]
+          printf '%s\\n' "$@"
+          if [[ $RESULT == missing ]]; then return 0; fi
+          echo '{}' > "$OUTPUT_DIR/g5.json"
+          return "$RESULT"
+        }
+        source "$0" "$@"
+        '''
+        for arch, result, expected in (("gfx936", "0", 0), ("gfx938", "23", 23), ("gfx936", "missing", 1)):
+            with self.subTest(arch=arch, result=result), tempfile.TemporaryDirectory() as tmp:
+                args = ["bash", "-c", stub, "ci/vllm_extended.sh", "vllm-g5-" + arch]
+                env = dict(os.environ, OUTPUT_DIR=(Path(tmp) / "trial").as_posix(),
+                           HCU_VLLM_MODEL_ROOT="/mounted models", RESULT=result, HCU_GPU_IDS="2,3",
+                           HIP_VISIBLE_DEVICES="2,3", CUDA_VISIBLE_DEVICES="2,3")
+                for bad in (dict(HCU_GPU_IDS="2"), dict(HCU_GPU_IDS="1,2,3"),
+                            dict(HIP_VISIBLE_DEVICES="2"), dict(CUDA_VISIBLE_DEVICES="0,1")):
+                    proc = subprocess.run([*args, "--prepare"], cwd=ROOT, env={**env, **bad}, timeout=10)
+                    self.assertNotEqual(proc.returncode, 0)
+                subprocess.run([*args, "--prepare"], cwd=ROOT, env=env, check=True, timeout=10)
+                run = subprocess.run([*args, "--run-prepared"], cwd=ROOT, env=env,
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                self.assertEqual(run.stdout.splitlines(), [
+                    "-m", "ci.vllm_g5_report", "--arch", arch, "--devices", "2,3",
+                    "--out", env["OUTPUT_DIR"], "--model-root", "/mounted models",
+                ])
+
+    def test_g5_summary_rechecks_evidence_and_never_promotes_a_failure(self):
+        steps = self.validation_steps()
+        for arch, status, outcome in (("gfx936", "PASS", "success"), ("gfx938", "FAIL", "failure"),
+                                      ("gfx936", "PASS", "failure"), ("gfx938", "invalid", "success"),
+                                      ("gfx938", "FAIL", "success")):
+            with self.subTest(status=status, outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                lane = "vllm-g5-" + arch
+                root = Path(tmp) / "results" / lane
+                root.mkdir(parents=True)
+                (root / "summary.json").write_text('{"verdict":"PASS","items":{"stale":"PASS"}}')
+                # Isolate the workflow contract from the report's model fixtures.
+                package = Path(tmp) / "ci"
+                package.mkdir()
+                (package / "__init__.py").touch()
+                (package / "vllm_g5_report.py").write_text(
+                    'import json\n'
+                    'def verify_report(root, arch, devices):\n'
+                    '    assert root.name == "vllm-g5-" + arch and devices == "2,3"\n'
+                    '    report = json.loads((root / "g5.json").read_text())\n'
+                    '    if report["verdict"] == "invalid": raise ValueError("bad evidence")\n'
+                    '    return report\n')
+                original = {"verdict": status, "arch": arch, "cases": [
+                    {"id": "one", "verdict": "PASS"}, {"id": "two", "verdict": status}]}
+                (root / "g5.json").write_text(json.dumps(original))
+                env = dict(HIP_VISIBLE_DEVICES="2,3")
+                if status == "PASS" and outcome == "success":
+                    outputs = self.summarize(steps, tmp, lane, outcome, **env)
+                    self.assertEqual(json.loads(outputs["summary"])["verdict"], "PASS")
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        self.summarize(steps, tmp, lane, outcome, **env)
+                summary = json.loads((root / "workflow-summary.json").read_text())
+                self.assertEqual(summary["verdict"], "PASS" if status == "PASS" and outcome == "success" else "FAIL")
+                if status != "invalid":
+                    self.assertEqual(summary["items"]["one"], "PASS")
+                    self.assertEqual(summary["items"]["two"], status)
+                self.assertEqual(json.loads((root / "g5.json").read_text()), original)
+
     def test_pp_mtp_only_on_explicit_four_device_dispatch(self):
         pr = (ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8")
         validation = (ROOT / ".github/workflows/vllm-validation.yml").read_text(encoding="utf-8")

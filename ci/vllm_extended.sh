@@ -10,7 +10,7 @@ case "$1" in
   parallel) [[ "$HCU_GPU_IDS" =~ ^[0-9]+(,[0-9]+){1,2}$ ]] ;;
   vllm-kv-gfx928|vllm-kv-gfx92a|vllm-kv-gfx936|vllm-kv-gfx938|vllm-kv-gfx946) [[ "$HCU_GPU_IDS" =~ ^(0|[1-9][0-9]*)$ ]] ;;
   vllm-mooncake|vllm-comm) [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]] ;;
-  vllm-preload)
+  vllm-preload|vllm-g5-gfx936|vllm-g5-gfx938)
     [[ "$HCU_GPU_IDS" =~ ^[0-9]+,[0-9]+$ ]]
     [[ "${HIP_VISIBLE_DEVICES-$HCU_GPU_IDS}" == "$HCU_GPU_IDS" &&
        "${CUDA_VISIBLE_DEVICES-$HCU_GPU_IDS}" == "$HCU_GPU_IDS" ]] || exit 2
@@ -45,6 +45,13 @@ if [[ -n "${HCU_VLLM_MODEL_ROOT:-}" ]]; then
   model_args+=(--model-root "$HCU_VLLM_MODEL_ROOT")
 fi
 case "$1" in
+  vllm-g5-*)
+    unset HCU_ADAPTER_HOST VLLM_PLUGINS
+    python3 -m ci.vllm_g5_report --arch "${1#vllm-g5-}" --devices "$HCU_GPU_IDS" \
+      --out "$OUTPUT_DIR" "${model_args[@]}"
+    [[ -s "$OUTPUT_DIR/g5.json" ]] || exit 1
+    exit 0
+    ;;
   vllm-kv-*)
     unset VLLM_PLUGINS
     export HCU_ADAPTER_HOST=none

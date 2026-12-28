@@ -1000,12 +1000,28 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 for file in ("summary.json", "demo/result.json"):
                     report = json.loads((Path(tmp)/file).read_text())
                     self.assertEqual(report.get("compilation_config"), {"backend": backend} if backend else None)
+                    if file == "summary.json":
+                        self.assertEqual(report["packages"]["hcu-vllm-das-plugin"], "test")
         for args in ([], ["--compare-frontends"]):
             with self.assertRaises(SystemExit):
                 suite.main(args + ["--compilation-config", '{"backend":"eager"}'])
         for raw in ("null", "{", '{"backend":"other"}', '{"backend":"eager","mode":0}'):
             with self.assertRaises(SystemExit):
                 suite.main(["--compare-graphs", "--compilation-config", raw])
+
+    def test_optional_plugin_version_does_not_gate_adapter_only_run(self):
+        def version(name):
+            if name == "hcu-vllm-das-plugin":
+                raise suite.importlib.metadata.PackageNotFoundError(name)
+            return "test"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(suite, "load_models", return_value=[{"id": "demo", "tp": 1}]), \
+                patch.object(suite.importlib.metadata, "version", side_effect=version), \
+                patch.object(suite, "run_case", return_value={"gates": {}, "verdict": "PASS"}):
+            self.assertEqual(suite.main(["--out", tmp]), 0)
+            report = json.loads((Path(tmp)/"summary.json").read_text())
+            self.assertEqual(report["packages"], dict.fromkeys(("vllm", "hcu-adapter", "torch"), "test"))
 
     def test_prefill_capture_diagnostic_checks_engine_and_preserves_decode(self):
         key = suite.PREFILL_SIZES
@@ -1045,6 +1061,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         interactive = {"performance_mode": "interactivity"}
         for label, options in (
             ("rms-vllm-c", {"kernel_config": rms}),
+            ("rms-only-vllm-c", {"kernel_config": {"ir_op_priority": {"rms_norm": ["vllm_c"]}}}),
+            ("fused-rms-only-vllm-c", {"kernel_config": {"ir_op_priority": {"fused_add_rms_norm": ["vllm_c"]}}}),
             ("silu", {"compilation_config": silu}),
             ("rms-vllm-c-silu", {"kernel_config": rms, "compilation_config": silu}),
             ("silu-rope", {"compilation_config": silu_rope}),
@@ -1098,6 +1116,47 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertTrue(report["probe_logprobs"])
                     for key in options:
                         self.assertEqual(report[key], options[key])
+
+    def test_single_rms_requires_probe_and_no_other_diagnostics(self):
+        pair = ["--compare-graphs", "--probe-logprobs"]
+        for op in ("rms_norm", "fused_add_rms_norm"):
+            kernel = ["--kernel-config", json.dumps({"ir_op_priority": {op: ["vllm_c"]}})]
+            for args in (
+                [], ["--compare-graphs"], ["--probe-logprobs"], ["--compare-frontends"],
+                [*pair, "--compilation-config", json.dumps(suite.SILU_CONFIG)],
+                [*pair, "--compilation-config", '{"backend":"inductor"}'],
+                [*pair, "--performance-mode", "interactivity"],
+                [*pair, "--hf-overrides", '{"head_dtype":"float32"}'],
+                [*pair, "--no-async-scheduling"], [*pair, "--weight-loading", "prefetch"],
+                [*pair, "--observe"],
+            ):
+                with self.subTest(op=op, args=args), self.assertRaises(SystemExit):
+                    suite.main([*args, *kernel])
+        for config in ({"ir_op_priority": {"rms_norm": ["native"]}},
+                       {"ir_op_priority": {"fused_add_rms_norm": ["vllm_c", "native"]}},
+                       {"ir_op_priority": {"rotary_embedding": ["vllm_c"]}},
+                       {"ir_op_priority": {"rms_norm": ["vllm_c"]}, "moe_backend": "auto"}):
+            with self.subTest(config=config), self.assertRaises(SystemExit):
+                suite.main([*pair, "--kernel-config", json.dumps(config)])
+
+    def test_single_rms_gates_requested_operator_and_observes_both(self):
+        header = "Initializing a V1 LLM engine: kernel_config=KernelConfig(ir_op_priority="
+        for op, other in (("rms_norm", "fused_add_rms_norm"), ("fused_add_rms_norm", "rms_norm")):
+            for eager in (False, True):
+                case = {"eager": eager, "kernel_config": {"ir_op_priority": {op: ["vllm_c"]}}}
+                requested = ["vllm_c", "native"]
+                default = requested if eager else ["native"]
+                policy = f"IrOpPriorityConfig({op}={requested}, {other}={default})"
+                final = "Final IR op priority after setting platform defaults: " + policy
+                engine = header + policy + ")"
+                evidence = suite.runtime_evidence(case, final + "\n" + engine, {})
+                self.assertEqual(evidence["ir_op_priority"], {op: requested})
+                self.assertEqual(evidence["observed_config"]["ir_op_priority"], {op: requested, other: default})
+                for bad in (engine.replace(f"{op}={requested}", f"{op}=['native']"),
+                            engine.replace(f"{op}={requested}, ", ""),
+                            engine + "\n" + engine.replace(f"{op}={requested}", f"{op}=['vllm_c']")):
+                    with self.subTest(op=op, eager=eager, bad=bad), self.assertRaises(suite.SuiteError):
+                        suite.runtime_evidence(case, final + "\n" + bad, {})
 
     def test_graph_operator_diagnostics_reject_mixed_or_partial_settings(self):
         kernel = ["--kernel-config", json.dumps(suite.RMS_KERNEL)]
@@ -1280,11 +1339,65 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 with self.assertRaises(SystemExit):
                     suite.main([*args, '{"head_dtype":"float32"}', *extra])
 
+    def test_observed_defaults_record_priority_and_compiler_separately_from_gates(self):
+        final = ("(APIServer pid=1644640) INFO 12-28 07:51:40 [kernel.py:707] "
+                 "Final IR op priority after setting platform defaults: ")
+        header = "Initializing a V1 LLM engine (v0.36.0) with config: "
+        for eager in (False, True):
+            order = ["vllm_c", "native"] if eager else ["native"]
+            policy = {"rms_norm": order, "fused_add_rms_norm": order, "gelu_and_mul_sparse": ["native"],
+                      "rotary_embedding": order, "rotary_embedding_query_only": order}
+            text = "IrOpPriorityConfig(" + ", ".join(f"{key}={v!r}" for key, v in policy.items()) + ")"
+            mode = "NONE: 0" if eager else "VLLM_COMPILE: 3"
+            ops = ["+sparse_attn_indexer", "+rms_norm_gated", "all" if eager else "none"]
+            engine = (header + "compilation_config={'mode': <CompilationMode." + mode + ">, "
+                      "'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', "
+                      f"'backend': 'inductor', 'custom_ops': {ops}, 'ir_enable_torch_wrap': True, "
+                      "'splitting_ops': ['vllm::unified_attention']}, "
+                      f"kernel_config=KernelConfig(ir_op_priority={text}, moe_backend='auto')")
+            expected = dict(ir_op_priority=policy, compilation_backend="inductor",
+                            compilation_mode=mode.split(":")[0], custom_ops=ops)
+            for log in (engine, "\n".join([final + text, final + text, engine])):
+                with self.subTest(eager=eager, log=log):
+                    self.assertEqual(suite.runtime_evidence({"eager": eager}, log, {}),
+                                     {"observed_config": expected})
+            self.assertEqual(suite.runtime_evidence({}, final + text, {}),
+                             {"observed_config": {"ir_op_priority": policy}})
+            # A platform log cannot substitute for explicit engine verification.
+            with self.assertRaisesRegex(suite.SuiteError, "engine configuration"):
+                suite.runtime_evidence({"kernel_config": suite.RMS_KERNEL}, final + text, {})
+
+    def test_observed_config_omits_ambiguous_or_malformed_fields_without_changing_verdict(self):
+        header = "Initializing a V1 LLM engine: dtype=torch.bfloat16, compilation_config="
+        final = "Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'])"
+        case = {"expected_dtype": "bfloat16"}
+        basic = {"dtype": "bfloat16"}
+        fields = {"backend": "inductor", "custom_ops": ["none"]}
+        engine = header + repr(fields)
+        for log in (
+            header + repr({"other": fields}),
+            header + "{'backend': 'eager', 'backend': 'inductor', 'custom_ops': [False]}",
+            engine + "\n" + header + repr({"backend": "eager", "custom_ops": ["all"]}),
+            header + "{}\n" + final + "\n" + final.replace("native", "vllm_c"),
+            header + "{}\n" + final.replace("['native']", "lookup()"),
+            header + "{}\n" + final.replace("['native']", "['native'], rms_norm=['vllm_c']"),
+            header + "{}\nnon-default args: " + repr(fields),
+        ):
+            with self.subTest(log=log):
+                self.assertEqual(suite.runtime_evidence(case, log, {}), basic)
+        # A discrepancy between engine and platform logs affects only priority reporting.
+        conflict = engine + ", kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['aiter']))"
+        self.assertEqual(suite.runtime_evidence(case, final + "\n" + conflict, {}),
+                         {**basic, "observed_config": {"compilation_backend": "inductor", "custom_ops": ["none"]}})
+
     def test_compiler_requires_consistent_engine_evidence(self):
         case = {"compilation_config": {"backend": "eager"}}
         header = "Initializing a V1 LLM engine (v0.36.0) with config: "
         good = header + "compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'backend': 'eager'}"
-        self.assertEqual(suite.runtime_evidence(case, good, {}), {"compilation_backend": "eager"})
+        self.assertEqual(suite.runtime_evidence(case, good, {}), {
+            "compilation_backend": "eager",
+            "observed_config": {"compilation_backend": "eager", "compilation_mode": "VLLM_COMPILE"},
+        })
         self.assertEqual(suite.runtime_evidence(dict(case, eager=True), "", {}), {})
         for bad in (good.removeprefix(header), header + "other_config={'backend':'eager'}",
                     header + "compilation_config={'nested': {'backend':'eager'}}",

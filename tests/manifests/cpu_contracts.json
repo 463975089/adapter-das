@@ -16,6 +16,7 @@
   "tests/adapter/test_ci_runtime_deps.py",
   "tests/adapter/test_ci_vllm_evalscope.py",
   "tests/adapter/test_ci_vllm_extended.py",
+  "tests/adapter/test_ci_vllm_g5.py",
   "tests/adapter/test_ci_vllm_graph_worker.py",
   "tests/adapter/test_ci_vllm_kv.py",
   "tests/adapter/test_ci_vllm_lane.py",
