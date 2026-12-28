@@ -440,15 +440,20 @@ def _mtp_attention_evidence(log, expected):
     """Match the language tower and MTP self-attention in one worker's layer tables."""
     table = re.compile(
         r"^\((Worker\S* pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
-        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|[ \t]*(language_model\.)?model\.layers\."
-        r"(?:\d+|\[[^\]\r\n]+\])\.self_attn\.attn[ \t]*\r?$", re.MULTILINE,
+        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
     )
+    layer = re.compile(r"(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\.attn")
     workers = {}
-    for worker, backend, language in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
-        role = "target" if language else "draft"
-        if backend != expected:
-            raise SuiteError(f"MTP attention {role} expected {expected}, observed {backend}")
-        workers.setdefault(worker, {})[role] = backend
+    for worker, backend, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+        # Core groups visual and language layers when they share a backend.
+        for path in paths.split(","):
+            match = layer.fullmatch(path.strip())
+            if not match:
+                continue
+            role = "target" if match[1] else "draft"
+            if backend != expected:
+                raise SuiteError(f"MTP attention {role} expected {expected}, observed {backend}")
+            workers.setdefault(worker, {})[role] = backend
     if not workers or any(len(rows) != 2 for rows in workers.values()):
         raise SuiteError("MTP attention requires both target and draft self-attention in the same worker")
     return next(iter(workers.values()))
