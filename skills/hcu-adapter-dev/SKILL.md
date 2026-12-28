@@ -689,7 +689,11 @@ Qwen3.5 的 TP2+EP+MTP3 和 PP2 复验使用 `tests/manifests/vllm_q35_mtp_v036.
 完整性要求。保留原失败记录，用同一预算对照采样，并核实 G1–G4、思考、工具和 MTP 接受计数。
 旧清单仍按贪心运行。FP8 权重用例仅在 gfx938 单独点选。
 Qwen3.5 的本地 FA + MTP3 单独点选 `q35-bf-tp2-ep-mtp3-fa` 或
-`q35-int8-tp2-ep-mtp3-fa`，保留默认后端组对照。清单开启 `verify_mtp_attention`
+`q35-int8-tp2-ep-mtp3-fa`，保留默认后端组对照。普通 MTP3 按 Core 的继承逻辑，
+只在主模型指定一次 `--attention-backend FLASH_ATTN`，保留
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`。
+不额外指定视觉编码器或 GDN 后端。默认组也不指定主模型注意力后端。
+其他草稿方法按官方能力约束选择，保留用户显式覆盖。清单开启 `verify_mtp_attention`
 时，同一 Worker 的主模型语言层和草稿层均须在自注意力表中报告请求的后端。
 视觉塔的 FLASH_ATTN、线性注意力的 GDN_ATTN、CLI 参数和包已安装都不能单独证明这一点。
 核验层表之后还要检查三个位置的草稿接受数、工具响应、eager 与默认图对照。

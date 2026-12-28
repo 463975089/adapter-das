@@ -280,7 +280,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertTrue(case["model_sampling"])
             self.assertEqual(case["mtp"], 3)
             self.assertTrue(case["enable_expert_parallel"])
-            self.assertNotIn("--enforce-eager", suite.server_argv(case, "/model", 8000, "test"))
+            cmd = suite.server_argv(case, "/model", 8000, "test")
+            self.assertNotIn("--enforce-eager", cmd)
+            self.assertEqual(cmd.count("--attention-backend"), int("attention_backend" in case))
+            self.assertNotIn("--mm-encoder-attn-backend", cmd)
+            self.assertEqual(cmd.count("--speculative-config"), 1)
+            self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1]),
+                             {"method": "mtp", "num_speculative_tokens": 3})
         self.assertTrue(cases[-1]["explicit_only"])
         self.assertEqual(cases[-1]["expected_weight_format"], "fp8")
         flash = [c for c in cases if c.get("verify_mtp_attention")]
