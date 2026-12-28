@@ -132,6 +132,12 @@ FLASH_ATTN 和 TRITON_ATTN。TRITON_ATTN、后端留空和 MLA 应保留上游�
 打包 W4A8 的 DeepGEMM 验证保留 `--moe-backend deep_gemm`，不能从通信
 参数推断走了 AITER。把 DeepEP 专项和 Mooncake P 高吞吐、D 低延时单独记录。
 
+单机 IFB 在专用空闲服务上执行 `python -m tools.vllm_ifb_probe --model "$MODEL" --dp 8`。
+按部署实际 DP 数调整参数。用同一 rank 的长请求流和短请求检查重叠，短请求答对后
+长流必须仍有有效输出。两次指标采集须覆盖全部引擎，只有目标 rank 增加一次 stop
+和一次 length。其他流量、计数器重置或串行完成均需排查。单独核验图回放和专家布局，
+请求重叠不证明 HT、LL 选择，也不能代替 PD 分离测试。
+
 要单独判断 RoPE 的影响，保留相同的 RMS 设置，把第二项替换为
 `--compilation-config '{"custom_ops":["+silu_and_mul","+rotary_embedding"]}'`。
 在同一卡型和同一权重上对照只开 SiLU 的结果。记录首个分歧 token 和两侧
