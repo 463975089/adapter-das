@@ -19,6 +19,11 @@ fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目�
 作为启动条件或 Adapter 版本来源。不要按架构区分这个约束。对 gfx928、gfx92a、gfx936、
 gfx938 和 gfx946 都要检查缺少模块及元数据时的插件路径。普通安装保留配套包。
 分别记录隔离测试、已装包测试和真机结果。专用算子的形状与硬件限制单独验证。
+L1 用只安装 Core 和 Adapter 的环境复测 `test_vllm_bridge.py`。确认找不到
+`sgl_kernel` 时不覆盖官方函数，并实测 BF16 `rms_norm` 输出及四参数
+`fused_add_rms_norm` 的原地更新。SGLang 专用六参数兼容接口用配套包在
+`tests/adapter/test_sglang_vllm_rms_norm.py` 中独立检查输出、残差和别名。
+两组结果分列。不得为通过 vLLM 的 L1 临时安装配套包。
 GLM-5.3 的 TP8、TP8+MTP3 和 DP8+EP8 低延时 MTP3 分开测试，分别记录命令及证据。
 PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动时增加 `--cudagraph-metrics`，
 使用 `python -m tools.vllm_parallel_probe` 的 `--layout tp|pcp|dp` 分别验证，

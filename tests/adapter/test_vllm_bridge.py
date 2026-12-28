@@ -1,14 +1,13 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM custom-op compatibility bridge used by the sglang host chain.
+"""vLLM runtime, platform discovery and native operator contracts.
 
 Run: python3 -m pytest -q tests/adapter/test_vllm_bridge.py
 """
 
 from __future__ import annotations
 
-import inspect
 import os
 from pathlib import Path
 import subprocess
@@ -671,79 +670,45 @@ def test_import_and_install_do_not_eagerly_import_vllm():
     assert result.returncode == 0, result.stderr
 
 
-def _install_with_fake_custom_ops(monkeypatch):
+def test_missing_sgl_kernel_preserves_vllm_rms_operators(monkeypatch):
     fake_vllm = ModuleType("vllm")
     fake_vllm.__path__ = []
-    custom_ops = ModuleType("vllm._custom_ops")
-    fake_vllm._custom_ops = custom_ops
+    ops = fake_vllm._custom_ops = ModuleType("vllm._custom_ops")
+    plain = ops.rms_norm = object()
+    fused = ops.fused_add_rms_norm = object()
     monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
-    monkeypatch.setitem(sys.modules, "vllm._custom_ops", custom_ops)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", ops)
+    monkeypatch.setitem(sys.modules, "sgl_kernel", None)
 
-    assert bridge.install_rms_norm_bridge() is True
-    return custom_ops
-
-
-def _rms_reference(value, weight, epsilon):
-    value_fp32 = value.float()
-    return (
-        value_fp32
-        * torch.rsqrt(value_fp32.square().mean(dim=-1, keepdim=True) + epsilon)
-        * weight.float()
-    ).to(value.dtype)
+    assert bridge.install_rms_norm_bridge() is False
+    assert ops.rms_norm is plain
+    assert ops.fused_add_rms_norm is fused
 
 
-def test_plain_rms_norm_preserves_the_vllm_destination_signature(monkeypatch):
-    custom_ops = _install_with_fake_custom_ops(monkeypatch)
-    assert list(inspect.signature(custom_ops.rms_norm).parameters) == [
-        "out", "input", "weight", "epsilon"
-    ]
-    value = torch.tensor([[1.0, -2.0, 3.0, -4.0]], dtype=torch.float32)
-    weight = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=torch.float32)
-    out = torch.empty_like(value)
+@pytest.mark.parametrize("fused", [False, True])
+def test_vllm_core_rms_norm_bf16(fused):
+    """Exercise Core's destination and in-place ABIs on the installed HCU wheel."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires HCU")
+    from vllm import _custom_ops as ops
 
-    result = custom_ops.rms_norm(out, value, weight, 1e-6)
-
-    assert result is None
-    torch.testing.assert_close(out, _rms_reference(value, weight, 1e-6))
-
-
-def test_fused_rms_norm_writes_distinct_destinations(monkeypatch):
-    custom_ops = _install_with_fake_custom_ops(monkeypatch)
-    assert list(inspect.signature(custom_ops.fused_add_rms_norm).parameters) == [
-        "out", "input", "residual_out", "residual", "weight", "epsilon"
-    ]
-    value = torch.tensor([[1.0, 2.0, -1.0, -2.0]], dtype=torch.float32)
-    residual = torch.tensor([[0.5, -0.5, 1.5, -1.5]], dtype=torch.float32)
-    residual_before = residual.clone()
-    residual_out = torch.empty_like(residual)
-    weight = torch.tensor([1.0, 0.5, 1.5, 2.0], dtype=torch.float32)
-    out = torch.empty_like(value)
-    summed = residual_before + value
-
-    result = custom_ops.fused_add_rms_norm(
-        out, value, residual_out, residual, weight, 1e-6
-    )
-
-    assert result is None
-    torch.testing.assert_close(residual, residual_before)
-    torch.testing.assert_close(residual_out, summed)
-    torch.testing.assert_close(out, _rms_reference(summed, weight, 1e-6))
-
-
-def test_fused_rms_norm_supports_aliased_residual_destination(monkeypatch):
-    custom_ops = _install_with_fake_custom_ops(monkeypatch)
-    value = torch.tensor([[1.0, -1.0]], dtype=torch.float32)
-    residual = torch.tensor([[2.0, 4.0]], dtype=torch.float32)
-    weight = torch.ones(2, dtype=torch.float32)
-    out = torch.empty_like(value)
-    summed = residual.clone() + value
-
-    custom_ops.fused_add_rms_norm(
-        out, value, residual, residual, weight, 1e-6
-    )
-
-    torch.testing.assert_close(residual, summed)
-    torch.testing.assert_close(out, _rms_reference(summed, weight, 1e-6))
+    value = torch.linspace(-2, 2, 3 * 4096, device="cuda").reshape(3, 4096).bfloat16()
+    weight = torch.linspace(0.5, 1.5, 4096, device=value.device).bfloat16()
+    if fused:
+        # A scalar multiple of the input would mostly cancel under RMSNorm.
+        residual = value.roll(1024, dims=-1).mul_(0.25)
+        summed = value.float() + residual.float()
+        assert ops.fused_add_rms_norm(value, residual, weight, 1e-6) is None
+        torch.testing.assert_close(residual, summed.bfloat16(), rtol=0, atol=0)
+        out = value
+    else:
+        original = value.clone()
+        summed = value.float()
+        out = torch.empty_like(value)
+        assert ops.rms_norm(out, value, weight, 1e-6) is None
+        torch.testing.assert_close(value, original, rtol=0, atol=0)
+    ref = summed * torch.rsqrt(summed.square().mean(dim=-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(out, (ref * weight.float()).bfloat16(), rtol=1e-2, atol=1e-3)
 
 
 def test_sglang_calls_vllm_bridge_before_grammar_bridge(monkeypatch):
