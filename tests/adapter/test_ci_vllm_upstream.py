@@ -15,6 +15,46 @@ from tools import vllm_upstream_gate as gate
 
 
 class UpstreamGateTests(unittest.TestCase):
+    def test_short_scratch_and_unrelated_tests_keep_original_environment(self):
+        pair = json.loads(gate.DEFAULT_MANIFEST.with_name("vllm_l15_preload_tp2_v036.json").read_text())
+        for case, root in [(pair["cases"][0], "/tmp"), (self.manifest()["cases"][0], "/" + "x" * 80)]:
+            env = {"TMPDIR": root}
+            with gate.preload_environment(case, env) as child:
+                self.assertIs(child, env)
+
+    @unittest.skipUnless(sys.platform == "linux", "HCU preload uses Linux AF_UNIX sockets")
+    def test_preload_binds_socket_with_long_runner_tmpdir(self):
+        data = json.loads(gate.DEFAULT_MANIFEST.with_name("vllm_l15_preload_tp2_v036.json").read_text())
+        aliases = []
+
+        def execute(command, view, env, log, timeout):
+            # Use an actual child so tempfile resolves TMPDIR as in upstream pytest.
+            aliases.append(Path(env["TMPDIR"]))
+            result = subprocess.run([sys.executable, "-BS", "-c", """
+import socket, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory(prefix="vllm_ipc_") as root:
+    print(Path(root).resolve().parent)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(Path(root) / ("vllm_weight_cache_" + "a" * 32 + ".sock")))
+"""], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(result.stdout.strip()), scratch.resolve())
+            return 1  # Path cleanup must also work after upstream failure.
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "check_sources"), \
+                patch.object(gate, "execute", execute), \
+                patch.object(gate, "runtime_inventory", return_value={"core_origin": "test"}):
+            scratch = Path(tmp) / ("worker-" * 10)
+            scratch.mkdir()
+            with patch.dict(os.environ, TMPDIR=str(scratch)):
+                gate.run(data, Path(tmp), Path(tmp) / "out")
+                self.assertEqual(os.environ["TMPDIR"], str(scratch))
+            self.assertEqual(len(aliases), 1)
+            self.assertFalse(aliases[0].exists())
+            self.assertTrue(scratch.is_dir())
+            self.assertEqual(json.loads((Path(tmp) / "out/summary.json").read_text())["verdict"], "FAIL")
+
     def manifest(self):
         return {"schema_version": 1, "version": "0.33.0", "commit": "a" * 40,
                 "files": {"tests/kernels/test_x.py": "b" * 64},
