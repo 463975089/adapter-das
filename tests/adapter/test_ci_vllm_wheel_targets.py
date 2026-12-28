@@ -63,6 +63,11 @@ class WheelTargetsTests(unittest.TestCase):
             self.assertEqual(card["kind"], "release")
             return
         target = card["targets"]["vllm"]
+        guide = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f'## 海光 HCU 上的 vLLM {target["version"]}\n', guide)
+        self.assertIn(f'vllm=={target["version"]}', guide)
+        self.assertIn(f'/wheels/hcu_vllm_das_plugin-{target["version"]}-*.whl', guide)
+        self.assertIn("VLLM_USE_RUST_FRONTEND=1 vllm serve", guide)
         self.assertEqual(target["upstream_ref"], "v" + target["version"])
         self.assertRegex(target["upstream_sha"], r"^[a-f0-9]{40}$")
         workflow = (root / ".github/workflows/nightly-image.yml").read_text()
