@@ -7,7 +7,7 @@ import secrets
 import time
 
 from tools.vllm_mooncake_probe import (
-    EXTERNAL, EngineBusyError, _labels, check_engines, metrics, request,
+    EXTERNAL, EngineBusyError, _labels, check_engines, metrics, receipt_prompt, request,
 )
 
 PREFIX = "vllm:mooncake_store_operation_"
@@ -124,8 +124,7 @@ def run(model, writer, reader, timeout=60):
     if writer == reader or not all(1 <= p <= 65535 for p in (writer, reader)):
         raise ValueError("two different local service ports required")
     expected = str(10000 + secrets.randbelow(90000))
-    prompt = (f"The receipt number is {expected}. " + "This line contains no numbers. " * 150
-              + "Return the receipt number from the first line, digits only.")
+    prompt = receipt_prompt(expected)
     body = dict(model=model, messages=[dict(role="user", content=prompt)], temperature=0,
                 max_tokens=32, chat_template_kwargs={"enable_thinking": False},
                 cache_salt=secrets.token_hex(16))

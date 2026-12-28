@@ -159,3 +159,35 @@ def test_vmm_reserves_physical_memory_after_communication(monkeypatch, free, ext
     registry.configure_vmm_budget(worker)
     assert abs(worker.requested_memory - free * gib * 0.95) <= 1
     assert cache.gpu_memory_utilization <= 0.95
+
+
+@pytest.mark.parametrize("arch,driver,tp,layers,util,size,enabled,apply", [
+    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention", "indexed_attention"], None, None, True, True),
+    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention", "full_attention"], None, None, True, True),
+    ("gfx938", "6.4.2-V2.1.0", 2, ["linear_attention"], None, None, True, False),
+    ("gfx938", "6.4.2-V2.1.0", 1, ["full_attention"], None, None, True, False),
+    ("gfx938", "6.4.2-V2.1.0", 1, None, None, None, True, False),
+    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention"], 0.98, None, True, False),
+    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention"], None, 8192, True, False),
+    ("gfx938", "6.4.2-V2.1.0", 1, ["linear_attention"], None, None, False, False),
+    ("gfx936", "6.4.2-V2.1.0", 1, ["linear_attention"], None, None, True, False),
+    ("gfx938", "other", 1, ["linear_attention"], None, None, True, False),
+])
+def test_unsharded_linear_prefill_budget(monkeypatch, arch, driver, tp, layers, util, size, enabled, apply):
+    from pathlib import Path
+    from hcu_adapter.bridges import vllm as bridge
+
+    monkeypatch.setattr(Path, "read_text", lambda _: driver)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: SimpleNamespace(architecture=arch))
+    cache = SimpleNamespace(enable_extensible_kv_cache=enabled, gpu_memory_utilization=util,
+                            kv_cache_memory_bytes=size)
+    worker = SimpleNamespace(
+        cache_config=cache, init_snapshot=SimpleNamespace(total_memory=144),
+        init_free_memory=120, _external_weight_charges=SimpleNamespace(current_bytes=8),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(layer_types=layers)),
+        _resolve_requested_memory=lambda: 144 * cache.gpu_memory_utilization - 8, requested_memory=136,
+    )
+    registry.configure_vmm_budget(worker)
+    assert worker.requested_memory == pytest.approx(114 if apply else 136)
+    assert cache.gpu_memory_utilization == (pytest.approx(122 / 144) if apply else util)

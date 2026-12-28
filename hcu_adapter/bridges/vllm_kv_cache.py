@@ -81,6 +81,21 @@ def configure_extensible_allocator(worker):
     os.environ[target] = alloc_conf.with_conf_flag(conf, flag, False)
 
 
+def _needs_vmm_headroom(worker, driver):
+    if driver == "6.4.3-V2.1.2":
+        return True
+    if driver != "6.4.2-V2.1.0":
+        return False
+    # At TP1 a full linear-attention prefill can require more temporary
+    # storage than the graph warmup measured. Preserve Core sizing for
+    # sharded prefill and models without these layers.
+    parallel = getattr(worker, "parallel_config", None)
+    text = getattr(getattr(worker, "model_config", None), "hf_text_config", None)
+    layers = getattr(text, "layer_types", None)
+    return (getattr(parallel, "tensor_parallel_size", None) == 1
+            and isinstance(layers, (list, tuple)) and "linear_attention" in layers)
+
+
 def configure_vmm_budget(worker):
     """Reserve VMM headroom after Core measures memory occupied by communicators."""
     cache = worker.cache_config
@@ -95,7 +110,7 @@ def configure_vmm_budget(worker):
             driver = Path("/sys/module/hycu/version").read_text().strip()
         except OSError:
             driver = ""
-        if driver == "6.4.3-V2.1.2" and detect_hcu().architecture == "gfx938":
+        if _needs_vmm_headroom(worker, driver) and detect_hcu().architecture == "gfx938":
             # A cap derived only from total memory can already exceed free
             # memory after TP/EP initialization. Use the same per-rank snapshot
             # as Core. It deducts IPC weights separately, so count them once.

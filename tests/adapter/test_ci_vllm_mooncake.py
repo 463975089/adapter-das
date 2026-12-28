@@ -229,6 +229,16 @@ def test_pd_cli_checks_decode_ranks_before_and_after(monkeypatch, counters, star
     assert len(calls) == posts
 
 
+def test_receipt_is_on_first_line_and_reply_must_be_plain_digits(counters):
+    prompt = probe.receipt_prompt("41844")
+    assert prompt.splitlines()[0] == "The receipt number is 41844."
+    assert prompt.count("41844") == 1
+    assert "five ASCII digits" in prompt and "No Markdown" in prompt
+    before, after = counters
+    with pytest.raises(ValueError, match="unexpected answer"):
+        probe.validate(before, after, "41844", "**41844**", "41844")
+
+
 @pytest.mark.parametrize("options, ports, limit", [
     (["--reference", "8003"], [8003, 8002], 32),
     (["--direct-decode-reference", "--max-tokens", "512"], [8002, 8001], 512),
@@ -245,6 +255,7 @@ def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options,
     def request(url, data=None):
         if url.endswith("/metrics"):
             return next(snapshots)
+        assert data["messages"] == [{"role": "user", "content": probe.receipt_prompt("10000")}]
         calls.append((url, data["max_tokens"]))
         parts = [{"type": "reasoning", "text": "ignored"},
                  {"type": "text", "text": "10"}, {"type": "text", "text": "000"}]
@@ -500,6 +511,7 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
     def request(url, body=None):
         if url.endswith("/metrics"):
             return next(samples)
+        assert body["messages"] == [{"role": "user", "content": probe.receipt_prompt("12345")}]
         chats.append(url)
         return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "12345"}}]})
 

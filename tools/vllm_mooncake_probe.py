@@ -398,6 +398,13 @@ def rdma_bytes(device, side, port):
     return read_rdma_bytes(path)
 
 
+def receipt_prompt(expected):
+    """Keep the random key in the first line and require an exact plain-text reply."""
+    return (f"The receipt number is {expected}.\n" + "This line contains no numbers. " * 150
+            + "\nCopy the receipt number from the first line. Reply with exactly five ASCII digits. "
+            "No Markdown, bold, punctuation, spaces or explanation.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
@@ -432,9 +439,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     expected = str(10000 + secrets.randbelow(90000))
-    prompt = (f"The receipt number is {expected}. " +
-              "This line contains no numbers. " * 150 +
-              "Return the receipt number from the first line, digits only.")
+    prompt = receipt_prompt(expected)
 
     def snapshot():
         return {side: metrics(request(urls[side] + "/metrics"))
