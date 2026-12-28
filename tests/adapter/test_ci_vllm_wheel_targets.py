@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native and compressed DTK device-code checks, without importing torch."""
 
+import io
 import json
 import struct
+import subprocess
 import unittest
 import zlib
 from pathlib import Path
@@ -37,6 +39,23 @@ def library(data):
 
 
 class WheelTargetsTests(unittest.TestCase):
+    def test_windows_archive_preserves_bash_and_version_lines(self):
+        root = Path(__file__).resolve().parents[2]
+        files = ("ci/vllm_host_lane.sh", "packaging/build.sh", "packaging/verify.sh", "sgl_kernel/version.py")
+        with TemporaryDirectory() as tmp:
+            git = ["git", "-C", tmp, "-c", "core.autocrlf=true"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for name in (".gitattributes", *files):
+                target = Path(tmp) / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((root / name).read_bytes().replace(b"\r\n", b"\n"))
+            subprocess.run([*git, "add", "."], check=True)
+            tree = subprocess.check_output([*git, "write-tree"], text=True).strip()
+            data = subprocess.check_output([*git, "archive", "--format=zip", tree])
+            with ZipFile(io.BytesIO(data)) as archive:
+                for name in files:
+                    self.assertNotIn(b"\r", archive.read(name), name)
+
     def test_development_images_use_separate_framework_versions(self):
         root = Path(__file__).resolve().parents[2]
         card = json.loads((root / "ci/line_card.json").read_text())

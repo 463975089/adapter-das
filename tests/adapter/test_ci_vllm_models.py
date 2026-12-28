@@ -246,6 +246,29 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertIn("finish_reason=length, completion_tokens=" + expected, str(caught.exception))
                 self.assertNotIn("private scratch", str(caught.exception))
 
+    def test_length_diagnostics_separate_reasoning_and_final_without_logging_text(self):
+        cycle = "sensitive " * 220
+        for message, reasoning, final in (
+            ({"reasoning": cycle, "content": None}, "repeated_tail", "empty"),
+            ({"reasoning_content": "sensitive", "content": cycle}, "present", "repeated_tail"),
+            ({"reasoning": None, "reasoning_content": cycle, "content": "4"}, "repeated_tail", "present"),
+            ({"reasoning": " " * 3000, "content": " "}, "empty", "empty"),
+            ({"reasoning": cycle[:2047], "content": "sensitive"}, "present", "present"),
+            ({"reasoning": 1, "content": {"text": cycle}}, "invalid", "invalid"),
+            (None, "unknown", "unknown"),
+        ):
+            response = {"choices": [{"finish_reason": "length", "message": message}],
+                        "usage": {"completion_tokens": 8192}}
+            with self.subTest(reasoning=reasoning, final=final):
+                with self.assertRaises(suite.SuiteError) as caught:
+                    suite.completion_text(response)
+                error = str(caught.exception)
+                self.assertIn(f"completion_tokens=8192, reasoning={reasoning}, content={final}", error)
+                self.assertNotIn("sensitive", error)
+                with patch.object(suite, "http_json", return_value=response):
+                    with self.assertRaises(suite.SuiteError):
+                        suite.chat("base", "test", "prompt", thinking=False)
+
     def test_unrequested_reasoning_is_not_saved(self):
         response = self.response()
         response["choices"][0]["message"]["reasoning"] = "private scratch"
@@ -685,6 +708,57 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaises(suite.SuiteError):
                 check({}, other, expected="bf16")
             probe.assert_not_called()
+
+    def test_qwen4_and_qwen38_use_checkpoint_parsers_and_core_mtp(self):
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json"))
+        self.assertEqual({case["tp"] for case in cases}, {2, 4})
+        self.assertTrue(any(c["path"].startswith("Qwen4-") for c in cases))
+        for case in cases:
+            cmd = suite.server_argv(case, case["path"], 8000, "test")
+            self.assertEqual(cmd[cmd.index("--max-num-seqs") + 1], "64")
+            prefix = case["id"] == "q38-27b-prefix"
+            self.assertEqual("--prefix-match-unit" in cmd, prefix)
+            self.assertEqual("--enable-mamba-shared-prefix-checkpoint" in cmd, prefix)
+            if prefix:
+                self.assertEqual(cmd[cmd.index("--prefix-match-unit") + 1], "64")
+            q4 = case["path"].startswith("Qwen4-")
+            self.assertEqual(cmd[cmd.index("--reasoning-parser") + 1], "qwen4" if q4 else "qwen3")
+            self.assertEqual(cmd[cmd.index("--tool-call-parser") + 1], "qwen4" if q4 else "qwen3_coder")
+            self.assertEqual("--trust-remote-code" in cmd, q4)
+            if q4:
+                self.assertTrue(case["explicit_only"])
+            self.assertEqual("--enable-expert-parallel" in cmd, "27B" not in case["path"])
+            self.assertEqual(case["mtp"], 3)
+            self.assertNotIn("--attention-backend", cmd)
+
+    def test_native_concurrency_and_prefix_options(self):
+        case = dict(id="test", path="local", tp=1)
+        self.assertNotIn("--max-num-seqs", suite.server_argv(case, "/m", 8000, "test"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for change in (dict(max_num_seqs=0), dict(max_num_seqs=True), dict(prefix_match_unit=-1),
+                           dict(prefix_match_unit="64"), dict(enable_mamba_shared_prefix_checkpoint=1),
+                           dict(max_num_seqs=64, verify_sampling=True)):
+                path.write_text(json.dumps({"schema_version": 1, "models": [dict(case, **change)]}))
+                with self.subTest(change=change), self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+
+    def test_tool_gate_accepts_decoder_ids_without_executing_custom_tokenizer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            token = {"content": "<tool_call>"}
+            cfg = path / "tokenizer_config.json"
+            cfg.write_text(json.dumps({"added_tokens_decoder": {"12345": token}}))
+            self.assertEqual(suite.tool_start_id(path, "<tool_call>"), 12345)
+            for bad in ({}, {"-1": token}, {"1": token, "2": token}, {"x": token},
+                        {"012": token}, {"42": {"content": "other"}}, []):
+                cfg.write_text(json.dumps({"added_tokens_decoder": bad}))
+                with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                    suite.tool_start_id(path, "<tool_call>")
+            cfg.write_text(json.dumps({"added_tokens_decoder": {"12345": token}}))
+            (path / "tokenizer.json").write_text('{"added_tokens": []}')
+            with self.assertRaises(suite.SuiteError):
+                suite.tool_start_id(path, "<tool_call>")
 
     def test_tool_gate_uses_checkpoint_marker_and_checks_both_transports(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))[0]

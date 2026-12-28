@@ -13,6 +13,23 @@ fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目�
 保留 SGLang 的版本、镜像矩阵和主线双包互锁。检查 `vllm --version`、
 `vllm serve --help` 和随包 Rust 运行程序，单独导入 Python 模块不足以验收。
 
+### 提交前必查：启动方式与上游一致
+
+以目标版本的 `vllm serve --help=all`、配置解析代码和实际生效值为准。先跑
+默认组。MR 同时提供可复制的最短服务命令和单独的测试参数。移除冗余变量、
+默认卡号、默认后端和重复的草稿配置。若必须偏离官方行为，列明复现方法、
+影响范围、对照结果和退出条件。缺少依据时不得把绕行参数写入默认路径。
+Rust 对照组只切换 `VLLM_USE_RUST_FRONTEND=1`，核对实际前端与忽略项。
+
+用 `tests/manifests/vllm_qwen_mtp_v036.json` 区分具体权重、架构与解析器。
+Qwen4、Qwen3.8 的本轮容量对照要求 `--max-num-seqs 64` 或更大。
+分开记录调度上限、成功请求数和实测并发。前缀组单独加
+`--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`，用不同后缀、
+冷缓存和命中增量验证块内复用。另测 `--use-replayssm` 与 MTP3。
+先查 PLE 层和实际权重，再测 Engram。用 CPU 权重位置、跨进程同一映射与
+ETP 分片分别证明卸载、同机 DP 共享和跨 DP 分片。KV 卸载优先验证
+Mooncake Store 的写入和回读。图文、思考、流式和非流式工具调用分别留证。
+
 先在独立环境[复现 CPU 作业](../../docs/frameworks/vllm-ci-gates.md#在本地复现-cpu-作业)。
 检查 Node.js 和测试子进程实际导入的 Adapter 路径。保留 LightOp INT8 模拟测试的
 CPU 分类。安装包验证另用服务环境，分别记录源码和 wheel 的结果。
@@ -68,6 +85,9 @@ VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parall
 手动 G5 选用已包含两条入口和配套工作流的 ref，`pr-number` 仅指定待测合并提交。
 构建和 G5 共用镜像，L0 独立运行。用受信镜像摘要固定 `HCU_VLLM_CI_IMAGE`，记录
 对应的 Plugin 提交，确认 DTK 构建环境、无卡构建的 `AMDGPU_TARGETS` 和 wheel 共享目录。
+跨平台传源码时用 `git -c core.autocrlf=false archive --format=tar.gz -o source.tgz HEAD`，
+在目标端核对归档摘要。Bash 脚本及构建时由 sed 读取的 `sgl_kernel/version.py`
+须保留 LF，避免脚本解析失败或版本号读取为空。
 发布前按实际要求核对每个 HIP 编译单元。使用 CPU 运行
 `python tools/vllm_wheel_targets.py --targets "$AMDGPU_TARGETS" "$WHEEL_DIR"/{sgl_kernel,vllm}-*.whl`。
 不要依据日志里的编译参数或 `on_gfx950` 等宿主函数名认定覆盖了某张卡。
@@ -462,6 +482,10 @@ python -m ci.vllm_pd_report "$PD" "$EVAL" --arch "$ARCH" \
 包含正确数字或禁用思考来绕过 G3。保留原始失败状态，报告不保存思考文本。
 对需要思考的 L2 用例，从预热到 G4 使用同一组请求设置。先检查是否在正文前
 耗尽输出预算。必要时在清单指定 `chat_max_tokens`，不改变服务上下文和判分规则。
+L2 对 `finish_reason=length` 分别记录 reasoning 和 content 的状态，不保留截断文本。
+`repeated_tail` 仅表示末尾 2048 个字符存在 1–32 字符的精确重复周期。
+先固定同一输入、种子和输出预算，对照 eager、默认图、KV 精度与后端，
+再单独验证采样或预算。重复提示仅供定位，截断仍判失败。
 非流式思考请求的预算大于默认 128 时，L2 客户端的读取超时为 600 秒，其他请求
 保留 120 秒。区分客户端超时、生成截断和服务启动失败。出现超时时保留失败记录，
 按相同权重、卡号、提示、采样、思考预算和图模式复测，不能用延长等待掩盖错误回答。

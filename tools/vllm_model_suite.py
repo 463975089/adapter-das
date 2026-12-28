@@ -27,6 +27,7 @@ import uuid
 
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
+from tools.vllm_output_diagnostics import truncation_status
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -57,7 +58,8 @@ def completion_text(response):
             count = usage.get("completion_tokens") if isinstance(usage, dict) else None
             if type(count) is not int or count < 0:
                 count = "unknown"
-            raise SuiteError(f"truncated completion (finish_reason=length, completion_tokens={count})")
+            status = truncation_status(choice.get("message"))
+            raise SuiteError(f"truncated completion (finish_reason=length, completion_tokens={count}, {status})")
         text = choice["message"]["content"]
         if choice["finish_reason"] != "stop" or not isinstance(text, str) or not text.strip():
             raise SuiteError("empty, incomplete or non-text completion")
@@ -129,10 +131,13 @@ def server_argv(case, path, port, model_name):
         "--host", "127.0.0.1", "--port", str(port),
         "--max-model-len", str(case.get("max_model_len", 8192)),
     ]
-    # Preserve the shared fixture budget except when testing Core's default
-    # concurrency. A limit of four hides failures at six and seven rows.
-    if not case.get("verify_sampling"):
-        command.extend(["--max-num-seqs", "4"])
+    # Leave scheduling to Core unless a case explicitly exercises a capacity.
+    if "max_num_seqs" in case:
+        command.extend(["--max-num-seqs", str(case["max_num_seqs"])])
+    if "prefix_match_unit" in case:
+        command.extend(["--prefix-match-unit", str(case["prefix_match_unit"])])
+    if case.get("enable_mamba_shared_prefix_checkpoint"):
+        command.append("--enable-mamba-shared-prefix-checkpoint")
     if case["tp"] > 1:
         command.extend(["--tensor-parallel-size", str(case["tp"])])
     if case.get("dtype", "auto") != "auto":
@@ -315,8 +320,9 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     # the first byte, particularly under eager decoding with a large budget.
     timeout = 600 if thinking and max_tokens > DEFAULT_CHAT_MAX_TOKENS else 120
     response = http_json(base, "/v1/chat/completions", payload, timeout=timeout)
+    # Reject truncation before storing the response, including non-thinking cases.
+    final = completion_text(response)
     if thinking:
-        final = completion_text(response)
         message = response["choices"][0]["message"]
         reasoning = message.get("reasoning") or message.get("reasoning_content")
         if (not isinstance(reasoning, str) or not reasoning.strip()
@@ -992,17 +998,33 @@ def wait_graph_metrics(log_file, process, timeout=30):
         time.sleep(1)
 
 
+def tool_start_id(path, marker):
+    """Read local token metadata without importing checkpoint code."""
+    fast = path / "tokenizer.json"
+    if fast.is_file():
+        tokenizer = json.loads(fast.read_text(encoding="utf-8"))
+        ids = [t.get("id") for t in tokenizer.get("added_tokens", [])
+               if isinstance(t, dict) and t.get("content") == marker]
+    else:
+        # Some tiktoken checkpoints publish only tokenizer_config.json.
+        config = json.loads((path / "tokenizer_config.json").read_text(encoding="utf-8"))
+        decoder = config.get("added_tokens_decoder")
+        if not isinstance(decoder, dict):
+            raise SuiteError("expected an added_tokens_decoder mapping")
+        ids = [int(k) if re.fullmatch(r"0|[1-9][0-9]*", k) else None
+               for k, t in decoder.items() if isinstance(t, dict) and t.get("content") == marker]
+    if len(ids) != 1 or type(ids[0]) is not int or ids[0] < 0:
+        raise SuiteError("expected a unique tool start token in the installed checkpoint")
+    return ids[0]
+
+
 def exercise_tools(config, path, port, name):
     """Require both transports to produce one call with the checkpoint's own marker."""
     from tools.vllm_tool_probe import run_probe
 
-    tokenizer = json.loads((path / "tokenizer.json").read_text(encoding="utf-8"))
-    ids = [t.get("id") for t in tokenizer.get("added_tokens", [])
-           if isinstance(t, dict) and t.get("content") == config["start_token"]]
-    if len(ids) != 1 or type(ids[0]) is not int or ids[0] < 0:
-        raise SuiteError("expected a unique tool start token in the installed checkpoint")
+    token_id = tool_start_id(path, config["start_token"])
     options = [str(port), name, "--compute-order", "--require-reasoning-usage",
-               "--tool-start-token-id", str(ids[0])]
+               "--tool-start-token-id", str(token_id)]
     for key in ("temperature", "top_p", "top_k", "presence_penalty", "seed", "max_tokens"):
         options.extend(["--" + key.replace("_", "-"), str(config[key])])
     evidence = {}
@@ -1484,6 +1506,11 @@ def load_models(path):
         length = model.get("max_model_len", 8192)
         if type(length) is not int or (length < 1 and length != -1):
             raise SuiteError(f"invalid context length: {mid}")
+        for option in ("max_num_seqs", "prefix_match_unit"):
+            if option in model and (type(model[option]) is not int or model[option] < 1):
+                raise SuiteError(f"invalid {option}: {mid}")
+        if model.get("verify_sampling") and "max_num_seqs" in model:
+            raise SuiteError(f"sampling probe requires default concurrency: {mid}")
         if "chat_max_tokens" in model:
             limit = model["chat_max_tokens"]
             if type(limit) is not int or limit < 1 or (length != -1 and limit >= length):
@@ -1526,7 +1553,7 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_mtp_attention",
+                     "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint",
                      "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
@@ -1536,7 +1563,7 @@ def load_models(path):
                                    "TRITON_ATTN", "TRITON_MLA")),
             ("moe_backend", ("auto", "aiter", "triton", "deep_gemm")),
             ("linear_backend", ("auto", "boltops")),
-            ("reasoning_parser", ("glm45", "glm47", "qwen3", "deepseek_r1")),
+            ("reasoning_parser", ("glm45", "glm47", "qwen3", "qwen4", "deepseek_r1")),
             ("weight_loading", WEIGHT_LOADING),
             ("kv_cache_dtype", ("auto", "fp8", "fp8_e4m3", "fp8_e5m2", "fp8_ds_mla")),
         ):
