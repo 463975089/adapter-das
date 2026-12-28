@@ -50,6 +50,11 @@ VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parall
 手动 G5 选用已包含两条入口和配套工作流的 ref，`pr-number` 仅指定待测合并提交。
 构建和 G5 共用镜像，L0 独立运行。用受信镜像摘要固定 `HCU_VLLM_CI_IMAGE`，记录
 对应的 Plugin 提交，确认 DTK 构建环境、无卡构建的 `AMDGPU_TARGETS` 和 wheel 共享目录。
+发布前按实际要求核对每个 HIP 编译单元。使用 CPU 运行
+`python tools/vllm_wheel_targets.py --targets "$AMDGPU_TARGETS" "$WHEEL_DIR"/{sgl_kernel,vllm}-*.whl`。
+不要依据日志里的编译参数或 `on_gfx950` 等宿主函数名认定覆盖了某张卡。
+DTK 26.10 默认 DCC 17 拒绝 gfx946 时，核对 AI LLVM 22 和对应设备库。
+每份发布记录分开标注二进制覆盖、真实卡型和数值测试。
 两类 runner 将模型挂载到统一的 `HCU_VLLM_MODEL_ROOT` 下。L1.5、L2、Preload、
 并行、数值和观测任务共用该变量，单次诊断仅在命令内调整路径。服务命令保留原生参数。
 夜测汇总和通知都须从 PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID。

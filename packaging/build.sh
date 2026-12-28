@@ -141,6 +141,13 @@ mkdir -p "$ROOT/dist"
 echo "== building native sgl-kernel ${KERNEL_BUILD_VERSION} (setup_hip.py) =="
 ( cd "$ROOT" && "$PY" setup_hip.py bdist_wheel --dist-dir "$ROOT/dist" )
 
+# Check the built images before publishing a vLLM pair. Use the requested
+# targets of this build, not the GPU model on a later test runner.
+if [[ "${LINE_HOST:-}" == vllm && -n "${AMDGPU_TARGETS:-}" ]]; then
+    "$PY" -B "$ROOT/tools/vllm_wheel_targets.py" --targets "$AMDGPU_TARGETS" \
+        "$ROOT/dist/sgl_kernel-${KERNEL_BUILD_VERSION}-"*.whl
+fi
+
 echo "== building hcu-adapter ${ADAPTER_BUILD_VERSION} (packaging/hcu-adapter) =="
 "$PY" -m pip wheel --no-deps --no-build-isolation \
     --wheel-dir "$ROOT/dist" "$ROOT/packaging/hcu-adapter"
