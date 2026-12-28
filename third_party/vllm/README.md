@@ -16,6 +16,7 @@ Plugin 单独构建。省略联编参数时保持原来的双包构建。
 source /opt/dtk/env.sh
 export ROCM_PATH=/opt/dtk
 /opt/dtk/aillvm/bin/clang++ --version
+c++ -print-file-name=librocm_smi64.so
 python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
 export PYTHON="$VIRTUAL_ENV/bin/python"
@@ -24,6 +25,11 @@ python -c 'import torch; print(torch.__version__, torch.version.hip); assert tor
 cmake --version
 ninja --version
 ```
+
+在 DTK 26.10 镜像中，确认上面的 C++ 命令返回库文件路径，例如
+`/opt/hyhal/lib/librocm_smi64.so`。若它只返回文件名，先核实镜像的
+HyHAL 开发包和 DTK 环境初始化。链接器通过 `LIBRARY_PATH` 找库，
+编译器通过 `CPLUS_INCLUDE_PATH` 找头文件。只设置运行时动态库路径仍可能链接失败。
 
 ## 2. 准备 Rust 和编译参数
 

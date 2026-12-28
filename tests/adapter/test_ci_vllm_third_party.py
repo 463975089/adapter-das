@@ -73,12 +73,15 @@ class ThirdPartyVllmTests(unittest.TestCase):
     def test_only_build_inputs_reach_child_processes(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "ROCM_PATH": tmp, "AMDGPU_TARGETS": "gfx938", "MAX_JOBS": "7",
+            "LIBRARY_PATH": "/opt/hyhal/lib", "CPLUS_INCLUDE_PATH": "/opt/hyhal/include",
             "CI_UNRELATED_VALUE": "sentinel", "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_VALUE_0": "sentinel", "CMAKE_ARGS": "sentinel",
             "HIPFLAGS": "sentinel", "PYTHONPATH": "sentinel",
         }):
             env = build.build_environment("0.36.0+local")
             self.assertEqual(env["MAX_JOBS"], "7")
+            self.assertEqual(env["LIBRARY_PATH"], "/opt/hyhal/lib")
+            self.assertEqual(env["CPLUS_INCLUDE_PATH"], "/opt/hyhal/include")
             self.assertNotIn("sentinel", env.values())
             self.assertNotIn("GIT_CONFIG_COUNT", env)
             self.assertEqual(os.getenv("CI_UNRELATED_VALUE"), "sentinel")
