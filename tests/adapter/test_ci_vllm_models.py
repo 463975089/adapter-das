@@ -216,14 +216,58 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     suite.load_models(path)
 
     def test_graceful_teardown_keeps_short_cancellation_path(self):
-        server = suite.OwnedServer(["vllm", "serve", "test"], "unused.log", {})
-        server.process = MagicMock()
-        with patch.object(suite, "terminate_owned_group") as terminate:
-            server.__exit__(None, None, None)
-            terminate.assert_called_once_with(server.process, grace=30)
-            terminate.reset_mock()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "terminate_owned_group") as stop:
+            log = Path(tmp) / "server.log"
+            log.write_text("[shutdown] Executor: all workers exited gracefully")
+            with patch.dict(os.environ, {}, clear=True):
+                server = suite.OwnedServer(["vllm", "serve", "test"], log, {})
+            self.assertEqual(server.env[suite._WORKER_TIMEOUT], "90")
+            server.process = MagicMock(pid=98765, returncode=0)
+            server.process.poll.return_value = None
+            with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                server.__exit__(None, None, None)
+            server.process.terminate.assert_called_once_with()
+            server.process.wait.assert_called_once_with(timeout=150)
+            self.assertEqual(server.shutdown["returncode"], 0)
+            self.assertIsNone(server.shutdown["escalation"])
+            stop.assert_not_called()
             server.__exit__(KeyboardInterrupt, KeyboardInterrupt(), None)
-            terminate.assert_called_once_with(server.process)
+            stop.assert_called_once_with(server.process)
+
+    def test_zero_parent_cannot_mask_internal_force_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for role, message in [
+                ("engine", "Process manager: force killing remaining process EngineCore"),
+                ("worker", "Executor: workers still running after SIGTERM"),
+            ]:
+                with self.subTest(role=role):
+                    log.write_text("[shutdown] " + message)
+                    server = suite.OwnedServer(["vllm", "serve", "test"], log,
+                                               {suite._WORKER_TIMEOUT: "47"})
+                    server.process = MagicMock(pid=98765, returncode=0)
+                    server.process.poll.return_value = None
+                    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                        with self.assertRaisesRegex(suite.SuiteError, "shutdown failed"):
+                            server.__exit__(None, None, None)
+                    self.assertEqual(server.shutdown["worker_timeout"], "47")
+                    self.assertEqual(server.shutdown["escalation"], role)
+
+    def test_shutdown_failure_reaps_owned_group(self):
+        for reason in ("premature_exit", "controller_timeout", "remaining_group"):
+            if reason == "remaining_group" and os.name != "posix":
+                continue
+            with self.subTest(reason=reason), patch.object(suite, "terminate_owned_group") as stop:
+                server = suite.OwnedServer(["vllm", "serve", "test"], "unused.log", {})
+                server.process = MagicMock(pid=98765)
+                server.process.poll.return_value = 1 if reason == "premature_exit" else None
+                if reason == "controller_timeout":
+                    server.process.wait.side_effect = subprocess.TimeoutExpired("vllm", 150)
+                with patch.object(os, "killpg", create=True):
+                    with self.assertRaises((suite.SuiteError, subprocess.TimeoutExpired)):
+                        server.__exit__(None, None, None)
+                stop.assert_called_once_with(server.process)
+                self.assertEqual(server.shutdown["escalation"], reason)
 
     def test_recheck_selected_cards_before_each_real_launch(self):
         # The first server exited, but another service took card 3 before graph replay.
