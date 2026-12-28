@@ -354,7 +354,8 @@ def _compilation_field(line, field):
     if not marker:
         return None
     pattern = {"backend": r"""["']([\w.-]+)["']""",
-               "mode": r"<CompilationMode\.([A-Z_]+): \d+>"}.get(field, r"(\[[^\[\]]*\])")
+               "mode": r"<CompilationMode\.([A-Z_]+): \d+>",
+               "ir_enable_torch_wrap": r"(True|False)"}.get(field, r"(\[[^\[\]]*\])")
     config = line[marker.end():]
     depth = 0
     found = None
@@ -405,13 +406,13 @@ def _observed_config(log, configs):
             priorities.append(_observed_priority(match[1]) if match else None)
     if priorities and priorities[0] and all(value == priorities[0] for value in priorities):
         observed["ir_op_priority"] = priorities[0]
-    for field in ("backend", "mode", "custom_ops"):
+    for field in ("backend", "mode", "custom_ops", "ir_enable_torch_wrap"):
         values = [_compilation_field(line, field) for line in configs]
         if not values or values[0] is None or any(value != values[0] for value in values):
             continue
         if field == "custom_ops" and not all(isinstance(op, str) and op for op in values[0]):
             continue
-        observed[field if field == "custom_ops" else "compilation_" + field] = values[0]
+        observed["compilation_" + field if field in ("backend", "mode") else field] = values[0]
     return observed
 
 
@@ -1662,6 +1663,12 @@ def main(argv=None):
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
                         for name, eager in ((reference_name, True), (graph_name, False))]
                 result = compare_graphs(*runs)
+                # Changing the backend also affects Core's default IR and custom operators.
+                # Retain both observed policies, even when the token comparison fails.
+                policies = {name: policy for name, run in zip((reference_name, graph_name), runs)
+                            if isinstance(policy := run.get("runtime", {}).get("observed_config"), dict) and policy}
+                if policies:
+                    summary.setdefault("graph_policies", {})[mid] = policies
                 if "top5_diagnostics" in result:
                     summary.setdefault("top5_diagnostics", {})[mid] = result["top5_diagnostics"]
                 summary["placements"][mid] = {reference_name: _placement(runs[0]), graph_name: _placement(runs[1])}

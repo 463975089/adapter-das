@@ -1384,11 +1384,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             ops = ["+sparse_attn_indexer", "+rms_norm_gated", "all" if eager else "none"]
             engine = (header + "compilation_config={'mode': <CompilationMode." + mode + ">, "
                       "'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', "
-                      f"'backend': 'inductor', 'custom_ops': {ops}, 'ir_enable_torch_wrap': True, "
+                      f"'backend': 'inductor', 'custom_ops': {ops}, 'ir_enable_torch_wrap': {not eager}, "
                       "'splitting_ops': ['vllm::unified_attention']}, "
                       f"kernel_config=KernelConfig(ir_op_priority={text}, moe_backend='auto')")
             expected = dict(ir_op_priority=policy, compilation_backend="inductor",
-                            compilation_mode=mode.split(":")[0], custom_ops=ops)
+                            compilation_mode=mode.split(":")[0], custom_ops=ops, ir_enable_torch_wrap=not eager)
             for log in (engine, "\n".join([final + text, final + text, engine])):
                 with self.subTest(eager=eager, log=log):
                     self.assertEqual(suite.runtime_evidence({"eager": eager}, log, {}),
@@ -1398,6 +1398,18 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             # A platform log cannot substitute for explicit engine verification.
             with self.assertRaisesRegex(suite.SuiteError, "engine configuration"):
                 suite.runtime_evidence({"kernel_config": suite.RMS_KERNEL}, final + text, {})
+
+    def test_ir_wrap_only_accepts_consistent_outer_booleans(self):
+        key = "ir_enable_torch_wrap"
+        header = "Initializing a V1 LLM engine: compilation_config="
+        for value in (False, True):
+            log = header + repr({"nested": {key: not value}, key: value})
+            self.assertEqual(suite.runtime_evidence({}, log, {}), {"observed_config": {key: value}})
+        for malformed in (repr({key: 1}), repr({key: "True"}), repr({key: None}),
+                          repr({"nested": {key: True}}), "{'ir_enable_torch_wrap': True, 'ir_enable_torch_wrap': True}",
+                          repr({key: True}) + "\n" + header + repr({key: False})):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(suite.runtime_evidence({}, header + malformed, {}), {})
 
     def test_observed_config_omits_ambiguous_or_malformed_fields_without_changing_verdict(self):
         header = "Initializing a V1 LLM engine: dtype=torch.bfloat16, compilation_config="
@@ -1643,6 +1655,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         graph = dict(eager, graphs={"verdict": "PASS"},
                      probe_logprobs=[[self._top5_step(" 3", tail="F")],
                                      [self._top5_step(" 9", score=-6.25)]])
+        eager["runtime"] = {"observed_config": {"custom_ops": ["all"], "ir_enable_torch_wrap": False}}
+        graph["runtime"] = {"observed_config": {"custom_ops": ["none"], "ir_enable_torch_wrap": True}}
         result = suite.compare_graphs(eager, graph)
         self.assertEqual(result["gates"]["G5-graph"], "PASS")
         self.assertEqual(result["verdict"], "PASS")
@@ -1660,6 +1674,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual(suite.main(["--compare-graphs", "--probe-logprobs", "--out", tmp]), 0)
             summary = json.loads((Path(tmp) / "summary.json").read_text())
             self.assertEqual(summary["top5_diagnostics"], {"demo": result["top5_diagnostics"]})
+            self.assertEqual(summary["graph_policies"]["demo"], {
+                "eager": eager["runtime"]["observed_config"], "default": graph["runtime"]["observed_config"],
+            })
             self.assertEqual(summary["items"], {"demo": "PASS"})
         reordered = dict(first, top_logprobs=dict(reversed(list(first["top_logprobs"].items()))))
         graph["probe_logprobs"] = [[reordered], [second]]

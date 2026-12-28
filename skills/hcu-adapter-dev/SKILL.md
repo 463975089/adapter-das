@@ -14,6 +14,11 @@ TRITON_ATTN。再运行 `vllm-g5-gfx938`，覆盖 BF16、E4M3、FLASHMLA、EP、
 就保留未通过状态。每次用新目录，逐项核对服务名、引擎版本、注意力层清单、
 实际 FULL 和 PIECEWISE 调度，以及原始和重放回执。普通 PR 检查通过不能替代这两项。
 记录 `runtime.observed_config` 的编译策略，和实际执行的层后端分别报告。
+复核 `summary.json` 的 `graph_policies`。逐模型、逐次启动核对
+`compilation_backend`、`compilation_mode`、`ir_enable_torch_wrap`、
+`custom_ops` 和 `ir_op_priority`。vLLM 0.36 切换编译后端时可同时改变
+算子选择和 IR 包装。做归因实验时固定其余配置，并核对两次启动日志。
+字段缺失或日志冲突时保留未知，不能补默认值。图执行证据和精度判定仍需独立核对。
 双卡 G5 另核对 `probe_graph_window`。用原始日志字节区间和摘要复算两条短请求的
 FULL、PIECEWISE 和实际补齐档位，按回执逐长度核对预填充次数。不能从全服务统计、
 配置档位或后续 logprobs 重放推断短请求的执行形状。两条同长请求只报合计。

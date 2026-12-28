@@ -486,6 +486,12 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 验证。请预先分配两张可见卡，并将 `MODEL` 设为本地权重目录。
 同一执行模式内混批一致，不能替代默认图与 eager 的逐 token 对照。
 
+`--compare-graphs` 在 `summary.json` 的 `graph_policies` 中按模型和启动目录
+汇总引擎日志中的策略。对比 `eager`、`default` 或单独诊断的 `graph-eager`
+时，除编译后端外还要检查 `ir_enable_torch_wrap`、`custom_ops` 和
+`ir_op_priority`。切换后端可以改变这几项的默认值。未记录的字段表示未能
+从日志确认。策略仅用于定位差异，不能证明某一层实际执行的内核，也不改变 G5。
+
 - **设备与模型**　用仓库变量 `HCU_VLLM_KV_RUNNERS` 的同名键指定双卡或多卡 runner。
   未指定时沿用四卡池，仅使用预留的 0、1 卡。两类 runner 在容器内沿用同一个
   `HCU_VLLM_MODEL_ROOT`，按上表的目录名将各自的模型挂载到该路径下。
