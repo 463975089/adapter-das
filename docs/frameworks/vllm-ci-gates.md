@@ -509,6 +509,15 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 `ir_op_priority`。切换后端可以改变这几项的默认值。未记录的字段表示未能
 从日志确认。策略仅用于定位差异，不能证明某一层实际执行的内核，也不改变 G5。
 
+gfx936 的 FLASH_ATTN 用例还需核对图侧的 RMSNorm 和 SiLU 配置。
+vLLM 0.36 的 LightOp INT8 桥接生效时，如果所有 Linear 组使用对称逐通道 INT8
+权重和逐 token 动态 INT8 激活，且配置为 BF16、SiLU、E5M2 与 Inductor，
+Adapter 在平台默认值阶段选择官方 `vllm_c` RMSNorm、残差 RMSNorm 及
+`+silu_and_mul`。检查生成前写入的引擎配置，确认仍然捕获 FULL 和 PIECEWISE。
+保留官方回退顺序、用户指定的 RMS 或 SiLU 策略。关闭 `VLLM_HCU_USE_CUSTOM_OPS`、
+LightOp INT8 或其图路径时不应用此选择。对照组 TRITON_ATTN 保留上游策略。
+两个后端独立计算 G5，即使一个通过也不能替另一个放行。
+
 - **设备与模型**　用仓库变量 `HCU_VLLM_KV_RUNNERS` 的同名键指定双卡或多卡 runner。
   未指定时沿用四卡池，仅使用预留的 0、1 卡。两类 runner 在容器内沿用同一个
   `HCU_VLLM_MODEL_ROOT`，按上表的目录名将各自的模型挂载到该路径下。

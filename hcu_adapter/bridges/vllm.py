@@ -578,6 +578,12 @@ def _hcu_platform_class() -> type:
             super().apply_config_platform_defaults(vllm_config)
             model = vllm_config.model_config
             text = getattr(model, "hf_text_config", None)
+            if getattr(model, "quantization", None) == "compressed-tensors":
+                version = _installed_vllm_version()
+                if version is not None and Version(version).release[:2] == (0, 36):
+                    from .vllm_input_quant_int8_lightop import configure_channel_graph
+
+                    configure_channel_graph(vllm_config, detect_hcu().architecture)
             if (getattr(text, "model_type", None) not in ("deepseek_v41", "deepseek_v41_text")
                     or model.enforce_eager):
                 return

@@ -57,6 +57,25 @@ def platform(monkeypatch):
     return bridge._hcu_platform_class(),cfg,seen
 
 
+@pytest.mark.parametrize("version,method,enabled", [
+    ("0.36.0+dtk2610", "compressed-tensors", True),
+    ("0.33.0", "compressed-tensors", False),
+    ("0.36.0", "awq", False),
+    (None, "compressed-tensors", False),
+])
+def test_channel_graph_uses_the_036_platform_defaults_hook(platform, monkeypatch, version, method, enabled):
+    from hcu_adapter.bridges import vllm_input_quant_int8_lightop as quant
+
+    cls, cfg, seen = platform
+    cfg.model_config = NS(hf_text_config=NS(), quantization=method)
+    monkeypatch.setattr(bridge, "_installed_vllm_version", lambda: version)
+    monkeypatch.setattr(bridge, "detect_hcu", lambda: NS(architecture="gfx936"))
+    monkeypatch.setattr(quant, "configure_channel_graph",
+                        lambda config, arch: seen.append((config is cfg, arch)))
+    cls.apply_config_platform_defaults(cfg)
+    assert seen == (["defaults", (True, "gfx936")] if enabled else ["defaults"])
+
+
 def test_cli_admission_and_cache_alias_both_precede_core(platform):
     cls,cfg,seen=platform
     cls.check_and_update_config(cfg)

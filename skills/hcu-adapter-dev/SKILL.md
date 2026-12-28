@@ -120,6 +120,12 @@ logits 类型，服务参数回显只能证明请求过该设置。
 --compilation-config '{"custom_ops":["+silu_and_mul"]}'
 ```
 
+在 gfx936 复核 vLLM 0.36 的自动选择时，移除上面两项诊断参数。使用 BF16 计算、
+SiLU、对称逐通道 INT8 权重和逐 token 动态 INT8 激活，指定 FLASH_ATTN 与 E5M2。
+核对图侧两项 RMS 的首选为 `vllm_c`，`custom_ops` 包含 `+silu_and_mul`。
+另跑 TRITON_ATTN 和显式配置对照。检查相同设备两种顺序下的预热后吞吐。
+不要据此改动其他架构、量化格式、批次不变开关、编译后端或捕获范围。
+
 要单独判断 RoPE 的影响，保留相同的 RMS 设置，把第二项替换为
 `--compilation-config '{"custom_ops":["+silu_and_mul","+rotary_embedding"]}'`。
 在同一卡型和同一权重上对照只开 SiLU 的结果。记录首个分歧 token 和两侧
