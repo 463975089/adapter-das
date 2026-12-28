@@ -273,6 +273,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual("temperature" in request, not native)
                 self.assertFalse({"top_p", "top_k"} & request.keys())
 
+    def test_graph_observation_preserves_core_defaults_across_model_manifests(self):
+        for path in sorted(suite.DEFAULT_MANIFEST.parent.glob("vllm_*.json")):
+            if "models" not in json.loads(path.read_text(encoding="utf-8")):
+                continue
+            for case in suite.load_models(path):
+                with self.subTest(manifest=path.name, model=case["id"]):
+                    # The graph arm of --compare-graphs clears the eager fixture flag.
+                    native = dict(case, eager=False, verify_graphs=False)
+                    observed = dict(native, verify_graphs=True)
+                    args = (case["path"], 8000, "test")
+                    cmd = suite.server_argv(native, *args)
+                    graph = suite.server_argv(observed, *args)
+                    self.assertEqual(graph.count("--cudagraph-metrics"), 1)
+                    graph.remove("--cudagraph-metrics")
+                    if case.get("rust"):
+                        idx = graph.index("--worker-extension-cls")
+                        del graph[idx:idx+2]
+                    self.assertEqual(graph, cmd)
+                    for flag in ("--enforce-eager", "--compilation-config", "--cudagraph-mode",
+                                 "--mm-encoder-attn-backend"):
+                        self.assertNotIn(flag, cmd)
+                    self.assertEqual(cmd.count("--attention-backend"), int("attention_backend" in case))
+                    self.assertEqual(cmd.count("--speculative-config"), int("mtp" in case))
+                    if "mtp" in case:
+                        spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
+                        self.assertEqual(spec, {"method": "mtp", "num_speculative_tokens": case["mtp"]})
+
     def test_q35_mtp_uses_native_sampling_and_reserves_fp8_for_explicit_runs(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_q35_mtp_v036.json"))
         self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2, 2, 2])
@@ -280,13 +307,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertTrue(case["model_sampling"])
             self.assertEqual(case["mtp"], 3)
             self.assertTrue(case["enable_expert_parallel"])
-            cmd = suite.server_argv(case, "/model", 8000, "test")
-            self.assertNotIn("--enforce-eager", cmd)
-            self.assertEqual(cmd.count("--attention-backend"), int("attention_backend" in case))
-            self.assertNotIn("--mm-encoder-attn-backend", cmd)
-            self.assertEqual(cmd.count("--speculative-config"), 1)
-            self.assertEqual(json.loads(cmd[cmd.index("--speculative-config") + 1]),
-                             {"method": "mtp", "num_speculative_tokens": 3})
+            self.assertFalse(case.get("eager"))
         self.assertTrue(cases[-1]["explicit_only"])
         self.assertEqual(cases[-1]["expected_weight_format"], "fp8")
         flash = [c for c in cases if c.get("verify_mtp_attention")]
@@ -318,6 +339,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for kv in ("fp8_e5m2", "fp8_e4m3"):
             tagged = (target + draft).replace("FLASH_ATTN", f"FLASH_ATTN [kv_cache={kv}]")
             self.assertEqual(suite.runtime_evidence(case, tagged, {}), evidence)
+            single = tagged.replace("Worker_TP0_EP0", "EngineCore")
+            self.assertEqual(suite.runtime_evidence(case, single, {}), evidence)
+            for bad in (single.replace("pid=17", "pid=18", 1),
+                        single.replace("EngineCore", "Worker_TP0_EP0", 1),
+                        single.replace("EngineCore", "APIServer")):
+                with self.assertRaisesRegex(suite.SuiteError, "MTP attention"):
+                    suite.runtime_evidence(case, bad, {})
             with self.assertRaisesRegex(suite.SuiteError, "observed TRITON_ATTN"):
                 suite.runtime_evidence(case, tagged.replace("FLASH_ATTN", "TRITON_ATTN", 1), {})
         self.assertNotIn("mtp_attention", suite.runtime_evidence({"mtp": 3}, visual, {}))

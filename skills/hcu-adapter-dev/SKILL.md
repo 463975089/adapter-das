@@ -694,7 +694,8 @@ Qwen3.5 的本地 FA + MTP3 单独点选 `q35-bf-tp2-ep-mtp3-fa` 或
 `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`。
 不额外指定视觉编码器或 GDN 后端。默认组也不指定主模型注意力后端。
 其他草稿方法按官方能力约束选择，保留用户显式覆盖。清单开启 `verify_mtp_attention`
-时，同一 Worker 的主模型语言层和草稿层均须在自注意力表中报告请求的后端。
+时，同一推理进程的主模型语言层和草稿层均须在自注意力表中报告请求的后端。
+单卡可由 `EngineCore` 打印层表，多卡查看 `Worker`，不得跨进程拼接证据。
 视觉塔的 FLASH_ATTN、线性注意力的 GDN_ATTN、CLI 参数和包已安装都不能单独证明这一点。
 核验层表之后还要检查三个位置的草稿接受数、工具响应、eager 与默认图对照。
 层表证明后端选择，底层本地 FA 的 BHSD、BSHD 及换输入图回放另查 Plugin 设备测试。
@@ -745,6 +746,7 @@ Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再
 
 1. 先看目标版本 `vllm serve --help` 和已安装代码。使用官方 CLI、官方键名及默认值。只为模型契约、设备分配、复现或验证目标加参数，并在 MR 标明原因。TP=1 省略 TP。TP=4 在已分配的前四张卡上用 `-tp 4`，不再附加可见卡变量。仅共享节点指定非默认卡、隔离测试或调度器要求时显式限制设备。CI 的回环地址、端口、模型名、上下文和并发上限只用于测试。
 2. 不默认添加 `--trust-remote-code`、`--dtype`、`--enable-prefix-caching`、`--compilation-config`、`--enforce-eager` 或固定 KV 预算。扩容测试禁止固定 KV 容量。专项验证才显式选择后端、KV 类型和并行策略。已有参数能表达的意图不再加私有变量。自定义优化必须尊重 `VLLM_HCU_USE_CUSTOM_OPS` 与单算子禁用设置。
+   所有模型的默认图组均由 Core 解析模式，Python 仅追加 `--cudagraph-metrics` 采集统计，Rust 另接 Worker 观测。普通 MTP 沿用主干配置，保留用户显式覆盖。对照 `FULL_AND_PIECEWISE` 时，核对同一请求窗口内的 FULL、PIECEWISE 和 NONE 次数，单列后端降级。新增模型清单须通过 `test_graph_observation_preserves_core_defaults_across_model_manifests`，硬件验收另跑 G5。
 3. 每个主要模型族先走默认图模式，再用相同权重、输入、预算、并行度做 eager 对照。Adapter 仓库运行 `python -m tools.vllm_model_suite --compare-graphs --manifest tests/manifests/vllm_frontends_v036.json --model-root /llm-models-2 --out results/graphs`。默认进程仅加官方 `--cudagraph-metrics` 采集证据。短预填充、解码、变更输入和长请求都要测。核对捕获完成、实际运行模式、FULL/PIECEWISE 调度计数和输出。降级、仅完成捕获、超时或缺少指标均须单列，不得计为双模式通过。统计反映调度次数，不能当作底层 HIP 图 launch 次数。
 4. MR 分开列出实际运行命令、硬件、两仓提交、对应结果与限制。HumanEval 32 题保留题号级记录，分数变化必须回查。算子图重放、模型图调度、端到端精度是三种独立证据。
 5. `--max-model-len -1` 和 `auto` 由官方做容量适配。普通启动可省略长度。专项验证分别覆盖完整上下文可容纳、受限 KV 池缩短、可扩展 KV 预热后二次计算。核对引擎决策、`/v1/models` 的最终正整数和长请求。用 Adapter 的 `python -m tools.vllm_model_suite --manifest tests/manifests/vllm_autofit_v036.json --model-root /models --out results/autofit`，只在缩短用例中单独施加 2 GiB KV 上限。

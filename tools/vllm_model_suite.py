@@ -437,9 +437,9 @@ def _vllm_c_priorities(line, operators):
 
 
 def _mtp_attention_evidence(log, expected):
-    """Match the language tower and MTP self-attention in one worker's layer tables."""
+    """Match both layer tables in one process. TP1 may run inside EngineCore."""
     table = re.compile(
-        r"^\((Worker\S* pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"^\(((?:Worker\S*|EngineCore) pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
         r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
     )
     layer = re.compile(r"(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\.attn")
