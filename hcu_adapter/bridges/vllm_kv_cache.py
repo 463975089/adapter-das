@@ -54,6 +54,8 @@ def configure_extensible_allocator(worker):
     expandable pool under this cap strands the free blocks from graph capture.
     On gfx936 the transition also breaks batched HIP radix sort during sampling.
     Use Core's explicit-setting guard in the worker, preserving user choices.
+    This protects allocations made by stock operators too. Only optional
+    tuning (configure_vmm_budget) follows the custom operator switch.
     """
     if not getattr(worker.cache_config, "enable_extensible_kv_cache", False):
         return
@@ -62,10 +64,6 @@ def configure_extensible_allocator(worker):
     import torch
     from vllm.device_allocator import alloc_conf
 
-    from hcu_adapter.infra import hcu_env
-
-    if not hcu_env.vllm_custom_ops_allowed():
-        return
     props = torch.cuda.get_device_properties(worker.device)
     if getattr(props, "gcnArchName", "").split(":")[0] not in {"gfx936", "gfx938"}:
         return

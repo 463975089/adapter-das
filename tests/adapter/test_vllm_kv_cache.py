@@ -71,32 +71,39 @@ assert r.localize_kv_cache_config(None, cache) is cache
                    capture_output=True, text=True, timeout=30)
 
 
-@pytest.mark.parametrize("arch,explicit,live,enabled,master,should_set", [
-    ("gfx938", "", False, True, "1", True),
-    ("gfx938", "expandable_segments:True", False, True, "1", False),
-    ("gfx938", "expandable_segments:False", False, True, "1", False),
-    ("gfx936", "", False, True, "1", True),
-    ("gfx936", "expandable_segments:True", False, True, "1", False),
-    ("gfx936", "", False, False, "1", False),
-    ("gfx928", "", False, True, "1", False),
-    ("gfx938", "", True, True, "1", False),
-    ("gfx938", "", None, True, "1", False),
-    ("gfx938", "", False, False, "1", False),
-    ("gfx938", "", False, True, "0", False),
-    ("gfx936", "", False, True, "0", False),
+@pytest.mark.parametrize("master", ["0", "1"])
+@pytest.mark.parametrize("arch,conf,live,enabled,should_set", [
+    ("gfx938", "", False, True, True),
+    ("gfx936", "", False, True, True),
+    ("gfx938", "max_split_size_mb:256", False, True, True),
+    ("gfx936", "max_split_size_mb:256", False, True, True),
+    ("gfx938", "expandable_segments:True", False, True, False),
+    ("gfx938", "expandable_segments:False", False, True, False),
+    ("gfx936", "expandable_segments:True", False, True, False),
+    ("gfx936", "", False, False, False),
+    ("gfx928", "", False, True, False),
+    ("gfx92a", "", False, True, False),
+    ("gfx946", "", False, True, False),
+    ("gfx938", "", True, True, False),
+    ("gfx938", "", None, True, False),
+    ("gfx938", "", False, False, False),
 ])
-def test_extensible_allocator_guard(monkeypatch, arch, explicit, live, enabled, master, should_set):
+def test_extensible_allocator_guard(monkeypatch, arch, conf, live, enabled, master, should_set):
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     keys = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
     for key in keys:
         monkeypatch.delenv(key, raising=False)
-    original = explicit or "max_split_size_mb:256"
-    monkeypatch.setenv(keys[-1], original)
+    if conf:
+        monkeypatch.setenv(keys[-1], conf)
+    else:
+        # Track the fallback key for teardown even when it started absent.
+        monkeypatch.setenv(keys[0], "")
+        monkeypatch.delenv(keys[0])
     allocator = SimpleNamespace(
         ALLOC_CONF_ENV_VARS=keys, EXPANDABLE_SEGMENTS="expandable_segments",
-        alloc_conf_from_env=lambda: os.environ[keys[-1]],
+        alloc_conf_from_env=lambda: next((os.environ[k] for k in keys if os.environ.get(k)), ""),
         expandable_segments_enabled=lambda: live,
-        with_conf_flag=lambda cfg, key, enabled: f"{cfg},{key}:{enabled}",
+        with_conf_flag=lambda cfg, key, enabled: f"{cfg},{key}:{enabled}".lstrip(","),
     )
     monkeypatch.setitem(sys.modules, "vllm.device_allocator", SimpleNamespace(alloc_conf=allocator))
     props = SimpleNamespace(gcnArchName=arch + ":sramecc+")
@@ -106,8 +113,10 @@ def test_extensible_allocator_guard(monkeypatch, arch, explicit, live, enabled, 
         cache_config=SimpleNamespace(enable_extensible_kv_cache=enabled), device=0)
     registry.configure_extensible_allocator(worker)
     registry.configure_extensible_allocator(worker)
-    assert os.environ[keys[-1]] == original + (",expandable_segments:False" if should_set else "")
-    assert all(key not in os.environ for key in keys[:-1])
+    target = keys[-1] if conf else keys[0]
+    expected = ",".join(filter(None, [conf, "expandable_segments:False" if should_set else ""]))
+    assert os.environ.get(target, "") == expected
+    assert all(key not in os.environ for key in keys if key != target)
 
 
 @pytest.mark.parametrize("arch,enabled,master,util,size,free,requested,apply", [
