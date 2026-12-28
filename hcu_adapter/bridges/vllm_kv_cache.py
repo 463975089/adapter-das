@@ -86,14 +86,20 @@ def _needs_vmm_headroom(worker, driver):
         return True
     if driver != "6.4.2-V2.1.0":
         return False
-    # At TP1 a full linear-attention prefill can require more temporary
-    # storage than the graph warmup measured. Preserve Core sizing for
-    # sharded prefill and models without these layers.
+    # Full linear-attention prefill can outgrow the graph warmup peak.
+    # At TP2 with EP, VMM also competes with communicator allocations
+    # and the paged selector's temporary buffers on each rank.
     parallel = getattr(worker, "parallel_config", None)
     text = getattr(getattr(worker, "model_config", None), "hf_text_config", None)
     layers = getattr(text, "layer_types", None)
-    return (getattr(parallel, "tensor_parallel_size", None) == 1
-            and isinstance(layers, (list, tuple)) and "linear_attention" in layers)
+    if not isinstance(layers, (list, tuple)) or "linear_attention" not in layers:
+        return False
+    tp = getattr(parallel, "tensor_parallel_size", None)
+    if tp == 2 and getattr(parallel, "enable_expert_parallel", False):
+        from hcu_adapter.infra import hcu_env
+
+        return hcu_env.vllm_custom_ops_allowed()
+    return tp == 1
 
 
 def configure_vmm_budget(worker):
