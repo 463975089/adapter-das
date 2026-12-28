@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the vLLM source and packaging guards without a network or HCU."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,46 +17,73 @@ from third_party.vllm import build
 class ThirdPartyVllmTests(unittest.TestCase):
     def test_line_card_and_companion_match(self):
         target = json.loads((build.ROOT / "ci/line_card.json").read_text())["targets"]["vllm"]
-        self.assertEqual(target["upstream_sha"], build.HCU_BASE)
-        self.assertEqual(target["upstream_ref"], "v" + target["version"])
-        self.assertRegex(build.HCU_COMMIT, r"^[a-f0-9]{40}$")
+        lock = json.loads(build.LOCK.read_text())
+        self.assertRegex(lock["patched_tree"], r"^[a-f0-9]{40}$")
+        self.assertTrue(build.checked_patch(target, lock, build.PATCH))
+
+    def test_invalid_inputs_stop_before_fetch(self):
+        target = json.loads((build.ROOT / "ci/line_card.json").read_text())["targets"]["vllm"]
+        with TemporaryDirectory() as tmp, patch.object(subprocess, "Popen", side_effect=AssertionError):
+            root = Path(tmp)
+            for key in ("upstream_sha", "upstream_ref"):
+                with self.assertRaisesRegex(ValueError, "baseline"):
+                    build.prepare(root, {**target, key: "changed"})
+            bad = root / "bad.patch"
+            with self.assertRaises(FileNotFoundError):
+                build.prepare(root, target, patch_path=bad)
+            bad.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                build.prepare(root, target, patch_path=bad)
 
     def test_mirror_uses_pins_and_leaves_worktree_untouched(self):
         with TemporaryDirectory() as tmp:
             mirror = Path(tmp) / "local mirror"
             mirror.mkdir()
 
+            git_env = build._environment(build._BASE_KEYS)
+
             def git(*args, cwd=mirror):
                 return subprocess.check_output(
                     ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
-                     "-c", "commit.gpgsign=false", *args], cwd=cwd, text=True,
+                     "-c", "commit.gpgsign=false", *args], cwd=cwd, text=True, env=git_env,
                 ).strip()
 
             git("init", "-q")
+            git("config", "core.autocrlf", "false")
             src = mirror / "lib.py"
             src.write_text("upstream\n")
             git("add", "lib.py")
             git("commit", "-qm", "base")
             base = git("rev-parse", "HEAD")
             src.write_text("HCU\n")
-            git("commit", "-qam", "port")
-            port = git("rev-parse", "HEAD")
+            git("add", "lib.py")
+            delta = Path(tmp) / "delta.patch"
+            delta.write_bytes(subprocess.check_output(["git", "diff", "--cached"], cwd=mirror, env=git_env))
+            tree = git("write-tree")
+            lock = Path(tmp) / "lock.json"
+            pins = dict(upstream_sha=base, patched_tree=tree,
+                        patch_sha256=hashlib.sha256(delta.read_bytes()).hexdigest())
+            lock.write_text(json.dumps(pins))
             src.write_text("unrelated local change\n")
             target = dict(upstream_sha=base, upstream_ref="v0.36.0", version="0.36.0")
             checkout = Path(tmp) / "checkout"
             checkout.mkdir()
             with patch.dict(os.environ, {"CI_UNRELATED_VALUE": "sentinel"}), \
                     patch.object(subprocess, "Popen", wraps=subprocess.Popen) as processes:
-                build.prepare(checkout, target, mirror, base=base, commit=port)
-            self.assertTrue(processes.called)
+                build.prepare(checkout, target, mirror, lock_path=lock, patch_path=delta)
+            fetches = [c.args[0] for c in processes.call_args_list if c.args[0][:2] == ["git", "fetch"]]
+            self.assertEqual([cmd[-2:] for cmd in fetches], [[mirror, base]])
             for call in processes.call_args_list:
                 self.assertNotIn("CI_UNRELATED_VALUE", call.kwargs["env"])
             self.assertEqual(git("rev-parse", "HEAD", cwd=checkout), base)
-            self.assertEqual(git("write-tree", cwd=checkout), git("rev-parse", "HEAD^{tree}"))
+            self.assertEqual(git("write-tree", cwd=checkout), tree)
             self.assertEqual((checkout / "lib.py").read_text(), "HCU\n")
             self.assertEqual(src.read_text(), "unrelated local change\n")
-            with self.assertRaisesRegex(ValueError, "baseline"):
-                build.prepare(checkout, target, mirror, base=port, commit=port)
+            other = Path(tmp) / "other"
+            other.mkdir()
+            lock.write_text(json.dumps({**pins, "patched_tree": "0" * 40}))
+            with self.assertRaisesRegex(ValueError, "patched tree"):
+                build.prepare(other, target, mirror, lock_path=lock, patch_path=delta)
 
     def test_build_variables_are_scoped_to_vllm(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {

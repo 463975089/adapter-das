@@ -9,7 +9,8 @@
 Adapter 与 `sgl-kernel` 使用各自配套的构建版本。SGLang 的版本独立维护。
 
 需要从源码构建海光 HCU 版 vLLM 时，按[五架构和 Rust 联编步骤](third_party/vllm/README.md)
-准备环境。执行 `bash packaging/build.sh --with-vllm` 会先生成并检查 vLLM wheel，
+准备环境。vLLM 使用官方源码和 Adapter 内置 HCU 补丁，无需访问其他 vLLM 仓库。
+执行 `bash packaging/build.sh --with-vllm` 会先生成并检查 vLLM wheel，
 再构建内核和 Adapter。默认构建仍只生成原来的两个包，Plugin 独立打包。
 
 在已准备好匹配的 DTK、PyTorch、Triton 和运行依赖的干净环境中，

@@ -53,32 +53,29 @@ export CARGO_BUILD_JOBS=8
 
 ## 3. 选择一种源码获取方式
 
-**联网构建** 需要有 GitHub 和 OpenDAS 的读权限。私有仓库请预先配置 Git 凭据助手。
-联编子进程只接收明确列出的变量。Git 取源、Cargo 和编译工具均不继承
-任意 CI 变量或临时 Git 请求头。使用独立构建账户和无凭据的依赖缓存，
-避免在构建节点配置发布权限。仅支持环境变量认证时，先在独立取源步骤准备下方镜像。
-AI LLVM 需要 `lib/clang/<版本>/include` 下唯一一份 HIP 运行时包装头文件。
-脚本在临时目录拉取上游 tag，按 [line card](../../ci/line_card.json) 校验提交，
-再取 [OpenDAS](https://developer.sourcefind.cn/codes/OpenDAS/vllm/-/tree/v0.36.0)
-固定提交。仅在临时目录应用二进制差异并比较完整 Git tree。校验失败时停止。
+**联网构建** 只从 [vllm-project/vllm](https://github.com/vllm-project/vllm)
+拉取官方 tag。构建不需要访问 OpenDAS 或配置其凭据。脚本在临时目录校验
+[line card](../../ci/line_card.json) 的提交，应用随 Adapter 发布的
+[hcu.patch](hcu.patch)，按 [hcu.lock.json](hcu.lock.json) 校验补丁 SHA-256
+和完整 Git tree。任何一项不匹配都会在启动 Cargo 和 CMake 前停止。
+使用无发布凭据的独立构建环境，AI LLVM 目录需有唯一一份 HIP 运行时包装头文件。
 
 ```bash
 bash packaging/build.sh --with-vllm
 ```
 
-**本地镜像构建** 可以在有网络的机器上先准备一个 Git 仓库。已有包含两个提交的本地仓库可跳过以下三行。
+**本地镜像构建** 已有包含官方提交的本地 Git 仓库时，跳过下面两行。
 
 ```bash
 git init ../vllm-mirror
 git -C ../vllm-mirror fetch --depth=1 https://github.com/vllm-project/vllm.git refs/tags/v0.36.0:refs/tags/v0.36.0
-git -C ../vllm-mirror fetch --depth=1 https://developer.sourcefind.cn/codes/OpenDAS/vllm.git 81aafaab7aba123375a6f265da6d44631377726d:refs/heads/hcu-036
 ```
 
-将整个镜像目录连同隐藏的 `.git` 复制到编译节点，确认两个提交都能读取。只使用镜像中的提交对象，不读取其未提交改动。
+将整个镜像目录连同隐藏的 `.git` 复制到编译节点，确认官方提交可读。只使用镜像中的提交对象，不读取其未提交改动。
 
 ```bash
 git -C ../vllm-mirror cat-file -t 770a0d5eab903ce8c34f7fd24334cb190dabae94
-git -C ../vllm-mirror cat-file -t 81aafaab7aba123375a6f265da6d44631377726d
+python third_party/vllm/build.py --check-source --mirror "$PWD/../vllm-mirror"
 bash packaging/build.sh --with-vllm --vllm-mirror="$PWD/../vllm-mirror"
 ```
 
@@ -161,10 +158,27 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: applicatio
 `python -m pip show tblib >/dev/null || python -m pip install --no-deps tblib`。
 正常服务不需要额外安装该测试依赖。
 
-变更基线时先审查 OpenDAS 与官方 tag 的差异，再更新 line card 和
-[build.py](build.py) 的两个提交。CPU 测试在 Adapter 根目录运行，不需要远端访问。
-设备验收单独记录架构、Python 和 Rust 版本、扩展数值、模型请求结果。
+补丁的初始来源为 OpenDAS 提交 `81aafaab7aba123375a6f265da6d44631377726d`
+中的七个构建和运行文件。旧版安装文档和独立测试脚本不进入 vLLM 源码。
+只保留 DTK 编译、原生扩展、依赖声明和 HIP 运行库发现相关改动。
+
+升级时先对照官方实现删除已被上游覆盖的差异。在干净的官方 tag 上审查剩余
+改动，用 `git add` 暂存目标文件，在 vLLM 工作目录执行以下命令。
+确认新增文件也已暂存。将输出的补丁摘要、源码树和官方提交写入
+`hcu.lock.json`，同步更新 line card。切勿在验证失败后自动刷新锁文件。
+
+```bash
+git diff --cached --check
+git -c diff.suppressBlankEmpty=true diff --cached --binary --full-index --no-ext-diff --no-textconv > ../adapter-das/third_party/vllm/hcu.patch
+sha256sum ../adapter-das/third_party/vllm/hcu.patch
+git write-tree
+git rev-parse HEAD
+```
+
+返回 Adapter 根目录。第一步只跑离线 CPU 单测，第二步从官方拉取并验证实际
+源码，无需安装 DTK、Torch 或 Rust。设备测试单独记录架构、Rust 版本、扩展数值及服务请求。
 
 ```bash
 python -m pytest -q tests/adapter/test_ci_vllm_third_party.py tests/adapter/test_ci_vllm_wheel_targets.py
+python third_party/vllm/build.py --check-source
 ```

@@ -2,3 +2,4 @@
 # Windows checkouts and git archive with core.autocrlf=true.
 *.sh text eol=lf
 sgl_kernel/version.py text eol=lf
+third_party/vllm/*.patch text eol=lf

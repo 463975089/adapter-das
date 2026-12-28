@@ -9,7 +9,7 @@
 # time/commit suffix but keeps the platform label.
 # Compile targets = every arch listed in AMDGPU_TARGETS ("gfx936;gfx938").
 # --with-vllm builds the pinned HCU vLLM and Rust frontend first.
-# --vllm-mirror=/absolute/path uses a local Git repo containing both revisions.
+# --vllm-mirror=/absolute/path uses a local Git repo with the official commit.
 set -euo pipefail
 
 USE_STAMP=1
@@ -65,9 +65,14 @@ if ! command -v hipcc >/dev/null 2>&1; then
 fi
 for mod in setuptools.build_meta wheel ninja; do
     if ! "$PY" -c "import $mod" >/dev/null 2>&1; then
-        echo "== installing build deps (setuptools/wheel/ninja) =="
-        "$PY" -m pip install "setuptools>=64" wheel ninja
-        break
+        dep="${mod%%.*}"
+        if "$PY" -m pip show "$dep" >/dev/null 2>&1; then
+            echo "build.sh: installed $dep cannot import $mod; check the image" >&2
+            exit 1
+        fi
+        [[ "$dep" != setuptools ]] || dep="setuptools>=64"
+        "$PY" -m pip install --no-deps "$dep"
+        "$PY" -c "import $mod"
     fi
 done
 if [ -z "${AMDGPU_TARGETS:-}" ] && \

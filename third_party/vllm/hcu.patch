@@ -1,0 +1,266 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d887addec840bdf535352a7b3730bdee53389ab7..457c28dbcdd8a1af27c59c31a56151eb89c8446e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -114,6 +114,29 @@ endif()
+ #
+ find_package(Torch REQUIRED)
+
++# Hygon PyTorch ships its own HIP intrinsics and stable ABI headers.
++set(VLLM_BUILD_DTK OFF)
++if(VLLM_TARGET_DEVICE STREQUAL "rocm" AND
++   EXISTS "${TORCH_INSTALL_PREFIX}/include/ATen/dtk_macros.h")
++  set(VLLM_BUILD_DTK ON)
++  set(TORCH_SUPPORTED_VERSION_ROCM "2.13.0")
++  # Some DTK MIOpen exports hard-code a missing librt.so on glibc >= 2.34.
++  if(TARGET MIOpen AND NOT EXISTS "/usr/lib/x86_64-linux-gnu/librt.so")
++    get_target_property(DTK_MIOPEN_LIBS MIOpen INTERFACE_LINK_LIBRARIES)
++    if("/usr/lib/x86_64-linux-gnu/librt.so" IN_LIST DTK_MIOPEN_LIBS)
++      list(REMOVE_ITEM DTK_MIOPEN_LIBS "/usr/lib/x86_64-linux-gnu/librt.so")
++      set_property(TARGET MIOpen PROPERTY INTERFACE_LINK_LIBRARIES "${DTK_MIOPEN_LIBS};rt")
++    endif()
++  endif()
++  set(HIP_SUPPORTED_ARCHS "gfx928;gfx92a;gfx936;gfx938;gfx946")
++  add_compile_definitions(DCU_ASM)
++  get_target_property(DTK_HIP_OPTIONS torch_hip INTERFACE_COMPILE_OPTIONS)
++  if(DTK_HIP_OPTIONS)
++    list(REMOVE_ITEM DTK_HIP_OPTIONS "-std=c++17")
++    set_property(TARGET torch_hip PROPERTY INTERFACE_COMPILE_OPTIONS "${DTK_HIP_OPTIONS}")
++  endif()
++endif()
++
+ # Supported NVIDIA architectures.
+ # This check must happen after find_package(Torch) because that's when CMAKE_CUDA_COMPILER_VERSION gets defined
+ if(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+@@ -257,6 +280,12 @@ endif()
+ # The final set of arches is stored in `VLLM_GPU_FLAGS`.
+ #
+ get_torch_gpu_compiler_flags(VLLM_GPU_FLAGS ${VLLM_GPU_LANG})
++if(VLLM_BUILD_DTK)
++  list(APPEND VLLM_GPU_FLAGS "--gpu-max-threads-per-block=1024")
++  if("gfx946" IN_LIST VLLM_GPU_ARCHES)
++    list(APPEND VLLM_GPU_FLAGS "-include" "${CMAKE_CURRENT_SOURCE_DIR}/csrc/rocm/dtk_rocprim.h")
++  endif()
++endif()
+
+ #
+ # Set nvcc parallelism.
+@@ -415,7 +444,15 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
+     endif()
+   endforeach()
+
+-  if(VLLM_OCTAVE_KV OR VLLM_OCTAVE_RDNA4_ARCHES)
++  if(VLLM_BUILD_DTK)
++    define_extension_target(
++      _C
++      DESTINATION vllm
++      LANGUAGE CXX
++      SOURCES "csrc/rocm/dtk_bindings.cpp"
++      USE_SABI 3.5
++      WITH_SOABI)
++  elseif(VLLM_OCTAVE_KV OR VLLM_OCTAVE_RDNA4_ARCHES)
+     message(STATUS "Enabling C extension.")
+     define_extension_target(
+       _C
+@@ -470,7 +507,9 @@ endif() # _C HIP endif
+ # TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
+ # object libraries linked into them (currently 2.11). Objects linked into one
+ # library must be built against the same version.
+-set(VLLM_TORCH_TARGET_VERSION "0x020B000000000000ULL")
++if(NOT VLLM_BUILD_DTK)
++  set(VLLM_TORCH_TARGET_DEFINE TORCH_TARGET_VERSION=0x020B000000000000ULL)
++endif()
+
+ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+   #
+@@ -1110,7 +1149,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+   # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
+   # which is currently set to 2.11.
+   target_compile_definitions(_C_stable_libtorch PRIVATE
+-    TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_STABLE_EXT_DEFINES})
++    ${VLLM_TORCH_TARGET_DEFINE} ${VLLM_STABLE_EXT_DEFINES})
+
+   # Needed to use cuda/hip APIs from C-shim
+   if(VLLM_GPU_LANG STREQUAL "CUDA")
+@@ -1295,7 +1334,7 @@ define_extension_target(
+ # _moe_C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
+ # which is currently set to 2.11.
+ target_compile_definitions(_moe_C_stable_libtorch PRIVATE
+-  TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_MOE_EXT_DEFINES})
++  ${VLLM_TORCH_TARGET_DEFINE} ${VLLM_MOE_EXT_DEFINES})
+
+ # Needed to use cuda/hip APIs from C-shim
+ if(VLLM_GPU_LANG STREQUAL "CUDA")
+@@ -1424,7 +1463,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
+     # The skinny GEMMs only use the stable ABI and are linked into
+     # _C_stable_libtorch, so they build against its TORCH_TARGET_VERSION.
+     target_compile_definitions(_rocm_C_skinny PRIVATE
+-      TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} USE_ROCM)
++      ${VLLM_TORCH_TARGET_DEFINE} USE_ROCM)
+     target_link_libraries(_rocm_C_skinny PRIVATE torch)
+     target_link_libraries(_C_stable_libtorch PRIVATE _rocm_C_skinny)
+   else()
+@@ -1500,7 +1539,8 @@ if (VLLM_GPU_LANG STREQUAL "HIP")
+ endif()
+
+ # For CUDA and HIP builds also build the triton_kernels external package.
+-if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
++if(VLLM_GPU_LANG STREQUAL "CUDA" OR
++   (VLLM_GPU_LANG STREQUAL "HIP" AND NOT VLLM_BUILD_DTK))
+     include(cmake/external_projects/triton_kernels.cmake)
+ endif()
+
+diff --git a/csrc/rocm/dtk_bindings.cpp b/csrc/rocm/dtk_bindings.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0b283c82daf31dcc180877e4399c2183897840b
+--- /dev/null
++++ b/csrc/rocm/dtk_bindings.cpp
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++#include <Python.h>
++
++// DTK callers import vllm._C directly to register torch.ops._C kernels.
++// Import the stable module once through Python, even if it was loaded first.
++PyMODINIT_FUNC PyInit__C() {
++  static PyModuleDef module = {PyModuleDef_HEAD_INIT, "_C", nullptr, -1,
++                               nullptr};
++  PyObject* ops = PyImport_ImportModule("vllm._C_stable_libtorch");
++  if (ops == nullptr) {
++    return nullptr;
++  }
++  Py_DECREF(ops);
++  return PyModule_Create(&module);
++}
+diff --git a/csrc/rocm/dtk_rocprim.h b/csrc/rocm/dtk_rocprim.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e96c758fe43d58de0c3bf59f952a03a71d25fee
+--- /dev/null
++++ b/csrc/rocm/dtk_rocprim.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++#pragma once
++
++// DTK 26.10 rocPRIM rejects unknown devices even when 128-bit atomics are
++// disabled. Select its gfx9 load/store definitions only for this header.
++// Keep the unknown target's 8-byte limit and the compiler's real target ID.
++#if defined(__gfx946__)
++  #include <rocprim/config.hpp>
++  #if defined(ROCPRIM_TARGET_UNKNOWN)
++    #define ROCPRIM_TARGET_GCN5 1
++    #include <rocprim/intrinsics/atomic.hpp>
++    #undef ROCPRIM_TARGET_GCN5
++  #endif
++#endif
+diff --git a/requirements/hygon.txt b/requirements/hygon.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4bad8c4cec73cee66cb498bb16217c022fb874ec
+--- /dev/null
++++ b/requirements/hygon.txt
+@@ -0,0 +1,13 @@
++# DTK provides HIP builds of PyTorch and Triton.
++-r common.txt
++torch==2.13.0
++triton==3.7.0
++grpcio==1.78.0
++grpcio-reflection==1.78.0
++numba==0.65.0
++datasets
++peft
++tensorizer==2.10.1
++runai-model-streamer[s3,gcs,azure]==0.15.7
++conch-triton-kernels==1.2.1
++timm>=1.0.17
+diff --git a/setup.py b/setup.py
+index 4d7a1fe95d0856c3372e6d7d29fb74b91d7dbb6a..b2092a214e26c84a29bb896eb8187701244bfcd2 100644
+--- a/setup.py
++++ b/setup.py
+@@ -422,7 +422,7 @@ class cmake_build_ext(build_ext):
+             os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+             self.copy_file(file, dst_file)
+
+-        if _is_cuda() or _is_hip():
++        if (_is_cuda() or _is_hip()) and not _is_dtk():
+             # copy vllm/third_party/triton_kernels/**/*.py from self.build_lib
+             # to current directory so that they can be included in the editable
+             # build
+@@ -1285,6 +1285,11 @@ def _is_hip() -> bool:
+     ) and torch.version.hip is not None
+
+
++def _is_dtk() -> bool:
++    marker = Path(torch.__file__).resolve().parent / "include/ATen/dtk_macros.h"
++    return _is_hip() and marker.is_file()
++
++
+ def _is_tpu() -> bool:
+     return VLLM_TARGET_DEVICE == "tpu"
+
+@@ -1517,7 +1522,7 @@ def get_requirements() -> list[str]:
+             modified_requirements.append(req)
+         requirements = modified_requirements
+     elif _is_hip():
+-        requirements = _read_requirements("rocm.txt")
++        requirements = _read_requirements("hygon.txt" if _is_dtk() else "rocm.txt")
+         if "develop" in sys.argv[1:] and "--no-deps" not in sys.argv[1:]:
+             _check_requirements_preinstalled(requirements)
+         requirements += get_rocm_device_requirements()
+@@ -1563,6 +1568,8 @@ ext_modules = []
+
+ if _is_cuda() or _is_hip():
+     ext_modules.append(CMakeExtension(name="vllm.cumem_allocator"))
++
++if (_is_cuda() or _is_hip()) and not _is_dtk():
+     # Optional since this doesn't get built (produce an .so file). This is just
+     # copying the relevant .py files from the source repository.
+     ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
+@@ -1634,8 +1641,8 @@ if _is_cpu():
+
+ if _build_custom_ops():
+     if _is_hip():
+-        # Only built when an Octave KV cache arch is targeted.
+-        ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
++        # DTK always builds _C. Other HIP builds only need it for Octave KV.
++        ext_modules.append(CMakeExtension(name="vllm._C", optional=not _is_dtk()))
+     if _is_cuda() or _is_hip():
+         ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
+         ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
+diff --git a/vllm/_aiter_ops.py b/vllm/_aiter_ops.py
+index 59928112a03f6a0771dfc2c2321a477f9ec4c666..a48b924b06328946ce3281dea06deda5a492aa97 100644
+--- a/vllm/_aiter_ops.py
++++ b/vllm/_aiter_ops.py
+@@ -157,7 +157,9 @@ def _find_torch_hip_runtime_path() -> str | None:
+         return None
+
+     runtime_path = os.fsdecode(info.dli_fname)
+-    if "libamdhip64.so" not in os.path.basename(runtime_path):
++    if not os.path.basename(runtime_path).startswith(
++        ("libamdhip64.so", "libgalaxyhip.so")
++    ):
+         return None
+     return runtime_path
+
+diff --git a/vllm/distributed/device_communicators/cuda_wrapper.py b/vllm/distributed/device_communicators/cuda_wrapper.py
+index a87795b4c141d4870ed4d7214c1ad8ab884f5c28..88ee32e231002085f0681fc77a6950e188043751 100644
+--- a/vllm/distributed/device_communicators/cuda_wrapper.py
++++ b/vllm/distributed/device_communicators/cuda_wrapper.py
+@@ -127,12 +127,13 @@ class CudaRTLibrary:
+
+     def __init__(self, so_file: str | None = None):
+         if so_file is None:
+-            so_file = (
+-                find_loaded_library(
+-                    "libamdhip64" if current_platform.is_rocm() else "libcudart"
++            if current_platform.is_rocm():
++                so_file = find_loaded_library("libamdhip64") or find_loaded_library(
++                    "libgalaxyhip"
+                 )
+-                or envs.VLLM_CUDART_SO_PATH  # fallback to env var
+-            )
++            else:
++                so_file = find_loaded_library("libcudart")
++            so_file = so_file or envs.VLLM_CUDART_SO_PATH
+             assert so_file is not None, (
+                 "libcudart is not loaded in the current process, "
+                 "try setting VLLM_CUDART_SO_PATH"

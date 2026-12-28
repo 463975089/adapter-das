@@ -14,7 +14,9 @@ fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目�
 `vllm serve --help` 和随包 Rust 运行程序，单独导入 Python 模块不足以验收。
 
 联编按 [third_party/vllm](../../third_party/vllm/README.md) 操作。升级时同步审查
-上游 tag、line card 的提交和 OpenDAS 差异，确认补丁后的 Git tree 完全一致。
+上游 tag、line card 和本仓库的 hcu.patch。只取官方源码，不依赖第二个仓库。
+优先删除上游已覆盖的差异。审查后更新 hcu.lock.json，禁止自动刷新预期值。
+先运行 python third_party/vllm/build.py --check-source 校验实际补丁与完整 Git tree。
 在干净目录分别检查默认双包构建和 `--with-vllm`。用本地镜像覆盖离线取源，
 另测真实远端取源。CI 先跑 `tests/adapter/test_ci_vllm_third_party.py`，
 再检查目标架构和随包 Rust 版本。在隔离环境核实导入路径、设备上的

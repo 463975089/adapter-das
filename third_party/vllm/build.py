@@ -2,6 +2,7 @@
 """Build a pinned HCU vLLM wheel without modifying either source repository."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,9 +14,8 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "https://github.com/vllm-project/vllm.git"
-OPENDAS = "https://developer.sourcefind.cn/codes/OpenDAS/vllm.git"
-HCU_COMMIT = "81aafaab7aba123375a6f265da6d44631377726d"
-HCU_BASE = "770a0d5eab903ce8c34f7fd24334cb190dabae94"
+PATCH = Path(__file__).with_name("hcu.patch")
+LOCK = Path(__file__).with_name("hcu.lock.json")
 
 # Git authentication belongs to source acquisition only. Build tools and
 # wheel executables must not inherit arbitrary variables from a CI runner.
@@ -38,35 +38,39 @@ def _environment(keys):
     return {key: value for key in keys if (value := os.getenv(key)) is not None}
 
 
-def prepare(src, target, mirror=None, *, base=HCU_BASE, commit=HCU_COMMIT):
-    """Apply the exact OpenDAS delta to a fresh official checkout."""
-    if target["upstream_sha"] != base or target["upstream_ref"] != "v" + target["version"]:
-        raise ValueError("review the OpenDAS delta for the new ci/line_card.json baseline")
+def checked_patch(target, lock, path):
+    if (target["upstream_sha"] != lock["upstream_sha"]
+            or target["upstream_ref"] != "v" + target["version"]):
+        raise ValueError("review the HCU patch for the new ci/line_card.json baseline")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != lock["patch_sha256"]:
+        raise ValueError("HCU patch checksum differs from hcu.lock.json")
+    return data
 
+
+def prepare(src, target, mirror=None, *, lock_path=LOCK, patch_path=PATCH):
+    """Fetch only upstream. Check the exact bytes applied and the complete tree."""
+    lock = json.loads(lock_path.read_text())
+    patch = checked_patch(target, lock, patch_path)
+    base = target["upstream_sha"]
     git_env = _environment(_BASE_KEYS + ("GIT_TERMINAL_PROMPT",))
 
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=src, env=git_env).decode().strip()
 
     git("init", "-q")
+    git("config", "core.autocrlf", "false")
     git("fetch", "-q", "--no-tags", "--depth=1", mirror or UPSTREAM,
         base if mirror else "refs/tags/" + target["upstream_ref"])
     if git("rev-parse", "FETCH_HEAD^{commit}") != base:
         raise ValueError("upstream tag differs from the line card")
     git("checkout", "-q", "--detach", base)
-    git("fetch", "-q", "--no-tags", "--depth=1", mirror or OPENDAS, commit)
-    if git("rev-parse", "FETCH_HEAD^{commit}") != commit:
-        raise ValueError("unexpected OpenDAS revision")
-    patch = subprocess.check_output(
-        ["git", "diff", "--binary", "--no-ext-diff", "--no-textconv", base, commit],
-        cwd=src, env=git_env,
-    )
     subprocess.run(["git", "apply", "--index", "-"], input=patch, cwd=src,
                    env=git_env, check=True)
     tree = git("write-tree")
-    if tree != git("rev-parse", commit + "^{tree}"):
-        raise ValueError("patched tree differs from OpenDAS")
-    print(f"Verified upstream {base}, OpenDAS {commit}, tree {tree}", flush=True)
+    if tree != lock["patched_tree"]:
+        raise ValueError(f"unexpected patched tree {tree}, review hcu.lock.json")
+    print(f"Verified upstream {base}, HCU tree {tree}", flush=True)
 
 
 def build_environment(version):
@@ -114,16 +118,23 @@ def verify(wheel, version, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mirror", type=Path, help="local Git repository with both pinned commits")
+    parser.add_argument("--mirror", type=Path, help="local Git repository with the official commit")
+    parser.add_argument("--check-source", action="store_true",
+                        help="verify the patched source without DTK, Rust or compilation")
     args = parser.parse_args()
+    mirror = args.mirror.resolve(strict=True) if args.mirror else None
     target = json.loads((ROOT / "ci/line_card.json").read_text())["targets"]["vllm"]
+    if args.check_source:
+        with TemporaryDirectory(prefix="vllm-check-") as folder:
+            prepare(Path(folder), target, mirror)
+        return
     version = target["version"] + "+" + os.environ["DAS_PLATFORM_TAG"]
     env = build_environment(version)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="vllm-", dir=dist) as folder:
         src = Path(folder)
-        prepare(src, target, args.mirror.resolve(strict=True) if args.mirror else None)
+        prepare(src, target, mirror)
         for cmd in (["cargo", "fetch", "--locked", "--manifest-path", "rust/Cargo.toml"],
                     [sys.executable, "tools/build_rust.py", "--release"],
                     [sys.executable, "setup.py", "bdist_wheel"]):
