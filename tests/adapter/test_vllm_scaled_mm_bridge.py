@@ -478,6 +478,33 @@ def test_v036_zero_points_follow_tuning_parameters():
     assert bridge.requires_native_scaled_mm(params, (), dict(azp_adj=torch.tensor(0)))
 
 
+@pytest.mark.parametrize("invariant,master,initial,loaded,expected", [
+    (False, "1", None, False, None),
+    (False, "1", "1", False, "1"),
+    (True, "1", None, False, "1"),
+    (True, "1", "0", False, "0"),
+    (True, "0", None, False, None),
+    (True, "1", None, True, None),
+])
+def test_fa_import_policy(startup, monkeypatch, invariant, master, initial, loaded, expected):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    envs = SimpleNamespace(VLLM_BATCH_INVARIANT=invariant)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    interface = "flash_attn.flash_attn_interface"
+    monkeypatch.delitem(sys.modules, interface, raising=False)
+    if loaded:
+        monkeypatch.setitem(sys.modules, interface, SimpleNamespace(FA_BATCH_INVARIANCE_ENABLE=False))
+    name = "FA_BATCH_INVARIANCE_ENABLE"
+    environment = {} if initial is None else {name: initial}
+    monkeypatch.setattr(bi, "os", SimpleNamespace(environ=environment))
+    bi.prepare_flash_attention()
+    bi.prepare_flash_attention()
+    assert environment.get(name) == expected
+
+
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, arch):
     import sys

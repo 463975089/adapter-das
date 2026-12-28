@@ -821,8 +821,9 @@ def hcu_runtime_plugin() -> None:
         _require_vllm_hip_runtime_abi()
         if Version(vllm_version).release[:2] == (0, 36):
             import sys
-            from . import vllm_gemm
+            from . import vllm_batch_invariant, vllm_gemm
 
+            vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:
                 from .vllm_preload import install_native_preload
@@ -852,7 +853,7 @@ def hcu_runtime_plugin() -> None:
 
         install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 36):
-            from . import vllm_batch_invariant, vllm_empty_linear
+            from . import vllm_empty_linear
 
             vllm_empty_linear.install()
             vllm_batch_invariant.install()

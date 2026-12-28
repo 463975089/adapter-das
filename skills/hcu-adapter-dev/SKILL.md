@@ -26,6 +26,10 @@ MoE 必须有专家权重，不得因缺少专家而删除格式声明或退回�
 按实际共享内存限额复测官方持久矩阵乘，分开记录 BF16、FP16、FP32、转置及连续权重、
 不同批量的公共前缀和改变输入后的图重放。保留官方调优结果和 K 归约顺序。
 独立内核数值测试不能替代整机启动、默认图和 G5。不可把此诊断开关加到日常服务命令。
+本地 FlashAttention 启动时读取 `FA_BATCH_INVARIANCE_ENABLE`，普通服务和性能基线保持未设置。
+仅在明确要求批次不变时，由 Adapter 在首次间接导入 FA 之前按官方
+`VLLM_BATCH_INVARIANT=1` 补齐该开关。尊重显式 0 和总控回退，禁止修改已加载模块。
+通过 Plugin 核验实际生效值，并在新进程中逐字节对照单请求、混合批次与换输入图重放。
 同版本 Plugin 可能有多次构建。对照 `g5.json` 中的 `plugin_python` 及交付包摘要，
 用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，

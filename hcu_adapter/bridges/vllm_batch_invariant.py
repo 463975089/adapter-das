@@ -3,9 +3,21 @@
 """Keep vLLM 0.36 batch-invariant GEMM inside the HCU shared memory budget."""
 
 from functools import wraps
+import os
+import sys
 
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra.kill_switch import op_disabled
+
+
+def prepare_flash_attention():
+    """DTK snapshots this flag on import, including indirect imports from MLA."""
+    from vllm import envs
+
+    if (getattr(envs, "VLLM_BATCH_INVARIANT", False)
+            and hcu_env.vllm_custom_ops_allowed()
+            and "flash_attn.flash_attn_interface" not in sys.modules):
+        os.environ.setdefault("FA_BATCH_INVARIANCE_ENABLE", "1")
 
 
 def install():
