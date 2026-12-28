@@ -75,8 +75,12 @@ class PrefixProbeTests(unittest.TestCase):
                                      extended_tokens=151, identical_token_ids=True, verdict="PASS"))
         for hits in ((64, 64, 0, 128), (0, 0, 0, 128), (0, 64, 64, 128), (0, 64, 0, 0)):
             self.assertEqual(run(hits)["verdict"], "FAIL")
-        for index in (1, 2, 3):
-            self.assertEqual(run(mismatch=index)["verdict"], "FAIL")
+        for index, identical in enumerate(("isolated_replay", "warm_replay", "warm_isolated"), 1):
+            result = run(mismatch=index)
+            self.assertEqual(result["verdict"], "FAIL")
+            expected = dict(warm_isolated=8, warm_replay=8, isolated_replay=8)
+            expected[identical] = None
+            self.assertEqual(result["first_mismatch_1based"], expected)
         for sizes in ((96, 96, 96, 96), (96, 150, 151, 151)):
             with self.assertRaisesRegex(ValueError, "continuation"):
                 run(hits=(0, 64, 0, 64), sizes=sizes)

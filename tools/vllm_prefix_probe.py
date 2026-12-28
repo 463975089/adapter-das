@@ -74,8 +74,17 @@ def measure(fetch, generate, *, extend=None):
         # A cached generation can also overlap the continuation. Report the
         # observed count rather than assuming a particular physical block size.
         ok = cold == isolated == 0 and warm > 0 and replay > 0 and stable
-        return dict(prompt_tokens=lengths[0], extended_tokens=lengths[1],
-                    hits=hits, identical_token_ids=stable, verdict="PASS" if ok else "FAIL")
+        result = dict(prompt_tokens=lengths[0], extended_tokens=lengths[1],
+                      hits=hits, identical_token_ids=stable, verdict="PASS" if ok else "FAIL")
+        if not stable:
+            # Compare the same longer prompt only. Keep generated content out of CI reports.
+            result["first_mismatch_1based"] = {
+                name: next((i for i, (a, b) in enumerate(zip(outputs[left], outputs[right]), 1)
+                            if a != b), None)
+                for name, left, right in (("warm_isolated", 1, 2), ("warm_replay", 1, 3),
+                                          ("isolated_replay", 2, 3))
+            }
+        return result
     if len(set(lengths)) != 1:
         raise ValueError("prefix prompt changed between runs")
     cold, warm, isolated = hits

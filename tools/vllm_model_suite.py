@@ -442,8 +442,8 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
-def _mtp_attention_evidence(log, expected):
-    """Match both layer tables in one process. TP1 may run inside EngineCore."""
+def _attention_evidence(log, expected, *, mtp):
+    """Check language attention rows. TP1 can run directly inside EngineCore."""
     table = re.compile(
         r"^\(((?:Worker\S*|EngineCore) pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
         r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
@@ -456,10 +456,15 @@ def _mtp_attention_evidence(log, expected):
             match = layer.fullmatch(path.strip())
             if not match:
                 continue
-            role = "target" if match[1] else "draft"
+            role = "target" if not mtp or match[1] else "draft"
             if backend != expected:
-                raise SuiteError(f"MTP attention {role} expected {expected}, observed {backend}")
+                kind = "MTP" if mtp else "dense"
+                raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
             workers.setdefault(worker, {})[role] = backend
+    if not mtp:
+        if not workers:
+            raise SuiteError("dense attention requires a language self-attention row")
+        return expected
     if not workers or any(len(rows) != 2 for rows in workers.values()):
         raise SuiteError("MTP attention requires both target and draft self-attention in the same worker")
     return next(iter(workers.values()))
@@ -469,7 +474,9 @@ def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
     if case.get("verify_mtp_attention"):
-        evidence["mtp_attention"] = _mtp_attention_evidence(log, case["attention_backend"])
+        evidence["mtp_attention"] = _attention_evidence(log, case["attention_backend"], mtp=True)
+    if case.get("verify_dense_attention"):
+        evidence["dense_attention"] = _attention_evidence(log, case["attention_backend"], mtp=False)
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
     performance = case.get("performance_mode")
@@ -1564,7 +1571,8 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint", "verify_prefix_cache",
+                     "verify_dense_attention", "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint",
+                     "verify_prefix_cache",
                      "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
@@ -1580,6 +1588,10 @@ def load_models(path):
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")
+        if model.get("verify_dense_attention") and (
+            "mtp" in model or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
+        ):
+            raise SuiteError(f"verify_dense_attention requires an explicit dense backend without MTP: {mid}")
         if model.get("verify_mtp_attention") and (
             "mtp" not in model
             or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")

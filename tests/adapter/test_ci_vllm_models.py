@@ -113,7 +113,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     def test_v036_matrix_rank_count_and_cli(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json")
         cases = suite.load_models(manifest)
-        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 2, 2, 2, 1, 1])
+        self.assertEqual([suite.worker_count(c) for c in cases if not c.get("explicit_only")],
+                         [1, 1, 2, 1, 2, 2, 2, 2, 2, 1, 1])
         by_id = {case["id"]: case for case in cases}
         for axis in ("pcp", "dcp"):
             name = f"{axis}2-ep-mtp3"
@@ -341,6 +342,26 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             cmd = suite.server_argv(case, "/model", 8000, "test")
             self.assertEqual(cmd[cmd.index("--attention-backend") + 1], "FLASH_ATTN")
 
+    def test_rust_attention_matrix_checks_worker_tables(self):
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json"))
+        selected = {c["id"]: c for c in cases if c.get("verify_dense_attention")}
+        self.assertEqual(set(selected), {"rust-triton", "rust-flash", "rust-triton-graph", "rust-flash-graph"})
+        for mid, case in selected.items():
+            backend = "FLASH_ATTN" if "flash" in mid else "TRITON_ATTN"
+            self.assertTrue(case["rust"])
+            self.assertEqual(case["attention_backend"], backend)
+            self.assertEqual(bool(case.get("eager")), not mid.endswith("-graph"))
+            self.assertEqual(suite.worker_count(case), 1)
+            self.assertEqual(case["path"], selected["rust-triton"]["path"])
+            base = ("Frontend selection: frontend=rust mode=forced\nLaunching Rust frontend\n"
+                    "Initializing a V1 LLM engine dtype=torch.bfloat16,\n"
+                    f"(EngineCore pid=17) INFO attention | 4 | {backend} | visual.blocks.[0-3].attn.attn\n")
+            row = f"(EngineCore pid=17) INFO attention | 28 | {backend} | model.layers.[0-27].self_attn.attn\n"
+            self.assertEqual(suite.runtime_evidence(case, base + row, {})["dense_attention"], backend)
+            for bad in ("", row.replace(backend, "OTHER"), row + row.replace(backend, "OTHER")):
+                with self.assertRaisesRegex(suite.SuiteError, "dense attention"):
+                    suite.runtime_evidence(case, base + bad, {})
+
     def test_mtp_attention_requires_target_and_draft_rows(self):
         case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
         prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
@@ -372,6 +393,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaisesRegex(suite.SuiteError, "observed TRITON_ATTN"):
                 suite.runtime_evidence(case, tagged.replace("FLASH_ATTN", "TRITON_ATTN", 1), {})
         self.assertNotIn("mtp_attention", suite.runtime_evidence({"mtp": 3}, visual, {}))
+
+    def test_dense_attention_requires_explicit_backend_and_no_mtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for change in ({}, dict(mtp=3, attention_backend="FLASH_ATTN"),
+                           dict(attention_backend="TRITON_MLA"), dict(verify_dense_attention="yes")):
+                model = dict(id="probe", path="local", tp=1, verify_dense_attention=True)
+                model.update(change)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(change=change), self.assertRaisesRegex(suite.SuiteError, "verify_dense_attention"):
+                    suite.load_models(path)
 
     def test_mtp_attention_needs_explicit_dense_backend_and_positive_width(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -749,6 +749,18 @@ python -m tools.vllm_model_suite dcp2-ep-mtp3 --manifest tests/manifests/vllm_hc
 按 TP × PP × PCP 计算进程数，DCP 复用 TP 组并要求整除。保留上游关于 KV 头、注意力后端和模型的限制。
 对照服务日志确认实际层后端、各 rank 和草稿接受量。另行记录 HumanEval 结果，不能用短请求替代。
 
+### Rust 前端与语言层 Attention
+
+在同一张空闲卡上顺序执行。第一组使用 eager，第二组保留默认图配置。
+只有 `rust-triton` 进入默认清单，其余三项需显式点选。每组都校验实际前端、
+BF16 和 EngineCore 或 Worker 记录的语言层后端。仅出现视觉层 FA 或安装了
+FlashAttention 包不能证明语言层使用了 FA。图捕获不代表某次请求实际命中 FULL。
+
+```bash
+python -m tools.vllm_model_suite rust-triton rust-flash --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --devices 0 --out results/rust-eager
+python -m tools.vllm_model_suite rust-triton-graph rust-flash-graph --manifest tests/manifests/vllm_hcu_v036.json --model-root /model --devices 0 --out results/rust-graph
+```
+
 ## 0.36 CI 回归
 
 PR 使用单卡 L1.5。夜测使用四卡，前两卡各跑一部分单卡清单，后两卡同时跑 TP2 预加载。

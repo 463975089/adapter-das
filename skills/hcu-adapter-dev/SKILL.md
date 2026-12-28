@@ -44,12 +44,17 @@ D 端按 DP + EP + DeepEP LL 启动，分别保留带图指标的单次启动日
 默认卡号、默认后端和重复的草稿配置。若必须偏离官方行为，列明复现方法、
 影响范围、对照结果和退出条件。缺少依据时不得把绕行参数写入默认路径。
 Rust 对照组只切换 `VLLM_USE_RUST_FRONTEND=1`，核对实际前端与忽略项。
+单独验证 Rust 与 Attention 的组合时，用同一权重分别测试 TRITON_ATTN 和
+FLASH_ATTN 的 eager 与默认图模式。用 EngineCore 或 Worker 的语言层表确认实际
+后端。视觉层、包导入和启动参数都不能代替语言层证据。区分图捕获与请求分派。
 
 用 `tests/manifests/vllm_qwen_mtp_v036.json` 区分具体权重、架构与解析器。
 Qwen4、Qwen3.8 的本轮容量对照要求 `--max-num-seqs 64` 或更大。
 分开记录调度上限、成功请求数和实测并发。前缀组单独加
 `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`，用不同后缀、
 冷缓存和命中增量验证块内复用。另测 `--use-replayssm` 与 MTP3。
+扩展前缀检查只比较同一长输入的热缓存、独立冷缓存和重放输出，逐个核对全部 8 个
+token。失败时查看 `first_mismatch_1based`，不得仅凭命中量或热缓存重放一致判通过。
 先查 PLE 层和实际权重，再测 Engram。用 CPU 权重位置、跨进程同一映射与
 ETP 分片分别证明卸载、同机 DP 共享和跨 DP 分片。KV 卸载优先验证
 Mooncake Store 的写入和回读。图文、思考、流式和非流式工具调用分别留证。
