@@ -54,8 +54,9 @@ class WheelTargetsTests(unittest.TestCase):
             self.assertIn('["targets"]["vllm"]["version"]', source)
         self.assertIn("ci/line_version", workflow)
         self.assertNotIn("ci/line_version", docker)
-        for package in ("vllm", "hcu_vllm_das_plugin"):
-            self.assertIn(f"{package}==$(cat /tmp/vllm-version)", docker)
+        adapter = (root / "packaging/hcu-adapter/pyproject.toml").read_text()
+        self.assertIn(f'"vllm=={target["version"]}"', adapter)
+        self.assertIn("hcu_vllm_das_plugin==$(cat /tmp/vllm-version)", docker)
 
     def test_all_bundles_must_cover_target(self):
         for wrap in (bytes, compressed):

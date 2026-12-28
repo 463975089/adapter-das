@@ -84,11 +84,12 @@ RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-kernels]"
 
-# 3) 主线同时维护多个框架，Core 和 Plugin 取同一 vLLM 目标版本。
+# 3) 主线同时维护多个框架：vllm 本体版本由 hcu-runtime-serve 的包依赖
+#    vllm==<target> 固定；这里仍取线卡目标供插件版本与镜像 tag 使用。
 RUN python3 -c 'import json; print(json.load(open("/tmp/line_card.json"))["targets"]["vllm"]["version"])' > /tmp/vllm-version && \
     grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' /tmp/vllm-version && \
     HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-    "hcu-adapter[hcu-runtime-serve]" "vllm==$(cat /tmp/vllm-version)"
+    "hcu-adapter[hcu-runtime-serve]"
 
 # 4) vLLM 侧运行时依赖
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
