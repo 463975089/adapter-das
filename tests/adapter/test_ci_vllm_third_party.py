@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the vLLM source and packaging guards without a network or HCU."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from third_party.vllm import build
+
+
+class ThirdPartyVllmTests(unittest.TestCase):
+    def test_line_card_and_companion_match(self):
+        target = json.loads((build.ROOT / "ci/line_card.json").read_text())["targets"]["vllm"]
+        self.assertEqual(target["upstream_sha"], build.HCU_BASE)
+        self.assertEqual(target["upstream_ref"], "v" + target["version"])
+        self.assertRegex(build.HCU_COMMIT, r"^[a-f0-9]{40}$")
+
+    def test_mirror_uses_pins_and_leaves_worktree_untouched(self):
+        with TemporaryDirectory() as tmp:
+            mirror = Path(tmp) / "local mirror"
+            mirror.mkdir()
+
+            def git(*args, cwd=mirror):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                     "-c", "commit.gpgsign=false", *args], cwd=cwd, text=True,
+                ).strip()
+
+            git("init", "-q")
+            src = mirror / "lib.py"
+            src.write_text("upstream\n")
+            git("add", "lib.py")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            src.write_text("HCU\n")
+            git("commit", "-qam", "port")
+            port = git("rev-parse", "HEAD")
+            src.write_text("unrelated local change\n")
+            target = dict(upstream_sha=base, upstream_ref="v0.36.0", version="0.36.0")
+            checkout = Path(tmp) / "checkout"
+            checkout.mkdir()
+            build.prepare(checkout, target, mirror, base=base, commit=port)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=checkout), base)
+            self.assertEqual(git("write-tree", cwd=checkout), git("rev-parse", "HEAD^{tree}"))
+            self.assertEqual((checkout / "lib.py").read_text(), "HCU\n")
+            self.assertEqual(src.read_text(), "unrelated local change\n")
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                build.prepare(checkout, target, mirror, base=port, commit=port)
+
+    def test_build_variables_are_scoped_to_vllm(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "ROCM_PATH": tmp, "AMDGPU_TARGETS": "gfx936;gfx938",
+            "VLLM_USE_PRECOMPILED_RUST": "1", "VLLM_USE_PRECOMPILED": "1",
+        }):
+            env = build.build_environment("0.36.0+local")
+            self.assertEqual(env["PYTORCH_ROCM_ARCH"], "gfx936;gfx938")
+            self.assertEqual(env["VLLM_VERSION_OVERRIDE"], env["VLLM_RS_BUILD_VERSION"])
+            self.assertEqual(env["VLLM_REQUIRE_RUST_FRONTEND"], "1")
+            self.assertNotIn("VLLM_USE_PRECOMPILED_RUST", env)
+            self.assertNotIn("VLLM_USE_PRECOMPILED", env)
+            self.assertEqual(os.environ["VLLM_USE_PRECOMPILED"], "1")
+
+    def test_incomplete_wheel_never_reaches_device_audit(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vllm.whl"
+            with ZipFile(path, "w") as wheel:
+                wheel.writestr("vllm/_C_stable_libtorch.abi3.so", b"")
+            with self.assertRaisesRegex(ValueError, "missing vLLM extension _C"):
+                build.verify(path, "0.36.0", {})
+            with ZipFile(path, "a") as wheel:
+                for name in ("_C", "_rocm_C", "_moe_C_stable_libtorch"):
+                    wheel.writestr(f"vllm/{name}.abi3.so", b"")
+                wheel.writestr("vllm/vllm-rs", b"")
+            with self.assertRaisesRegex(ValueError, "not executable"):
+                build.verify(path, "0.36.0", {})

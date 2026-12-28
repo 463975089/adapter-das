@@ -8,13 +8,19 @@
 # exact kernel build (build-time interlock). --no-stamp drops the
 # time/commit suffix but keeps the platform label.
 # Compile targets = every arch listed in AMDGPU_TARGETS ("gfx936;gfx938").
+# --with-vllm builds the pinned HCU vLLM and Rust frontend first.
+# --vllm-mirror=/absolute/path uses a local Git repo containing both revisions.
 set -euo pipefail
 
 USE_STAMP=1
+WITH_VLLM=0
+VLLM_ARGS=()
 for arg in "$@"; do
     case "$arg" in
         --no-stamp) USE_STAMP=0 ;;
-        -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+        --with-vllm) WITH_VLLM=1 ;;
+        --vllm-mirror=*) WITH_VLLM=1; VLLM_ARGS+=("--mirror=${arg#*=}") ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
         *) echo "build.sh: unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
@@ -87,6 +93,17 @@ fi
 TORCH_TAG="$("$PY" -c 'import re, torch; print("torch" + "".join(re.findall(r"\d+", torch.__version__.split("+", 1)[0])[:3]))')"
 DAS_PLATFORM_TAG="dtk${DTK_TAG}.${TORCH_TAG}"
 export DAS_PLATFORM_TAG
+
+if (( WITH_VLLM )); then
+    : "${AMDGPU_TARGETS:?set AMDGPU_TARGETS for a reproducible vLLM build}"
+    export ROCM_PATH="${ROCM_PATH:-/opt/dtk}"
+    export DTKROOT="${DTKROOT:-$ROCM_PATH}"
+    if [[ -x "$ROCM_PATH/aillvm/bin/clang++" ]]; then
+        LLVM_ROOT="$ROCM_PATH/aillvm"
+        export PYTORCH_NVCC="${PYTORCH_NVCC:-$LLVM_ROOT/bin/clang++ -x hip --rocm-path=$ROCM_PATH --rocm-device-lib-path=$LLVM_ROOT/amdgcn/bitcode}"
+    fi
+    "$PY" "$ROOT/third_party/vllm/build.py" "${VLLM_ARGS[@]}"
+fi
 
 # one stamp for both wheels: <YYMMDDHHMM>.g<commit6>[.<host><version>];
 # --no-stamp keeps the ABI platform label but drops the per-build suffix.

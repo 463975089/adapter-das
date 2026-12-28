@@ -1,0 +1,130 @@
+# 海光 HCU 联编 vLLM 0.36.0 和 Rust 前端
+
+在 Adapter 仓库根目录执行以下命令。`--with-vllm` 先构建 vLLM，
+验证随包的 `vllm-rs`、原生扩展和设备架构，再构建互锁的
+`sgl-kernel` 与 `hcu-adapter`。三个 wheel 各自安装，不嵌套打包。
+Plugin 单独构建。省略联编参数时保持原来的双包构建。
+
+## 1. 检查编译环境
+
+示例使用 Python 3.12、带 HIP 的海光 PyTorch 2.13、DTK 26.10 和 AI LLVM 22。
+需要 Git、CMake、Ninja、C/C++ 编译器、Make、Perl、pkg-config、rustup 和
+匹配的 vLLM 运行依赖。使用全新工作目录，避免把旧 wheel 当成本次产物。
+先确认五个架构都能由本机编译器处理。旧版编译器可能不识别 gfx946。
+
+```bash
+source /opt/dtk/env.sh
+export ROCM_PATH=/opt/dtk
+/opt/dtk/aillvm/bin/clang++ --version
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+export PYTHON="$VIRTUAL_ENV/bin/python"
+python -m pip install "wheel==0.45.1" setuptools_scm setuptools-rust ninja
+python -c 'import torch; print(torch.__version__, torch.version.hip); assert torch.version.hip'
+cmake --version
+ninja --version
+```
+
+## 2. 准备 Rust 和编译参数
+
+首次联编需要下载锁文件中的 Cargo 依赖。离线节点需提前准备相同工具链、
+Cargo 缓存或 vendor 源，以及 CMake 所需的依赖。根据主机内存调整并发数。
+
+```bash
+rustup toolchain install 1.95.0 --profile minimal
+export RUSTUP_TOOLCHAIN=1.95.0
+rustc --version
+cargo --version
+export DAS_DTK_TAG=2610
+export AMDGPU_TARGETS='gfx928;gfx92a;gfx936;gfx938;gfx946'
+export MAX_JOBS=16
+export CARGO_BUILD_JOBS=8
+```
+
+## 3. 选择一种源码获取方式
+
+**联网构建** 需要有 GitHub 和 OpenDAS 的读权限。私有仓库请预先配置 Git 凭据。
+脚本在临时目录拉取上游 tag，按 [line card](../../ci/line_card.json) 校验提交，
+再取 [OpenDAS](https://developer.sourcefind.cn/codes/OpenDAS/vllm/-/tree/v0.36.0)
+固定提交。仅在临时目录应用二进制差异并比较完整 Git tree。校验失败时停止。
+
+```bash
+bash packaging/build.sh --with-vllm
+```
+
+**本地镜像构建** 可以在有网络的机器上先准备一个 Git 仓库。已有包含两个提交的本地仓库可跳过以下三行。
+
+```bash
+git init ../vllm-mirror
+git -C ../vllm-mirror fetch --depth=1 https://github.com/vllm-project/vllm.git refs/tags/v0.36.0:refs/tags/v0.36.0
+git -C ../vllm-mirror fetch --depth=1 https://developer.sourcefind.cn/codes/OpenDAS/vllm.git 81aafaab7aba123375a6f265da6d44631377726d:refs/heads/hcu-036
+```
+
+将整个镜像目录连同隐藏的 `.git` 复制到编译节点，确认两个提交都能读取。只使用镜像中的提交对象，不读取其未提交改动。
+
+```bash
+git -C ../vllm-mirror cat-file -t 770a0d5eab903ce8c34f7fd24334cb190dabae94
+git -C ../vllm-mirror cat-file -t 81aafaab7aba123375a6f265da6d44631377726d
+bash packaging/build.sh --with-vllm --vllm-mirror="$PWD/../vllm-mirror"
+```
+
+从无 Git 元数据的 Adapter 源码归档构建时，在构建命令末尾加 `--no-stamp`。
+此参数只去掉 Adapter 和配套内核的时间与提交后缀。Rust 前端与 vLLM 共用 DTK 和 PyTorch 版本标签。
+
+## 4. 验证产物并安装
+
+以下命令假设同级目录已有 [vllm-plugin-das](https://github.com/HYGON-AI/vllm-plugin-das)
+的配套源码。使用已备好运行依赖的隔离环境，避免用默认 PyPI CUDA 包覆盖 DTK 依赖。
+
+```bash
+python tools/vllm_wheel_targets.py --targets "$AMDGPU_TARGETS" dist/vllm-*.whl dist/sgl_kernel-*.whl
+python -m pip wheel --no-deps --no-build-isolation ../vllm-plugin-das/adapter_extension -w dist
+sha256sum dist/*.whl
+python -m pip install --no-index --no-deps --force-reinstall dist/vllm-*.whl dist/sgl_kernel-*.whl dist/hcu_adapter-*.whl dist/hcu_vllm_das_plugin-*.whl
+cd ..
+vllm --version
+vllm serve --help
+python -c 'import pathlib, subprocess, vllm; subprocess.run([pathlib.Path(vllm.__file__).with_name("vllm-rs"), "--version"], check=True)'
+```
+
+确认导入路径属于新环境。在空闲 HCU 上核对 BF16 结果。
+
+```bash
+python - <<'PY'
+import torch
+import vllm._C
+print(vllm._C.__file__)
+x = torch.randn(32, 4096, dtype=torch.bfloat16, device="cuda")
+w = torch.randn(4096, dtype=x.dtype, device=x.device)
+out = torch.empty_like(x)
+torch.ops._C.rms_norm(out, x, w, 1e-6)
+ref = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+torch.testing.assert_close(out, (ref * w.float()).to(x.dtype))
+print("rms_norm PASS")
+PY
+```
+
+## 5. 用 Rust 前端发送一次真实请求
+
+按挂载路径替换模型。第一个终端启动服务。
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /models/Qwen3-8B --served-model-name smoke --host 127.0.0.1
+```
+
+第二个终端等待健康检查通过，再确认返回内容。完成后在第一个终端按 Ctrl+C 退出。
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"smoke","messages":[{"role":"user","content":"只回答数字，1+1 等于几？"}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":false}}'
+```
+
+## 升级与 CI
+
+变更基线时先审查 OpenDAS 与官方 tag 的差异，再更新 line card 和
+[build.py](build.py) 的两个提交。CPU 测试在 Adapter 根目录运行，不需要远端访问。
+设备验收单独记录架构、Python 和 Rust 版本、扩展数值、模型请求结果。
+
+```bash
+python -m pytest -q tests/adapter/test_ci_vllm_third_party.py tests/adapter/test_ci_vllm_wheel_targets.py
+```

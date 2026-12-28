@@ -13,6 +13,14 @@ fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目�
 保留 SGLang 的版本、镜像矩阵和主线双包互锁。检查 `vllm --version`、
 `vllm serve --help` 和随包 Rust 运行程序，单独导入 Python 模块不足以验收。
 
+联编按 [third_party/vllm](../../third_party/vllm/README.md) 操作。升级时同步审查
+上游 tag、line card 的提交和 OpenDAS 差异，确认补丁后的 Git tree 完全一致。
+在干净目录分别检查默认双包构建和 `--with-vllm`。用本地镜像覆盖离线取源，
+另测真实远端取源。CI 先跑 `tests/adapter/test_ci_vllm_third_party.py`，
+再检查目标架构和随包 Rust 版本。在隔离环境核实导入路径、设备上的
+`torch.ops._C.rms_norm` 数值和 Rust 服务请求。分开报告编译覆盖与真机覆盖。
+凭据由本地 Git 或 CI 注入，禁止将令牌写入 URL、补丁、日志和产物。
+
 ### 提交前必查：启动方式与上游一致
 
 以目标版本的 `vllm serve --help=all`、配置解析代码和实际生效值为准。先跑
