@@ -3,7 +3,9 @@
 """Replay and verify default graph regressions on a reserved pair of HCUs."""
 
 import argparse
+import hashlib
 import importlib.metadata
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -37,6 +39,27 @@ def _check_versions(packages):
     for name in ("vllm", "hcu-vllm-das-plugin"):
         if packages[name].split("+")[0] != "0.36.0":
             raise ValueError(f"unexpected {name} version")
+
+
+def _plugin_sources():
+    """Identify the importable Python implementation even for same-version rebuilds."""
+    spec = importlib.util.find_spec("hcu_vllm_das")
+    if spec is None or not spec.origin:
+        raise ValueError("cannot locate installed hcu_vllm_das")
+    root = Path(spec.origin).resolve().parent
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*.py")}
+
+
+def _plugin_digest(files):
+    if "__init__.py" not in files:
+        raise ValueError("missing Plugin source inventory")
+    digest = hashlib.sha256()
+    for path, sha in sorted(files.items()):
+        if not path.endswith(".py") or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError("invalid Plugin source inventory")
+        digest.update(path.encode("utf-8") + b"\0" + bytes.fromhex(sha))
+    return {"files": len(files), "sha256": digest.hexdigest()}
 
 
 def _arm(folder, case, arch, devices, kv, version):
@@ -127,6 +150,7 @@ def _collect(root, arch, devices):
             entry["error"] = str(exc)
     ok = len(checkpoints) == 1 and summary["verdict"] == "PASS" and all(c["verdict"] == "PASS" for c in results)
     report = dict(arch=arch, devices=devices, kv_cache_dtype=kv, packages=packages,
+                  plugin_python=_plugin_digest(_read(paired / "plugin-python.json")),
                   cases=results, verdict="PASS" if ok else "FAIL")
     if len(checkpoints) > 1:
         report["error"] = "different checkpoint paths or configurations"
@@ -162,9 +186,13 @@ def main(argv=None):
         arches = suite._device_arches({"HIP_VISIBLE_DEVICES": args.devices, "CUDA_VISIBLE_DEVICES": args.devices})
         if arches != [args.arch, args.arch]:
             raise ValueError(f"expected two {args.arch} devices, got {arches}")
+        sources = _plugin_sources()
+        suite.write_json(paired / "plugin-python.json", sources)
         rc = suite.main([*LANES[args.arch][1], "--manifest", str(MANIFEST), "--devices", args.devices,
                          "--model-root", str(args.model_root), "--out", str(paired),
                          "--compare-graphs", "--probe-logprobs"])
+        if sources != _plugin_sources():
+            raise ValueError("Plugin sources changed during the G5 run")
         report = _collect(args.out, args.arch, devices)
         if rc and report["verdict"] != "FAIL":
             report.update(verdict="FAIL", error="model suite exited unsuccessfully")

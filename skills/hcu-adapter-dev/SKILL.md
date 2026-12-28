@@ -14,12 +14,17 @@ TRITON_ATTN。再运行 `vllm-g5-gfx938`，覆盖 BF16、E4M3、FLASHMLA、EP、
 就保留未通过状态。每次用新目录，逐项核对服务名、引擎版本、注意力层清单、
 实际 FULL 和 PIECEWISE 调度，以及原始和重放回执。普通 PR 检查通过不能替代这两项。
 记录 `runtime.observed_config` 的编译策略，和实际执行的层后端分别报告。
+同版本 Plugin 可能有多次构建。对照 `g5.json` 中的 `plugin_python` 及交付包摘要，
+用 `paired/plugin-python.json` 追查文件差异。不同摘要的验证结果分开保留。
 单独调整 rms_norm 或 fused_add_rms_norm 时仅配合 `--compare-graphs --probe-logprobs`，
 诊断结果单列。禁止依靠修改全局默认或加模型特例掩盖原始差异。
 
-在 CI 仓库变量 `HCU_VLLM_MODEL_ROOT` 中指定当前挂载根目录。L1.5、L2、
-并行、数值和观测任务共用它，服务命令保留原生参数。夜测汇总和通知都须从
-PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID。
+手动 G5 选用已包含两条入口和配套工作流的 ref，`pr-number` 仅指定待测合并提交。
+构建和 G5 共用镜像，L0 独立运行。用受信镜像摘要固定 `HCU_VLLM_CI_IMAGE`，记录
+对应的 Plugin 提交，确认 DTK 构建环境、无卡构建的 `AMDGPU_TARGETS` 和 wheel 共享目录。
+两类 runner 将模型挂载到统一的 `HCU_VLLM_MODEL_ROOT` 下。L1.5、L2、Preload、
+并行、数值和观测任务共用该变量，单次诊断仅在命令内调整路径。服务命令保留原生参数。
+夜测汇总和通知都须从 PP3 的原始 token 重新计算结果，拒绝缺失、错误深度和浮点 ID。
 图对照先跑默认 `--compare-graphs`，再用新目录和
 `--compilation-config '{"backend":"eager"}'` 定位编译差异。核对引擎日志中
 的 backend、实际 FULL 和 PIECEWISE 次数及完整补全。编译诊断即使通过

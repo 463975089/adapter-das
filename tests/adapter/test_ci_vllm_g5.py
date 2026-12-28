@@ -24,6 +24,7 @@ class PairedGate(unittest.TestCase):
         self.root = Path(tmp.name)
         self.calls = []
         self.drift = False
+        self.plugin = {"__init__.py": "a"*64, "attention/flash_attn.py": "b"*64}
 
     def launch(self, case, root, out, *, devices, startup_timeout):
         self.assertEqual(devices, [2, 3])
@@ -81,7 +82,8 @@ class PairedGate(unittest.TestCase):
                 raise suite.importlib.metadata.PackageNotFoundError(name)
             return versions[name]
 
-        with patch.object(suite, "_device_arches", return_value=observed or [arch]*2), \
+        with patch.object(gate, "_plugin_sources", return_value=self.plugin), \
+                patch.object(suite, "_device_arches", return_value=observed or [arch]*2), \
                 patch.object(suite, "run_case", side_effect=self.launch), \
                 patch.object(suite.importlib.metadata, "version", side_effect=version), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -149,3 +151,14 @@ class PairedGate(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("hcu-vllm-das-plugin", json.loads((out / "g5.json").read_text())["error"])
         self.assertFalse(self.calls)
+
+    def test_same_package_version_different_plugin_source(self):
+        rc, out = self.execute("gfx936")
+        self.assertEqual(rc, 0)
+        report = gate.verify_report(out, "gfx936", "2,3")
+        self.assertEqual(report["plugin_python"]["files"], 2)
+        self.assertEqual(report["plugin_python"], gate._plugin_digest(dict(reversed(self.plugin.items()))))
+        self.plugin["attention/flash_attn.py"] = "c"*64
+        suite.write_json(out / "paired/plugin-python.json", self.plugin)
+        with self.assertRaises(ValueError):
+            gate.verify_report(out, "gfx936", "2,3")

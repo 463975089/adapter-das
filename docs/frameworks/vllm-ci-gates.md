@@ -471,22 +471,29 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 
 ### 双卡默认图模式与 eager 的逐 token 对照
 
-在 `HCU MR CI (K8s)` 的 `Run workflow` 中选择一项。两个架构各运行一次才覆盖下表。
-每项在同一对卡上依次跑两个用例，每个用例先跑 eager，再跑 Core 默认图模式。
+在 `HCU MR CI (K8s)` 的 `Run workflow` 中，选择已包含两条 G5 入口及配套工作流的分支。
+`pr-number` 只指定 L0 和构建要检出的 PR 合并提交，无法为旧工作流添加选项。
+下表两项各运行一次。每项在同一对卡上依次跑两个用例，每个用例先跑 eager，再跑 Core 默认图模式。
 
 | lane | 模型目录 | 两个必测用例 | KV |
 |---|---|---|---|
 | `vllm-g5-gfx936` | `Qwen3-8B-Channel-INT8-w8a8` | Python 的 FLASH_ATTN 和 TRITON_ATTN | E5M2 |
 | `vllm-g5-gfx938` | `GLM-4.7-Flash` | Python 和 Rust 的 FLASHMLA，BF16 权重，EP 和 MTP3 | E4M3 |
 
-设置仓库变量 `HCU_VLLM_MODEL_ROOT` 为模型目录的父目录。用 `HCU_VLLM_KV_RUNNERS`
-的同名键指定对应的双卡或多卡 runner。未指定时沿用四卡池，仅使用预留的 0、1 卡。
-若基础镜像没有预装 vLLM 和 hcu-vllm-das-plugin 0.36.0，将仓库变量
-`HCU_VLLM_CI_IMAGE` 设为包含这两个包的兼容镜像。手动 G5 的 L0、构建与验收共用它。
-加载模型前核对两个包的版本和每张卡的实际架构。
+- **设备与模型**　用仓库变量 `HCU_VLLM_KV_RUNNERS` 的同名键指定双卡或多卡 runner。
+  未指定时沿用四卡池，仅使用预留的 0、1 卡。两类 runner 在容器内沿用同一个
+  `HCU_VLLM_MODEL_ROOT`，按上表的目录名将各自的模型挂载到该路径下。
+  L1.5、普通 L2 和 Preload 等任务也读取该变量，避免为单次 G5 修改仓库共用根目录。
+- **镜像与构建**　手动 G5 的构建和验收共用 `HCU_VLLM_CI_IMAGE`，留空时沿用
+  `ci/ci_docker_image`。L0 在 `ubuntu-latest` 上独立运行。建议用受信镜像的
+  `@sha256:<摘要>` 固定版本，预装 vLLM 和 hcu-vllm-das-plugin 0.36.0，保留镜像摘要和
+  Plugin 提交的对应记录。加载前会校验版本号和卡型，同一版本号可对应不同的 Plugin 构建。
+  镜像要提供 HIP PyTorch、`hipcc` 和 DTK 版本信息（`DAS_DTK_TAG`、`DTK_VERSION`
+  或 `DTK_VER`）。无卡构建时设置覆盖目标架构的 `AMDGPU_TARGETS`。构建和验收 runner
+  通过 `/ci_public/adapter-das/hcu-wheel-staging` 共享本次 wheel。
 
 在已安装配套 wheel 的容器中，从 Adapter 仓库根目录执行对应的一条命令。
-示例假设两张卡已分配且空闲，每次使用新的输出目录。
+示例中的模型根目录只对当前命令生效。确认两张卡已分配且空闲，每次使用新的输出目录。
 
 ```bash
 HCU_GPU_IDS=0,1 HCU_VLLM_MODEL_ROOT=/model OUTPUT_DIR=results/g5-936 bash ci/vllm_extended.sh vllm-g5-gfx936
@@ -494,7 +501,10 @@ HCU_GPU_IDS=0,1 HCU_VLLM_MODEL_ROOT=/model OUTPUT_DIR=results/g5-936 bash ci/vll
 HCU_GPU_IDS=0,1 HCU_VLLM_MODEL_ROOT=/models OUTPUT_DIR=results/g5-938 bash ci/vllm_extended.sh vllm-g5-gfx938
 ```
 
-`g5.json` 给出两个用例的结论。汇总步骤会重读 `paired/<用例>/{eager,default}/` 中的
+`g5.json` 给出两个用例的结论。`plugin_python` 记录当前可导入的 Plugin Python 文件数和
+汇总摘要，逐文件 SHA256 见 `paired/plugin-python.json`。加载前和完成后核对源文件一致，
+汇总阶段重算摘要。对照交付包时仍须核对 wheel 或镜像摘要，Python 文件无法覆盖本地动态库。
+汇总步骤会重读 `paired/<用例>/{eager,default}/` 中的
 `server.log` 和 `result.json`，核对本次服务名、版本、权重、实际注意力层、KV、
 前端、采样和图调度。GLM 还要求 MTP3 有实际接受量。两次短输入均须有原始请求和
 重放回执。即使服务都成功，空格、标点或 token 切分有差异也会判失败。

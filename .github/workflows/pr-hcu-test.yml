@@ -62,7 +62,7 @@ jobs:
       - name: Checkout base branch
         uses: actions/checkout@v4
         with:
-          # 镜像属于基础设施，取基线分支的版本：PR 里改 ci/ci_docker_image 不会影响本次运行（要试新镜像就合入基线）
+          # 标签任务采用基线分支的镜像，手动任务读取所选 ref，独立于 pr-number 指定的合并提交。
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
           persist-credentials: false
           
@@ -77,7 +77,7 @@ jobs:
           [ -f ci/ci_docker_image ] \
             || { echo "::error::基线分支没有 ci/ci_docker_image"; exit 1; }
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
-          # Use the same trusted vLLM + Plugin image for L0, build and both launches.
+          # Build and G5 validation share the trusted image. L0 runs separately on ubuntu-latest.
           if [[ -n "$G5_IMAGE" ]]; then
             [[ "$G5_IMAGE" != *[[:space:]]* ]] || exit 2
             image="$G5_IMAGE"
@@ -111,7 +111,7 @@ jobs:
     runs-on: hygon-build
     timeout-minutes: 20
     container:
-      # 镜像来自 ci/ci_docker_image（前置 image job 解析），必须带 digest
+      # image 任务解析基础镜像或手动 G5 指定的镜像。用受信镜像的 digest 固定版本。
       image: ${{ needs.image.outputs.image }}
     defaults:
       run:
