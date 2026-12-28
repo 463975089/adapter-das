@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bind vLLM MTP measurements to the single-node layout at server startup."""
+"""Verify MTP server layouts independently of accuracy and KV transfers."""
+import argparse
 import ast
+import json
+from pathlib import Path
 import re
 
 # Keep single-node reference profiles separate from disaggregated KV transfer.
@@ -11,21 +14,46 @@ PROFILES = {
 }
 
 
-def check_layout(log, model, layout, size, width):
-    """Reject a different run, a mixed layout or a backend that did not initialize."""
+def _startup(log, *, layerwise=False):
     entries = re.findall(r"\[startup\.py:\d+\] non-default args: (\{.*\})", log)
     if len(entries) != 1 or len(entries[0]) > 65536:
         raise ValueError("expected one vLLM 0.36 server startup")
     try:
-        args = ast.literal_eval(entries[0])
-    except (ValueError, SyntaxError) as exc:
+        node = ast.parse(entries[0], mode="eval").body
+        # Core logs a dataclass repr. Accept only literal keyword values in
+        # the transfer field. Never import or execute a logged constructor.
+        if layerwise and isinstance(node, ast.Dict):
+            for index, (key, value) in enumerate(zip(node.keys, node.values)):
+                if (ast.literal_eval(key) == "kv_transfer_config" and isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Name) and value.func.id == "KVTransferConfig"
+                        and not value.args and all(k.arg for k in value.keywords)):
+                    node.values[index] = ast.Dict(
+                        keys=[ast.Constant(k.arg) for k in value.keywords],
+                        values=[k.value for k in value.keywords],
+                    )
+        for item in ast.walk(node):
+            if isinstance(item, ast.Dict) and len({ast.literal_eval(k) for k in item.keys}) != len(item.keys):
+                raise ValueError("duplicate field")
+        args = ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
         raise ValueError("invalid vLLM startup arguments") from exc
     if not isinstance(args, dict):
         raise ValueError("expected a vLLM startup argument map")
-    axis, backend, manager = PROFILES[layout]
-    if (args.get("model") != model or args.get("kv_transfer_config")
-            or args.get("nnodes", 1) != 1):
+    return args
+
+
+def check_layout(log, model, layout, size, width):
+    """Reject a different run, a mixed layout or a backend that did not initialize."""
+    args = _startup(log)
+    if args.get("kv_transfer_config"):
         raise ValueError("expected a single-node model without KV transfer")
+    return _check_axes(log, args, model, layout, size, width)
+
+
+def _check_axes(log, args, model, layout, size, width):
+    axis, backend, manager = PROFILES[layout]
+    if args.get("model") != model or args.get("nnodes", 1) != 1:
+        raise ValueError("unexpected model or node count")
     axes = [entry[0] for entry in PROFILES.values()] + [
         "pipeline_parallel_size", "decode_context_parallel_size"]
     if size < 2 or any(args.get(key, 1) != (size if key == axis else 1) for key in axes):
@@ -42,6 +70,27 @@ def check_layout(log, model, layout, size, width):
     if not args.get("cudagraph_metrics") or args.get("enforce_eager"):
         raise ValueError("graph dispatch metrics required")
     return size if layout == "dp" else 1
+
+
+def check_layerwise_startup(log, model, side, size, width, device):
+    """Check one Mooncake endpoint. Live transport still requires the RDMA probe."""
+    layout, role = {"prefill": ("pcp", "kv_producer"), "decode": ("dp", "kv_consumer")}[side]
+    args = _startup(log, layerwise=True)
+    engines = _check_axes(log, args, model, layout, size, width)
+    transfer = args.get("kv_transfer_config")
+    if (not isinstance(transfer, dict) or transfer.get("kv_connector") != "MooncakeConnector"
+            or transfer.get("kv_connector_module_path") is not None or transfer.get("kv_role") != role):
+        raise ValueError("unexpected Mooncake connector or role")
+    extra = transfer.get("kv_connector_extra_config")
+    if (not isinstance(extra, dict) or extra.get("transfer_mode") != "layerwise"
+            or not device or extra.get("device_name") != device):
+        raise ValueError("unexpected Mooncake transfer mode or device")
+    workers = re.findall(
+        r"\(Worker_(PCP|DP)(\d+)_EP(\d+) pid=\d+\)[^\n]*"
+        r"\[mooncake_connector\.py:\d+\] Initializing Mooncake Transfer Engine worker ", log)
+    if len(workers) != size or set(workers) != {(layout.upper(), str(i), str(i)) for i in range(size)}:
+        raise ValueError("missing, duplicate or mismatched Mooncake rank")
+    return engines
 
 
 def resolve_graph_mode(before, after, layout, size):
@@ -62,3 +111,17 @@ def resolve_graph_mode(before, after, layout, size):
                 raise ValueError("invalid Core PCP graph evidence")
             return override["resolved"], override
     return "FULL_AND_PIECEWISE", None
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=check_layerwise_startup.__doc__)
+    parser.add_argument("--server-log", type=Path, required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--side", choices=("prefill", "decode"), required=True)
+    parser.add_argument("--rdma-device", required=True)
+    parser.add_argument("--size", type=int, required=True)
+    parser.add_argument("--width", type=int, required=True)
+    cli = parser.parse_args()
+    count = check_layerwise_startup(cli.server_log.read_text(encoding="utf-8", errors="replace"),
+                                    cli.model, cli.side, cli.size, cli.width, cli.rdma_device)
+    print(json.dumps(dict(startup="PASS", side=cli.side, engines=count, workers=cli.size)))

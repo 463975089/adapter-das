@@ -7,6 +7,29 @@
 时填写 `/model`。L1.5、L2、并行、PP+MTP、数值和观测任务共用此设置。
 Mooncake 仍通过独立参数指定具体模型。无需给 `vllm serve` 添加这个变量。
 
+### Mooncake 分层传输的 MTP 启动检查
+
+适用于两个单机实例，P 使用 PCP + EP 高吞吐，D 使用 DP + EP 低延时。两端均用
+上游 `MooncakeConnector`，在 `kv_connector_extra_config` 设置
+`"transfer_mode":"layerwise"` 和对应的 `device_name`。用 `--cudagraph-metrics`
+保留独立启动日志，各自就绪后在对应节点运行一条检查。MODEL 必须与本端的模型参数一致。
+以下示例两端各用 8 张卡，MTP 每步起草 3 个 token。
+
+```bash
+python -m tools.vllm_parallel_profile --server-log server.log --model "$MODEL" \
+  --side prefill --rdma-device "$P_HCA" --size 8 --width 3
+```
+
+```bash
+python -m tools.vllm_parallel_profile --server-log server.log --model "$MODEL" \
+  --side decode --rdma-device "$D_HCA" --size 8 --width 3
+```
+
+P 的 8 个 worker 属于 1 个引擎，D 的 8 个 worker 属于 8 个引擎。任一端配置、实际
+DeepEP 管理器或 Mooncake 初始化 rank 不符都会失败。此处只验证启动。继续使用
+`tools.vllm_mooncake_probe` 对照代理和直连请求，并核对两端 RDMA 计数、传输结果和图分派。
+这一检查不适用于 DSpark 的分层连接器或独立单机 HumanEval。
+
 ### 同步流水线逐 token 验收
 
 0.36 的同步 PP 在采样结果到达前可能已收到草稿，导致只含草稿的行进入解码。
