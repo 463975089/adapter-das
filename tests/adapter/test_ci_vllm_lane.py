@@ -66,7 +66,8 @@ def test_installed_036_native_inventory(tmp_path, monkeypatch, capsys):
             assert f"{mla} EMPTY -- native_provider not applicable to {arch}" in capsys.readouterr().err
     assert glm in cpu_contracts.load()["cpu"] and mla in cpu_contracts.load()["gpu"]
     glm_cases = vllm_lane.native_nodes(glm)
-    assert len(set(glm_cases)) == 4
+    assert len(set(glm_cases)) == 5
+    assert "tests/adapter/test_v32_flashmla_cpu.py::test_target_core_constructor_and_query_contract" in glm_cases
     assert {node.rsplit("[", 1)[-1] for node in glm_cases if "[" in node} == {"False]", "True]"}
     common = set(vllm_lane.native_nodes(mla, "gfx936"))
     extended = set(vllm_lane.native_nodes(mla, "gfx938"))

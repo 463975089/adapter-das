@@ -76,7 +76,11 @@ def native_nodes(path, arch=None):
         cases = [f"{test}[{heads}]" for test in tests for heads in (64, 128)]
     else:
         raise ValueError(f"unsupported native L1 assignment: {path} on {arch}")
-    return [f"{path}::{case}" for case in cases]
+    nodes = [f"{path}::{case}" for case in cases]
+    if path == GLM:
+        # This contract needs the paired Core source, absent from CPU-only CI.
+        nodes.append("tests/adapter/test_v32_flashmla_cpu.py::test_target_core_constructor_and_query_contract")
+    return nodes
 
 
 def run_native(path):

@@ -1,0 +1,64 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""Honor explicit packed FlashMLA on Core 0.36's shared V3.2 DSA layers."""
+from functools import wraps
+
+from hcu_adapter.infra.native_namespace import bind_native
+
+
+def _selected(config):
+    attention = config.attention_config
+    backend = attention.backend
+    if (getattr(backend, "name", backend) != "FLASHMLA_SPARSE"
+            or config.cache_config.cache_dtype != "fp8_ds_mla"):
+        return False
+    model = config.model_config
+    hf = model.hf_text_config
+    family = hf.model_type
+    if family == "deepseek_mtp":
+        target = getattr(config.speculative_config, "target_model_config", None)
+        family = getattr(getattr(target, "hf_text_config", None), "model_type", None)
+    if family not in ("glm_moe_dsa", "deepseek_v32"):
+        return False
+    from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    if not vllm_custom_ops_allowed():
+        return False
+
+    # Core's V32 fused writer stores 512 FP8 values, four FP32 scales and
+    # 64 BF16 RoPE values. A plain per-tensor FP8 reader is incompatible.
+    if ((getattr(hf, "kv_lora_rank", None), getattr(hf, "qk_rope_head_dim", None))
+            != (512, 64) or attention.hisparse_config is not None
+            or config.parallel_config.decode_context_parallel_size != 1):
+        raise ValueError("V32 packed FLASHMLA_SPARSE requires D576, DCP1 and no HiSparse")
+    require_available()
+    return True
+
+
+def install(module):
+    """Keep Core's writer, indexer, PCP gather, weight loader and MTP owner."""
+    owner = module.DeepseekV32MLAAttention
+    original = owner.__init__
+    if getattr(original, "_hcu_v32_selector", False):
+        return
+    if original.__globals__.get("ROCMAiterMLASparseBackend") is not module.ROCMAiterMLASparseBackend:
+        raise RuntimeError("V32 platform attention constructor changed owner")
+    # None asks MLAAttention to use its official per-config selector. Never
+    # change the platform module's imported backend or its capability checks.
+    select = bind_native(original, {"ROCMAiterMLASparseBackend": None})
+
+    @wraps(original)
+    def initialize(self, vllm_config, *args, **kwargs):
+        if not _selected(vllm_config):
+            return original(self, vllm_config, *args, **kwargs)
+        select(self, vllm_config, *args, **kwargs)
+        if (self.attn_backend.get_name() != "FLASHMLA_SPARSE"
+                or self.kv_cache_dtype != "fp8_ds_mla" or self._fp8_kv_needs_view):
+            raise RuntimeError("V32 FLASHMLA_SPARSE did not select the packed KV reader")
+        # This platform flag controls only fused_q and _build_q_for_attn.
+        # The packed writer uses kv_cache_dtype, independently of Q precision.
+        self._fp8_kv = self._fp8_query
+
+    initialize._hcu_v32_selector = True
+    owner.__init__ = initialize
