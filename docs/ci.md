@@ -71,6 +71,37 @@ L1.5 v2/代表矩阵的下列 HCU 计数是**拆分前兼容快照的历史证�
 > （旧目录制 l15_upstream/l15_mech）。上游 JIT 算子单测 `kvcache-store`（316 case）同时
 > 从 manifest 选择集移出，手工命令见上表 L1.5 v2 行。
 
+### L1 CoverageModel BF16 单卡回归
+
+`pr-hcu-test.yml` 的 SGLang L1 在 `kernels` 选集之外运行 `coverage_model`。
+容器需要提供 `hcu-sglang-serve`，并能只读访问以下两个目录。仓库变量
+`L1_COVERAGE_ROOT` 和 `L1_COVERAGE_MODEL` 可分别覆盖示例中的适配目录和权重路径。
+目录缺失会使 L1 失败。单独复现时使用已安装原生扩展的 wheel，避免将未编译的源码目录加入
+`PYTHONPATH`。指定已分配的卡，在仓库根目录运行
+
+```bash
+HIP_VISIBLE_DEVICES=3 CUDA_VISIBLE_DEVICES=3 PYTHONPATH="" \
+  L1_COVERAGE_ROOT=/public/home/zhangang/za_coverage_model \
+  ZA_MODEL=/public/home/zhangang/coverage-model/hf \
+  python3 -I -S -u ci/coverage_model_smoke.py
+```
+
+脚本沿用 `start_hcu.sh` 的单卡参数，选择临时本机端口，等待 `/health` 返回 200。
+默认参考实现的 count 输出在两轮采集间发生过变化，CI 使用 `ZA_PROFILE=reference`
+和 `ZA_ORDERED_MOE=1` 固定 MoE 累加顺序，适配目录需包含 `za_models/ordered_moe.py`。
+`capture_smoke.py` 连跑两轮，`check_chunk.py` 验证短、长、短请求的 512 token 分块和隔离，
+`audit_smoke.py` 按 prompt 对照 `logs/cpu_smoke12.json`，两轮各 12 条输出必须一致。
+CPU 严格匹配数和答题正确率分别记录。nmz46 上复现的以下两组 BF16 差异保留原始审计日志并报 WARN。
+
+| 提示 | CPU Golden | HCU BF16 |
+| --- | --- | --- |
+| count，3 到 11，步长 2 | `{"ans":42.5}` | `{"ans":52.5}` |
+| seq，2/4/6/8，续写 3 项 | `{"ans":4265.5}` | `{"ans":520.5}` |
+
+例外同时绑定完整 prompt、CPU 和 HCU 文本，匹配 CPU 也可通过。其他差异、
+两轮不一致、缺题、服务退出、超时、分块失败或脚本异常均使门禁失败。
+采集数据与服务日志随 `/tmp/l1_coverage_model.log` 上传。
+
 ### 启动就绪严格入口（2026-11-03）
 
 `bash ci/l15_readiness_gate.sh /path/to/sglang` 强制真实单卡 HIP 预检、
