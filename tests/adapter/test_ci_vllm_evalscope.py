@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
 import json
+import re
 import shlex
 import unittest
 from pathlib import Path
@@ -1086,13 +1087,14 @@ def test_eval_chat_window(tmp_path, monkeypatch, capsys, request_line, count, ex
     make_run(tmp_path)
     before, after = tmp_path / "before", tmp_path / "after"
     old = "Graph capturing finished in 4 secs\n" + request_line * 2
-    before.write_text(old)
     if request_line == _RUST_CHAT:
-        header = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
-        graphs = header + "| 4 | 4 | 0 | FULL | 1 |\n" + header + "| 212 | 256 | 44 | PIECEWISE | 1 |\n"
+        old, _, graphs = _frontend_logs("rust")
     else:
         graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
                   "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
+    before.write_text(old)
+    if extra:
+        extra = "INFO: 127.0.0.1:4123 - " + extra
     after.write_text(old + request_line * count + extra + '\n"GET /health HTTP/1.1" 200 OK\n' + graphs)
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
@@ -1451,7 +1453,7 @@ def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
     assert error.value.code == 2
 
 
-def _frontend_logs(frontend):
+def _frontend_logs(frontend, *, dp=1, topology=True):
     parent = "(MainProcess pid=42) INFO 12-28 01:30:13 "
     worker = "(Worker_TP0_EP0 pid=63) INFO 12-28 01:31:50 "
     selection = parent + f"[frontend_selection.py:266] Frontend selection: frontend={frontend} mode=forced\n"
@@ -1462,6 +1464,19 @@ def _frontend_logs(frontend):
         header = (worker + "[vllm_graph_worker.py:46] HCU worker dispatch dp=0 rank=0 "
                   "- Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
         graph = header + "| 8 | 8 | 0 | FULL | 1 |\n" + header + "| 10 | 16 | 6 | PIECEWISE | 1 |\n"
+        if topology:
+            args = dict(tensor_parallel_size=2, enable_expert_parallel=True, data_parallel_size=dp)
+            engine = "EngineCore_DP0" if dp > 1 else "EngineCore"
+            startup = (f"[startup.py:96] non-default args: {args!r}\n"
+                       f"({engine} pid=60) INFO 12-28 01:30:48 [core.py:162] Initializing a V1 LLM engine "
+                       f"(v0.36.0) with config: model='m', tensor_parallel_size=2, pipeline_parallel_size=1, "
+                       f"data_parallel_size={dp}, decode_context_parallel_size=1, dcp_comm_backend=ag_rs\n"
+                       + startup)
+            if dp > 1:
+                startup = startup.replace("Worker_TP0", "Worker_DP0_TP0")
+                graph = graph.replace("Worker_TP0", "Worker_DP0_TP0")
+                for index in range(1, dp):
+                    startup += f"(Worker_DP{index}_TP0_EP{2*index} pid={97+index}) INFO loading model\n"
         return startup, _RUST_CHAT, graph
     startup = selection + capture + "INFO:     Started server process [42]\n"
     access = 'INFO:     127.0.0.1:59204 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
@@ -1787,7 +1802,10 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         directory.mkdir(parents=True)
         # Reusing both snapshots keeps their prefix and frontend valid.
         alias = samples.model if defect != "wrong_startup_alias" else "another-run"
-        startup = f"[startup.py:12] non-default args: {{'served_model_name': ['{alias}']}}\n" + startup
+        if "non-default args:" in startup:
+            startup = startup.replace("non-default args: {", f"non-default args: {{'served_model_name': ['{alias}'], ")
+        else:
+            startup = f"[startup.py:12] non-default args: {{'served_model_name': ['{alias}']}}\n" + startup
         (directory / "eval.before").write_text(samples.positions(drafts=index, accepted=(0,) * 7)
                                                + _finished(samples.model, 0, 0))
         accepted = (7, 6, 5, 4, 3, 2, 0 if defect == "last_acceptance" else 1)
@@ -1860,9 +1878,10 @@ def test_eval_frontend_binding(tmp_path, monkeypatch, capsys, frontend, fault):
         access = (access.replace("832898", "500") if frontend == "rust"
                   else "(APIServer pid=500) " + access)
     elif fault == "mixed_selection":
-        startup = other_startup.splitlines(keepends=True)[0] + startup
+        startup = next(line for line in other_startup.splitlines(keepends=True)
+                       if "Frontend selection:" in line) + startup
     elif fault == "missing_selection":
-        startup = startup.split("\n", 1)[1]
+        startup = "".join(line for line in startup.splitlines(keepends=True) if "Frontend selection:" not in line)
     elif fault == "tool_graph":
         graph = graph.replace("cuda_graph.py", "tool.py").replace("vllm_graph_worker.py", "tool.py")
     elif fault == "tool_row":
@@ -1921,13 +1940,121 @@ def test_frontend_binding_rejects_detached_worker_rows(foreign):
         _check_frontend("rust", before, delta, window, stats)
 
 
+@pytest.mark.parametrize("worker,rank,valid", [
+    ("Worker_PP1_TP0_EP0 pid=65", 2, True),
+    ("Worker_PP0_TP0_EP0 pid=63", 0, False),
+    ("Worker_PP0_TP0_EP0 pid=63", 2, False),
+    ("Worker_PP1_TP0_EP0 pid=65", 99, False),
+    ("Worker_PP1_TP1_EP1 pid=66", 2, False),
+    ("Worker_PP1_TP0_EP0 pid=63", 2, False),
+])
+def test_rust_eval_requires_pipeline_output_worker(tmp_path, monkeypatch, worker, rank, valid):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    samples = SpeculativeWindowTests()
+    make_run(tmp_path, model=samples.model, complete=True)
+    for i in (0, 1):
+        Path(f"d{i}").write_text(samples.scrape(0, i * 4, i * 3) + _finished(samples.model, 0, i * 32))
+    start, access, rows = _frontend_logs("rust", topology=False)
+    start = _tp_ep_startup(samples.model, "pp") + start.replace("Worker_TP0_EP0", "Worker_PP0_TP0_EP0")
+    rows = rows.replace("Worker_TP0_EP0 pid=63", worker).replace("rank=0", f"rank={rank}")
+    start, end = _marked_window(start, access * 32 + rows, "d0", "d1", frontend="rust")
+    Path("d.start").write_text(start)
+    Path("d.end").write_text(end)
+    args = suite.parse_args([".", "--model", samples.model, "--draft-width", "3",
+                             "--speculative-metrics", "d0", "d1", "--expected-decode-engines", "1",
+                             "--verify-chat-window", "--expected-frontend", "rust",
+                             "--graph-logs", "d.start", "d.end", "--expected-graph-mode", "FULL_AND_PIECEWISE"])
+    report = suite.validate(args)
+    if valid:
+        assert suite.passed(args, report)
+    else:
+        assert "graphs" not in report and "unverified_graphs" in report
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.passed(args, report)
+
+
+@pytest.mark.parametrize("check_chat", [False, True])
+@pytest.mark.parametrize("rank", [0, 9])
+def test_rust_worker_binding_without_frontend_hint(tmp_path, check_chat, rank):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, access, rows = _frontend_logs("rust")
+    before, after = tmp_path / "start", tmp_path / "end"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows.replace("rank=0", f"rank={rank}"))
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--graph-logs",
+                             str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--verify-chat-window"] if check_chat else []))
+    if rank:
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.passed(args, suite.validate(args))
+    else:
+        assert suite.passed(args, suite.validate(args))
+
+
+def test_rust_worker_topology_with_context_parallelism():
+    from tools.vllm_evalscope import _worker_dispatches
+
+    start, _, rows = _frontend_logs("rust", dp=2)
+    start = (start.replace("non-default args: {", "non-default args: {'prefill_context_parallel_size': 2, "
+                           "'kernel_config': KernelConfig(moe_backend='auto'), ")
+             .replace("pipeline_parallel_size=1", "pipeline_parallel_size=2")
+             .replace("decode_context_parallel_size=1", "decode_context_parallel_size=2"))
+    worker = "Worker_DP1_PP1_PCP0_TP0_DCP0_EP4 pid=98"
+    start = start.replace("Worker_DP1_TP0_EP2 pid=98", worker)
+    rows = (rows.replace("Worker_DP0_TP0_EP0 pid=63", worker)
+            .replace("dp=0 rank=0", "dp=1 rank=4"))
+    assert _worker_dispatches(start, rows) == {"1"}
+    for wrong in ("dp=0 rank=4", "dp=1 rank=2", "dp=01 rank=4"):
+        with pytest.raises(ValueError, match="graph worker"):
+            _worker_dispatches(start, rows.replace("dp=1 rank=4", wrong))
+
+
+def test_single_rank_rust_engine_process():
+    from tools.vllm_evalscope import _worker_dispatches
+
+    start, _, rows = _frontend_logs("rust")
+    start = (start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 1")
+             .replace("tensor_parallel_size=2", "tensor_parallel_size=1")
+             .replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60"))
+    rows = rows.replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60")
+    assert _worker_dispatches(start, rows) == {"0"}
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "conflict", "duplicate", "new_pid", "swapped_role", "relaunch", "duplicate_axis",
+])
+def test_rust_worker_rejects_conflicting_topology(fault):
+    from tools.vllm_evalscope import _worker_dispatches
+
+    start, _, rows = _frontend_logs("rust")
+    if fault == "missing":
+        start = start.replace("Initializing a V1 LLM engine", "Unknown")
+    elif fault == "conflict":
+        start = start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 3")
+    elif fault == "duplicate":
+        start += "(Worker_TP0_EP0 pid=64) INFO loading model\n"
+    elif fault == "new_pid":
+        rows += "(Worker_TP0_EP0 pid=64) INFO loading model\n"
+    elif fault == "swapped_role":
+        rows += "(Worker_TP1_EP1 pid=63) INFO loading model\n"
+    elif fault == "relaunch":
+        rows += start
+    elif fault == "duplicate_axis":
+        start = start.replace("non-default args: {", "non-default args: {'tensor_parallel_size': 2, ")
+    with pytest.raises(ValueError, match="graph worker|startup arguments"):
+        _worker_dispatches(start, rows)
+
+
 def test_frontend_binding_checks_all_output_workers():
     from tools.vllm_evalscope import _chat_window, _check_frontend
     from tools.vllm_model_suite import graph_evidence
 
-    before, access, graph = _frontend_logs("rust")
-    before += "(Worker_TP0_EP0 pid=98) INFO 12-28 01:31:50 [model_runner.py:472] Model loading took 5s\n"
-    second = graph.replace("pid=63", "pid=98")
+    before, access, graph = _frontend_logs("rust", dp=2)
+    second = graph.replace("Worker_DP0_TP0_EP0 pid=63", "Worker_DP1_TP0_EP2 pid=98")
     window = _chat_window(access * 32, 32, check_source=True)
     for dp in (0, 1):
         delta = access * 32 + graph + second.replace("dp=0", f"dp={dp}")
@@ -1971,11 +2098,14 @@ def test_rust_dispatch_matches_active_decode_engines(tmp_path, monkeypatch, coun
         options = ["--speculative-metrics", "d0", "d1", "--expected-decode-engines", str(len(counts))]
     if strict:
         options.append("--require-active-decode-engines")
-    start, access, graph = _frontend_logs("rust")
+    start, access, graph = _frontend_logs("rust", dp=len(counts) if counts else 2)
     full, piecewise = graph.splitlines(keepends=True)
     if dispatch[0] != dispatch[1]:
-        start += "(Worker_TP0_EP0 pid=98) INFO 12-28 01:31:50 [model_runner.py:472] Model loading took 5s\n"
-        piecewise = piecewise.replace("pid=63", "pid=98")
+        idx = dispatch[1]
+        other = f"Worker_DP{idx}_TP0_EP{idx*2} pid={97+idx}"
+        if idx == 7:
+            start += f"({other}) INFO loading model\n"
+        piecewise = re.sub(r"Worker_(DP0_)?TP0_EP0 pid=63", other, piecewise)
     rows = full.replace("dp=0", f"dp={dispatch[0]}") + piecewise.replace("dp=0", f"dp={dispatch[1]}")
     start, end = _marked_window(start, access * 32 + rows, "d0", "d1", frontend="rust")
     Path("d.start").write_text(start)

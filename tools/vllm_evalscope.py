@@ -128,22 +128,7 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
     if graphs.get("source") != ("worker_dispatch" if rust else None):
         raise ValueError("wrong graph source")
     if rust:
-        worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
-        known = set(re.findall(worker, before, re.MULTILINE))
-        # The worker extension writes a complete one-batch row atomically.
-        # A truncated marker followed by an unrelated table is not a replay.
-        record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
-                  r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
-                  r"\| \d+ \| \d+ \| \d+ \| (?:CUDAGraphMode\.)?(?:FULL|PIECEWISE|NONE) \| 1 \|\r?$")
-        workers = re.findall(record, delta, re.MULTILINE)
-        # One output rank per engine. Do not combine different workers' rows
-        # just because both processes existed during startup.
-        producers = {name for name, _, _ in workers}
-        dispatch = {dp for _, dp, _ in workers}
-        if (not workers or len(workers) != delta.count("**CUDAGraph Stats:**")
-                or not producers <= known or len(producers) != len(set(workers))
-                or len(producers) != len(dispatch)):
-            raise ValueError("unknown or ambiguous graph worker")
+        dispatch = _worker_dispatches(before, delta)
         if decode_window is not None:
             # Match actual DP labels, not the engine count. Idle engines may
             # leave gaps and active engines can contribute different modes.
@@ -159,6 +144,26 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
         if (not tables or len(tables) != delta.count("**CUDAGraph Stats:**")
                 or [row.strip() for row in rows] != _core_graph_rows(delta)):
             raise ValueError("graph table does not belong to the Python API server")
+
+
+def _worker_dispatches(before, delta):
+    """Reject detached rows, restarts and non-output ranks even without metrics."""
+    from tools.vllm_parallel_profile import check_graph_workers
+
+    if not before.endswith("\n") or not delta.endswith("\n"):
+        raise ValueError("incomplete graph worker log record")
+    before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", log) for log in (before, delta))
+    worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
+    record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
+              r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
+              r"\| \d+ \| \d+ \| \d+ \| (?:CUDAGraphMode\.)?(?:FULL|PIECEWISE|NONE) \| 1 \|\r?$")
+    workers = re.findall(record, delta, re.MULTILINE)
+    dispatch = {dp for _, dp, _ in workers}
+    if (not workers or len(workers) != delta.count("**CUDAGraph Stats:**")
+            or len(set(workers)) != len(dispatch) or len({w[0] for w in workers}) != len(dispatch)):
+        raise ValueError("unknown or ambiguous graph worker")
+    check_graph_workers(before, delta, workers)
+    return dispatch
 
 
 def _prefill_chat_window(before, after, expected):
@@ -755,11 +760,15 @@ def validate(args):
         from tools.vllm_model_suite import graph_evidence
 
         result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode)
+        observed_rust = result["graphs"].get("source") == "worker_dispatch"
+        if observed_rust and not (args.verify_chat_window or metrics):
+            _worker_dispatches(before, after[len(before):])
         if args.verify_chat_window or metrics:
             delta = after[len(before):]
-            window = _chat_window(delta, result["total"], check_source=bool(args.expected_frontend or metrics))
+            window = _chat_window(delta, result["total"],
+                                  check_source=bool(args.expected_frontend or metrics or observed_rust))
             frontend = args.expected_frontend
-            if metrics and not frontend:
+            if (metrics or observed_rust) and not frontend:
                 # The request source has already been matched to the GET markers.
                 # Never let an omitted CLI hint bypass graph process ownership.
                 frontend = "rust" if window.get("access_source") == "rust" else "python"

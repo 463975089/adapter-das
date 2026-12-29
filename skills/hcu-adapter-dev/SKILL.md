@@ -1026,8 +1026,17 @@ Core 的注意力类缓存可能跨引擎配置复用。缓存键未包含的异
 PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、SpeculativeConfig、/metrics 中的草稿数、接受数与三个位置的计数。分别记录 PCP2 + EP + MTP3 和 DCP2 + EP + MTP3。禁止用纯 PP 的结果替代复合策略。启动后的短回答不能替代 32 题并发回归。
 四卡 PP2 与 TP2、EP、MTP3 的联合 CI 运行 `--compare-graphs --probe-logprobs`。
 两次服务都要绑定实际命令、引擎配置、独立服务名和原始请求回执。
+四卡 PP/MTP 复用 `tools.vllm_runtime_versions.check_versions`。逐一比对 eager 和默认图的
+Core 完整版本与 `summary.packages.vllm`，保留本地构建后缀。独立验收允许缺省 Plugin，
+安装后必须与目标版本匹配。Python、Rust 及各权重类型执行同一检查。
+Rust EvalScope 按每个活跃 DP 核实输出进程。用启动时的 PP、PCP、TP 算出组内输出
+rank，核对最后一个 PP 阶段的进程名、PID、DP 和 rank。禁止仅凭日志中出现过 PID 放行。
 将图窗口截止位置的服务统计与原始日志逐项复算，核对两条预填充的实际长度与次数。
 输出 token 一致和整个 top-5 概率一致分开报告。缺回执的旧报告保留作诊断。
+若 TP4 的预填充补齐改变结果，用 `tools.vllm_tp_reduction` 隔离 BF16 归约，
+分别记录同尺寸重放、尾部变化和不同尺寸下的差异。批次不变只作独立诊断。
+vLLM 0.36 的 GDN_ATTN 与 MTP 或 ReplaySSM 组合禁止开启 `VLLM_BATCH_INVARIANT=1`。
+保留整模默认 G5 的原始结论，不能用专项对照覆盖。参考 `docs/frameworks/vllm-ci-gates.md`。
 
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 

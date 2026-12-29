@@ -567,10 +567,12 @@ class WorkflowTests(unittest.TestCase):
 
         from ci.vllm_parallel_report import GATES, validate_pp_mtp
         from tools import vllm_model_suite as suite
+        from tools.vllm_runtime_versions import PLUGIN
 
         for precision in PP_VARIANTS:
             fmt = precision.removesuffix("-rust")
             rust = precision.endswith("-rust")
+            version = "0.36.0+dtk2610.torch2130" if rust else "0.36.0"
             with self.subTest(weights=precision), tempfile.TemporaryDirectory() as tmp:
                 root, lane = Path(tmp), "vllm-pp-mtp-" + precision
                 mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
@@ -581,7 +583,8 @@ class WorkflowTests(unittest.TestCase):
                 receipt = dict(tool_choice="auto", tool_ok=True, structured_ok=True, reasoning_usage_ok=True,
                                tool_call_count=1, matching_call_count=1, generated_tool_starts=1,
                                finish_reason="tool_calls", presence_penalty=1.5, has_reasoning=True)
-                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}, "probe_logprobs": True}
+                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates},
+                           "probe_logprobs": True, "packages": {"vllm": version}}
                 case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=fmt == "fp8",
                             weight_format=fmt, rust_requested=rust,
                             tool_probe=config, tools=dict(normal=receipt, stream=dict(receipt, stream=True)),
@@ -610,7 +613,7 @@ class WorkflowTests(unittest.TestCase):
                         for t in case["graph_probes"]]
                     header = (f"Frontend selection: frontend={case['runtime']['frontend']}\n"
                               + ("Launching Rust frontend\n" if rust else "")
-                              + f"Initializing a V1 LLM engine (v0.36.0) with config: model={case['model_path']!r}, "
+                              + f"Initializing a V1 LLM engine (v{version}) with config: model={case['model_path']!r}, "
                               "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3), "
                               "dtype=torch.bfloat16, tensor_parallel_size=2, pipeline_parallel_size=2, "
                               f"data_parallel_size=1, decode_context_parallel_size=1, enforce_eager={eager}, "
@@ -628,6 +631,29 @@ class WorkflowTests(unittest.TestCase):
                         window = case["probe_graph_window"] = suite.probe_graph_window(before, after, output_rank=2)
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
+                paired = dict(summary, packages={"vllm": version, PLUGIN: "0.36.0+dtk2610"})
+                self.assertEqual(validate_pp_mtp(paired, root, lane)["verdict"], "PASS")
+                missing = {k: v for k, v in summary.items() if k != "packages"}
+                self.assertEqual(validate_pp_mtp(missing, root, lane)["verdict"], "FAIL")
+                for packages in (None, {}, {PLUGIN: "0.36.0"}, {"vllm": version, PLUGIN: "0.33.0"}):
+                    self.assertEqual(validate_pp_mtp(dict(summary, packages=packages), root, lane)["verdict"], "FAIL")
+                # Keep log lengths and probe window offsets unchanged. Check each
+                # arm independently, then a matching but obsolete pair of wheels.
+                stale = version.replace("0.36.0", "0.33.0")
+                other = version.replace("2610", "2611") if rust else stale
+                logs = {}
+                for arm in ("eager", "default"):
+                    file = root / mid / arm / "server.log"
+                    logs[file] = file.read_bytes()
+                    file.write_bytes(logs[file].replace(version.encode(), other.encode()))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                    file.write_bytes(logs[file])
+                for file, raw in logs.items():
+                    file.write_bytes(raw.replace(version.encode(), stale.encode()))
+                old_summary = dict(summary, packages={"vllm": stale})
+                self.assertEqual(validate_pp_mtp(old_summary, root, lane)["verdict"], "FAIL")
+                for file, raw in logs.items():
+                    file.write_bytes(raw)
                 for change in (dict(probe_logprobs=False), dict(performance_mode="interactivity"),
                                dict(kernel_config={}), dict(compilation_config={}), dict(hf_overrides={})):
                     self.assertEqual(validate_pp_mtp(dict(summary, **change), root, lane)["verdict"], "FAIL")

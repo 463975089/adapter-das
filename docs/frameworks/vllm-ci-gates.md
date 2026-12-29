@@ -945,6 +945,8 @@ python -m tools.vllm_model_suite glm47-fp8-tp2 --manifest tests/manifests/vllm_f
 
 每个选项默认使用 Python，名称后加 `-rust` 可验证 Rust。两次启动均检查实际前端、
 BF16 计算类型、量化配置与专家分片头。FP8 权重限制独立于 KV 缓存格式。
+汇总必须提供 `packages.vllm`，并与 eager、默认图各自唯一的引擎启动行逐一匹配，
+包括本地构建后缀。独立验收可不装 Plugin，已安装的 Plugin 必须通过同一目标版本检查。
 默认沿用 L2 的 `/public/opendas/DL_DATA/llm-models`。如有不同，将 Actions 仓库变量
 `HCU_VLLM_MODEL_ROOT` 设为对应子目录的父目录，如 `/models` 或 `/llm-models-qua`。
 工作流在四卡池预留 0–3，复用 `tests/manifests/vllm_pp_mtp_v036.json`，
@@ -958,6 +960,10 @@ G5 要求默认图模式实际分派 FULL 和 PIECEWISE，并核对两次短输�
 Python 读取 API 进程的统计表。Rust 默认图任务自动追加
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`，
 仅统计输出 rank 完成的 batch。服务正常启动或仅完成图捕获均不能通过 G5。
+在 Rust EvalScope 中，输出 rank 按每组 `(PP - 1) × PCP × TP` 计算。
+例如 PP2 × TP2 的输出来自 PP1、TP0，组内 rank 为 2。依据启动记录核对进程名、
+PID、DP 及各并行维度，排除中途重启、伪报 rank 和其他进程拼接的记录。
+核对解码指标时只接受活跃 DP 的记录。要求全体活跃时还须逐组有对应输出。
 两次启动还要通过 `tools` 检查。用清单中的 Qwen3.6-35B-A3B 通用思考参数，
 分别请求普通和流式自动工具调用。每次都要求思考用量有效、生成一次工具起始标记、
 解析一次正确调用。起始标记 ID 来自当前权重的 `tokenizer.json`。
@@ -965,6 +971,28 @@ Python 读取 API 进程的统计表。Rust 默认图任务自动追加
 工具请求安排在图和 MTP 计量窗口之后，避免将工具流量计入已有指标。
 在任务附件的 `workflow-summary.json` 和对应模型的 `eager/result.json`、
 `default/result.json` 查看结果。这是 L2 冒烟测试，HumanEval 32 题精度需独立验收。
+
+### TP4 BF16 归约诊断
+
+遇到 eager 和默认图输出不一致，先从日志确认实际通信后端和输入补齐长度。
+下例适用于确认走 PyNCCL 的四卡服务。停止该服务并确认四卡空闲后，
+在相同运行环境的 Adapter 源码根目录执行。两次分别使用默认归约和官方固定顺序归约。
+
+```bash
+python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+  -m tools.vllm_tp_reduction --hidden-size 2560 --rounds 8
+
+VLLM_BATCH_INVARIANT=1 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+  -m tools.vllm_tp_reduction --hidden-size 2560 --rounds 8
+```
+
+该诊断使用合成 BF16 输入，关闭自定义 all-reduce 来隔离 PyNCCL。按模型调整隐藏维度。
+检查 `TP_REDUCTION` 行中的后端、四个 rank 的调用数、重放次数及比较元素数。
+两组均要求数值在误差界内、各 rank 输出一致、同尺寸重放一致、替换尾行不影响前五行。
+`shape_invariant` 单独报告 5 行和补齐到 8 行时前五行是否逐位相同。
+在常规归约中该项允许舍入差异，固定顺序归约要求逐位一致。
+vLLM 0.36 禁止在带 GDN_ATTN 的投机解码或 ReplaySSM 服务上开启批次不变。
+请保留原始 G5 结论，独立报告算子对照和整模结果。
 
 ### 本机复测
 

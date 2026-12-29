@@ -102,6 +102,7 @@ def validate_pp_mtp(report, root, suite):
     """Bind a paired L2 result to the requested weight format and both runs."""
     from tools import vllm_model_suite as models
     from tools.vllm_mooncake_probe import check_mtp_receipt
+    from tools.vllm_runtime_versions import check_versions
 
     variant = suite.removeprefix("vllm-pp-mtp-")
     precision = variant.removesuffix("-rust")
@@ -110,6 +111,9 @@ def validate_pp_mtp(report, root, suite):
     checks = (*GATES, "MTP", "G5-graph", "tools", "probe-logprobs")
     problems = []
     try:
+        packages = report.get("packages")
+        check_versions(packages, require_plugin=False)
+        version = packages["vllm"]
         manifest = json.loads(MANIFEST.with_name("vllm_pp_mtp_v036.json").read_text(encoding="utf-8"))
         case = {item["id"]: item for item in manifest["models"]}[mid]
         settings = {**manifest["defaults"], **case}
@@ -147,7 +151,8 @@ def validate_pp_mtp(report, root, suite):
             raw = (root / mid / mode / "server.log").read_bytes()
             log = raw.decode(errors="replace")
             engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
-            required = (f"with config: model={run['model_path']!r},", f"served_model_name={alias},",
+            required = (f"Initializing a V1 LLM engine (v{version}) with config: model={run['model_path']!r},",
+                        f"served_model_name={alias},",
                         "tensor_parallel_size=2,", "pipeline_parallel_size=2,", "data_parallel_size=1,",
                         "decode_context_parallel_size=1,", f"enforce_eager={eager},",
                         "SpeculativeConfig(method='mtp'", "num_spec_tokens=3)")

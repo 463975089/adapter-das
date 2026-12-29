@@ -18,12 +18,19 @@ TP_EP_AXES = {"pp": "pipeline_parallel_size", "dcp": "decode_context_parallel_si
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
 
-def _startup(log, *, layerwise=False):
+def _startup(log, *, layerwise=False, fields=None):
     entries = re.findall(r"\[startup\.py:\d+\] non-default args: (\{.*\})", log)
     if len(entries) != 1 or len(entries[0]) > 65536:
         raise ValueError("expected one vLLM 0.36 server startup")
     try:
         node = ast.parse(entries[0], mode="eval").body
+        if fields is not None and isinstance(node, ast.Dict):
+            # CLI options unrelated to topology may be dataclass reprs.
+            # Read only requested literal values, never evaluate constructors.
+            keys = [ast.literal_eval(k) for k in node.keys]
+            if not all(isinstance(k, str) for k in keys) or len(set(keys)) != len(keys):
+                raise ValueError("invalid startup keys")
+            return {k: ast.literal_eval(v) for k, v in zip(keys, node.values) if k in fields}
         # Core logs a dataclass repr. Accept only literal keyword values in
         # the transfer field. Never import or execute a logged constructor.
         if layerwise and isinstance(node, ast.Dict):
@@ -117,6 +124,65 @@ def _tp_ep_request(args, model):
                 raise ValueError(f"conflicting speculative option {flag}")
             spec[key] = args[flag]
     return checkpoint, spec
+
+
+def check_graph_workers(before, delta, workers):
+    """Bind each Rust dispatch to Core's last PP stage in its own DP group."""
+    from tools.vllm_model_suite import graph_output_rank
+
+    # Core logs these resolved dimensions once per node. PCP is absent from
+    # the engine repr, so read it from the same launch's non-default arguments.
+    init = "Initializing a V1 LLM engine"
+    configs = re.findall(
+        r"^\((EngineCore(?:_DP0)?) pid=[1-9]\d*\) INFO [\d:., -]+\[core\.py:\d+\] "
+        r"Initializing a V1 LLM engine .*?, tensor_parallel_size=(\d+), "
+        r"pipeline_parallel_size=(\d+), data_parallel_size=(\d+), decode_context_parallel_size=(\d+),",
+        before, re.MULTILINE)
+    if (len(configs) != 1 or before.count(init) != 1 or init in delta
+            or " is assigned as DP rank " in delta or "non-default args:" in delta):
+        raise ValueError("missing or changed graph worker topology")
+    engine, *sizes = configs[0]
+    tp, pp, dp, dcp = map(int, sizes)
+    dims = dict(tensor_parallel_size=tp, pipeline_parallel_size=pp,
+                data_parallel_size=dp, decode_context_parallel_size=dcp)
+    args = _startup(before, fields={*dims, "prefill_context_parallel_size", "enable_expert_parallel"})
+    pcp = args.get("prefill_context_parallel_size", 1)
+    ep = args.get("enable_expert_parallel", False)
+    if (type(pcp) is not int or type(ep) is not bool or min(tp, pp, dp, dcp, pcp) < 1
+            or tp % dcp or engine != ("EngineCore_DP0" if dp > 1 else "EngineCore")
+            or any(k in args and (type(args[k]) is not int or args[k] != v) for k, v in dims.items())):
+        raise ValueError("conflicting graph worker dimensions")
+
+    # MultiprocExecutor labels workers after group initialization. The generic
+    # 'Worker' prefix before that point cannot prove a worker's coordinates.
+    rank = graph_output_rank(dict(tp=tp, pp=pp, pcp=pcp))
+    label_pattern = re.compile(r"^\((Worker_\w+|EngineCore(?:_DP\d+)?) pid=([1-9]\d*)\) ", re.MULTILINE)
+    labels = set(label_pattern.findall(before))
+    if not set(label_pattern.findall(delta)) <= labels:
+        raise ValueError("new graph worker identity after startup")
+    for source, index, claimed in set(workers):
+        group = int(index)
+        if index != str(group) or group >= dp or claimed != str(rank):
+            raise ValueError("unexpected graph worker output rank or decode engine")
+        suffix = f"_DP{group}" if dp > 1 else ""
+        name = "Worker" + suffix
+        if pp > 1:
+            name += f"_PP{pp - 1}"
+        if pcp > 1:
+            name += "_PCP0"
+        if tp > 1:
+            name += "_TP0"
+        if dcp > 1:
+            name += "_DCP0"
+        if ep:
+            name += f"_EP{group * pcp * tp}"
+        # A single-rank executor may run its worker inside the engine process.
+        if pp * pcp * tp == 1 and not any(label == name for label, _ in labels):
+            name = "EngineCore" + suffix
+        pids = {pid for label, pid in labels if label == name}
+        if (len(pids) != 1 or source != f"({name} pid={next(iter(pids))})"
+                or any(pid in pids and label != name for label, pid in labels)):
+            raise ValueError("wrong or ambiguous graph worker identity")
 
 
 def check_tp_ep_layout(before, after, model, layout, size, tp, width):
