@@ -1316,6 +1316,11 @@ Mooncake Store 在发请求前和采样结束时都必须检查所有引擎的�
 发请求后允许限时等待引擎空闲和外部 KV、回读计数先后到达。每次轮询都与上次快照核对，
 包括引擎忙碌时的快照。指标缺失、已有序列消失、归属不符或计数倒退须直接失败。
 最终增量仍以发请求前的空闲快照为准。
+
+图对照分别记下两次启动是否指定 `VLLM_BATCH_INVARIANT` 或 `FA_BATCH_INVARIANCE_ENABLE`。
+运行常规 G5 时两者均不设置，复核每份 result.json 的 `batch_invariance_env` 为空对象。
+只在批次不变性专项显式开启本地 FA 的开关，eager 与图模式使用同一设置，另存结果。
+环境设置只能说明请求了什么。实际是否支持批次不变性需要独立的算子或 Worker 验证。
 跨机 PD 分开记录题目通过数、每题传输次数、外部 KV 命中与 RDMA 收发增量。
 出现传输缺口时保留该窗口，用独立窗口复测，禁止补发无关请求凑齐计数。
 L1 新增 cases/vllm_local_mla_device.py 与 cases/vllm_grouped_fp8_device.py。后者需要启用

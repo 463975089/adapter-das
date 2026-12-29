@@ -2362,6 +2362,15 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                            for k in suite.GATES[1:]}}
         default = self._graph_run(r)
         self.assertEqual(suite.compare_graphs(r, default)["verdict"], "PASS")
+        for key in ("FA_BATCH_INVARIANCE_ENABLE", "VLLM_BATCH_INVARIANT"):
+            diag = {"batch_invariance_env": {key: "1"}}
+            with self.subTest(setting=key):
+                for arm in (r, dict(r, batch_invariance_env={}), dict(r, batch_invariance_env={key: "0"})):
+                    report = suite.compare_graphs(arm, dict(default, **diag))
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertEqual(report["gates"]["G5-graph"], "FAIL")
+                paired = suite.compare_graphs(dict(r, **diag), dict(default, **diag))
+                self.assertEqual(paired["verdict"], "PASS")
         python = dict(r, runtime={"frontend": "python"})
         self.assertEqual(suite.compare_graphs(python, self._graph_run(python))["verdict"], "PASS")
         no_window = dict(default)
@@ -2380,6 +2389,15 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for changed in (r, dict(default, model_config_sha256="b"), dict(default, responses={}),
                         dict(default, graph_probes=[" 4", " 9"]), dict(default, verdict="FAIL")):
             self.assertEqual(suite.compare_graphs(r, changed)["verdict"], "FAIL")
+
+    def test_batch_invariance_records_only_the_two_known_flags(self):
+        with patch.dict(os.environ, {"UNRELATED": "unused"}, clear=True):
+            self.assertEqual(suite.batch_invariance_env(), {})
+            os.environ["FA_BATCH_INVARIANCE_ENABLE"] = "1"
+            self.assertEqual(suite.batch_invariance_env(), {"FA_BATCH_INVARIANCE_ENABLE": "1"})
+            os.environ["VLLM_BATCH_INVARIANT"] = "invalid"
+            with self.assertRaises(ValueError):
+                suite.batch_invariance_env()
 
     def test_graph_probe_diagnostics_preserve_exact_parity(self):
         eager = {"verdict": "PASS", "model_config_sha256": "a",

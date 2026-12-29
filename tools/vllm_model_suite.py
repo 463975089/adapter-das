@@ -1500,6 +1500,33 @@ def _prefix_reference(run, gate):
     return digest, receipt["prompt_tokens"], receipt.get("extended_tokens")
 
 
+_BATCH_FLAGS = ("VLLM_BATCH_INVARIANT", "FA_BATCH_INVARIANCE_ENABLE")
+
+
+def batch_invariance_env():
+    """Record requested switches only, without changing service defaults."""
+    flags = {key: os.environ[key] for key in _BATCH_FLAGS if key in os.environ}
+    if not _valid_batch_flags(flags):
+        raise SuiteError("unsupported batch invariance flag in validation environment")
+    return flags
+
+
+def _valid_batch_flags(flags):
+    return isinstance(flags, dict) and all(
+        k in _BATCH_FLAGS and v in ("0", "1", "true", "false", "True", "False")
+        for k, v in flags.items()
+    )
+
+
+def _same_batch_settings(first, second):
+    # Legacy reports can be compared to one another for analysis. The
+    # default CI gate separately requires explicit receipts on both arms.
+    field = "batch_invariance_env"
+    if field not in first and field not in second:
+        return True
+    return _valid_batch_flags(first.get(field)) and first.get(field) == second.get(field)
+
+
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
@@ -1516,7 +1543,7 @@ def _paired_gates(first, second):
                 verify_receipt(arm)
         except ValueError:
             gates["context-limit"] = "FAIL"
-    if _placement(first) != _placement(second):
+    if _placement(first) != _placement(second) or not _same_batch_settings(first, second):
         gates["G1-launch"] = "FAIL"
     if gates.get("aiter-experts") == "PASS":
         left = first.get("runtime", {}).get("aiter_experts")
@@ -1655,7 +1682,8 @@ def compare_graphs(eager, default):
     if same_frontend and (rust or any("frontend" in runtime for runtime in runtimes)):
         same_frontend = all(runtime.get("frontend") == ("rust" if rust else "python")
                             for runtime in runtimes)
-    covered = (same_frontend and default["gates"].get("G5-graph") == "PASS"
+    covered = (same_frontend and _same_batch_settings(eager, default)
+               and default["gates"].get("G5-graph") == "PASS"
                and _probe_window_passed(default))
     gates["G5-graph"] = "PASS" if same_config and parity and covered else "FAIL"
     report = {"gates": gates, "graphs": evidence,
@@ -1672,7 +1700,7 @@ def compare_graphs(eager, default):
             eager["probe_logprobs"], default["probe_logprobs"])
         if report["token_differences"]:
             gates["G5-graph"] = "FAIL"
-        if same_config and _placement(eager) == _placement(default):
+        if same_config and _placement(eager) == _placement(default) and _same_batch_settings(eager, default):
             diagnostics = _top5_diagnostics(eager["probe_logprobs"], default["probe_logprobs"])
             if diagnostics is not None:
                 report["top5_diagnostics"] = diagnostics
@@ -1998,6 +2026,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)
+        result["batch_invariance_env"] = batch_invariance_env()
         result["workers"] = workers
         base = f"http://127.0.0.1:{port}"
         started = time.monotonic()

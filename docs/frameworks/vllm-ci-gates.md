@@ -993,6 +993,10 @@ PIECEWISE 长预填充和宽度 4 的 FULL 解码。按引擎预填充档位核�
 `VLLM_BATCH_INVARIANT=1 python -m tools.vllm_batch_probe "$MODEL" --tensor-parallel-size 2 --out batch.json`
 验证。请预先分配两张可见卡，并将 `MODEL` 设为本地权重目录。
 同一执行模式内混批一致，不能替代默认图与 eager 的逐 token 对照。
+每次启动的 `result.json` 中，`batch_invariance_env` 只记录上面两个开关的显式设置。
+正式 G5 要求两份记录都是空对象。缺失记录、混用开关或以开启开关的诊断结果替代默认结果
+均判失败。旧报告仅可用于历史比较。需要检查本地 FA 对结果的影响时，在单独的输出目录中
+对两侧同时设置 `FA_BATCH_INVARIANCE_ENABLE=1`，并保留未设置的对照组。
 
 如需定位同一输入的在线差异，另开窗口，在服务所在容器执行以下命令。
 将完整的单条用户消息保存为 UTF-8 的 `prompt.txt`，`MODEL` 使用服务返回的模型 ID。
