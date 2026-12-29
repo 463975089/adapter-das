@@ -20,8 +20,10 @@ TP_EP_AXES = {"pp": "pipeline_parallel_size", "dcp": "decode_context_parallel_si
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
 # Core 0.36 logs AttentionConfig as a dataclass, including Python Enum reprs.
-# Only the dense MLA backends checked against the worker tables are supported.
+# Only accept known Core enum reprs. Each probe constrains its own worker backend.
 _MLA_ENUMS = {
+    ("<AttentionBackendEnum.FLASHMLA_SPARSE: "
+     "'vllm.v1.attention.backends.mla.flashmla_sparse.FlashMLASparseBackend'>"): "FLASHMLA_SPARSE",
     "<AttentionBackendEnum.FLASHMLA: 'vllm.v1.attention.backends.mla.flashmla.FlashMLABackend'>": "FLASHMLA",
     "<AttentionBackendEnum.TRITON_MLA: 'vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend'>": "TRITON_MLA",
 }
@@ -360,10 +362,58 @@ def check_tp_ep_layout(before, after, model, layout, size, tp, width):
     return evidence
 
 
-def check_layerwise_startup(log, model, side, size, width, device):
+def mla_attention_requests(options, spec):
+    """Resolve Core's MLA target and draft requests before checking worker rows."""
+    def backend(value):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("invalid attention backend")
+        return None if value.lower() == "auto" else value.upper()
+
+    config = options.get("attention_config", {})
+    if not isinstance(config, dict) or not isinstance(config.get("backend_per_kind", {}), dict):
+        raise ValueError("invalid attention configuration")
+    target = backend(config.get("backend"))
+    if options.get("attention_backend") is not None:
+        if target is not None:
+            raise ValueError("attention_backend and attention_config.backend are mutually exclusive")
+        target = backend(options["attention_backend"])
+    draft = backend(spec.get("attention_backend"))
+    # The draft replaces only the global backend. Core's group selector runs
+    # afterwards on both models and accepts concrete enum names, not 'auto'.
+    kinds = config.get("backend_per_kind", {})
+    if "mla_attention" in kinds:
+        mla = backend(kinds["mla_attention"])
+        if mla is None:
+            raise ValueError("expected a concrete MLA backend override")
+        return mla, mla
+    return target, draft
+
+
+def check_layerwise_startup(log, model, side, size, width, device, *, require_packed_mla=False):
     """Check one Mooncake endpoint. Live transport still requires the RDMA probe."""
-    _layerwise_workers(log, model, side, size, width, device, require_rdma=False)
+    workers = _layerwise_workers(log, model, side, size, width, device, require_rdma=False)
+    if require_packed_mla:
+        _layerwise_packed_mla(log, side, workers)
     return 1 if side == "prefill" else size
+
+
+def _layerwise_packed_mla(log, side, workers):
+    """Match Core's once-per-engine layer table to the registered Mooncake ranks."""
+    from tools.vllm_model_suite import _attention_evidence
+
+    args = _startup(log, layerwise=True)
+    spec = args["speculative_config"]
+    if (args.get("kv_cache_dtype") != "fp8_ds_mla"
+            or spec.get("kv_cache_dtype") not in (None, "auto", "fp8_ds_mla")):
+        raise ValueError(f"{side} packed MLA requires explicit fp8_ds_mla KV")
+    requested = mla_attention_requests(args, spec)
+    if any(name not in (None, "FLASHMLA_SPARSE") for name in requested):
+        raise ValueError(f"{side} conflicting packed MLA attention backend")
+    layout = {"prefill": "PCP", "decode": "DP"}[side]
+    pids = {f"Worker_{layout}{rank}_EP{rank}": pid for rank, pid in workers.items()}
+    return _attention_evidence(log, "FLASHMLA_SPARSE", mtp=True, kv="fp8_ds_mla", worker_pids=pids)
 
 
 def _layerwise_workers(log, model, side, size, width, device, *, require_rdma):
@@ -434,12 +484,17 @@ def main(argv=None):
     parser.add_argument("--rdma-device", required=True)
     parser.add_argument("--size", type=int, required=True)
     parser.add_argument("--width", type=int, required=True)
+    parser.add_argument("--require-packed-mla", action="store_true",
+                        help="Verify FLASHMLA_SPARSE and fp8_ds_mla on target and MTP layers")
     cli = parser.parse_args(argv)
     if cli.task_count is not None and not cli.before_log:
         parser.error("--task-count requires --before-log")
     end = cli.server_log.read_text(encoding="utf-8", errors="replace")
     if not cli.before_log:
-        count = check_layerwise_startup(end, cli.model, cli.side, cli.size, cli.width, cli.rdma_device)
+        count = check_layerwise_startup(
+            end, cli.model, cli.side, cli.size, cli.width, cli.rdma_device,
+            require_packed_mla=cli.require_packed_mla,
+        )
         print(json.dumps(dict(startup="PASS", side=cli.side, engines=count, workers=cli.size)))
         return 0
     from tools.vllm_evalscope import DEFAULT_TASK_COUNT, TASK_COUNTS, inspect_layerwise_endpoint
@@ -451,7 +506,7 @@ def main(argv=None):
     start = cli.before_log.read_text(encoding="utf-8", errors="replace")
     result = inspect_layerwise_endpoint(start, end, model=cli.model, side=cli.side,
                                         size=cli.size, draft_width=cli.width, device=cli.rdma_device,
-                                        task_count=count)
+                                        task_count=count, require_packed_mla=cli.require_packed_mla)
     print(json.dumps(dict(side=cli.side, **result)))
     return int(result["role_dispatch"] != "PASS" or result["graphs"]["verdict"] != "PASS")
 

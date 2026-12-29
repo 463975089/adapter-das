@@ -198,6 +198,12 @@ D 端按 DP + EP + DeepEP LL 启动，分别保留带图指标的单次启动日
 接收端外部 token、RDMA 端口增量和失败计数。不要把单节点精度、D 端预热、分端启动或
 仅有网卡流量当作双机通过。保留 DSpark 分层连接器自己的验收路径。
 
+验证 layerwise MTP 的打包稀疏 MLA 时，P 和 D 都使用 `FLASHMLA_SPARSE` 与
+`fp8_ds_mla`。分端 `tools.vllm_parallel_profile` 和联合 `tools.vllm_evalscope`
+验收都加 `--require-packed-mla`。核对每端 Mooncake 注册的 Worker 身份与主干、
+草稿的实际自注意力层表。Core 可能只打印一次层表。索引器、其他进程、其他轮次或
+仅有启动命令都不能证明后端生效。保留独立的图覆盖结论和传输证据。
+
 以目标版本的 `vllm serve --help=all`、配置解析代码和实际生效值为准。先跑
 默认组。MR 同时提供可复制的最短服务命令和单独的测试参数。移除冗余变量、
 默认卡号、默认后端和重复的草稿配置。若必须偏离官方行为，列明复现方法、

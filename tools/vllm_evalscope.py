@@ -559,7 +559,11 @@ def parse_args(argv=None):
                              "Mooncake PCP+EP and DP+EP. Preserve strict decode graph coverage.")
     parser.add_argument("--rdma-devices", nargs=2, metavar=("P_DEVICE", "D_DEVICE"),
                         help="Expected producer and consumer HCAs for --layerwise-mtp")
+    parser.add_argument("--require-packed-mla", action="store_true",
+                        help="Check FLASHMLA_SPARSE and fp8_ds_mla on both layerwise MTP endpoints")
     args = parser.parse_args(argv)
+    if args.require_packed_mla and not args.layerwise_mtp:
+        parser.error("--require-packed-mla requires --layerwise-mtp")
     if args.minimum_passed is not None and not 0 <= args.minimum_passed <= args.task_count:
         parser.error("--minimum-passed must be between 0 and --task-count")
     if args.mtp_layout in TP_EP_AXES:
@@ -638,10 +642,10 @@ def parse_args(argv=None):
 
 
 def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, device,
-                               task_count=DEFAULT_TASK_COUNT):
+                               task_count=DEFAULT_TASK_COUNT, require_packed_mla=False):
     """Validate a local log pair. Return counts, never requests or raw server logs."""
     from tools.vllm_model_suite import graph_evidence
-    from tools.vllm_parallel_profile import _layerwise_workers
+    from tools.vllm_parallel_profile import _layerwise_packed_mla, _layerwise_workers
 
     workers = _layerwise_workers(start, model, side, size, draft_width, device, require_rdma=True)
     producer = side == "prefill"
@@ -650,6 +654,11 @@ def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, de
         raise ValueError("expected Core 0.36 PCP graph override on the producer")
     graphs = graph_evidence(end, previous_log=start, expected_mode=mode)
     delta = end[len(start):]
+    inventory = {}
+    if require_packed_mla:
+        if re.search(r"\battention[ \t]*\|[ \t]*\d+[ \t]*\|", delta):
+            raise ValueError(f"{side} attention inventory changed during scoring")
+        inventory["packed_mla"] = _layerwise_packed_mla(start, side, workers)
     if ("Initializing Mooncake Transfer Engine worker " in delta
             or "The Mooncake Transfer Engine is using " in delta):
         raise ValueError(f"Mooncake {side} worker or protocol changed during scoring")
@@ -673,7 +682,7 @@ def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, de
         # This does not prove PIECEWISE coverage or change the strict verdict.
         observed &= graphs.get("coverage_issues", []) in ([], ["no PIECEWISE dispatch observed"])
     return dict(graphs=graphs, chat_window=window, core_pcp_restriction=override,
-                role_dispatch="PASS" if observed and not hits["NONE"] else "FAIL")
+                role_dispatch="PASS" if observed and not hits["NONE"] else "FAIL", **inventory)
 
 
 def _check_graph_rows(delta):
@@ -755,7 +764,7 @@ def validate(args):
         decode_window = result["speculative"]["request_window"]
     if args.layerwise_mtp:
         config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width,
-                      task_count=args.task_count)
+                      task_count=args.task_count, require_packed_mla=args.require_packed_mla)
         p = inspect_layerwise_endpoint(start, end, side="prefill", device=args.rdma_devices[0], **config)
         d = inspect_layerwise_endpoint(before, after, side="decode", device=args.rdma_devices[1], **config)
         if result["mooncake"]["engines_checked"] != {"prefill": 1, "decode": args.parallel_size}:
@@ -765,6 +774,10 @@ def validate(args):
         result["layerwise"] = dict(size=args.parallel_size, draft_width=args.draft_width,
                                    rdma_devices=args.rdma_devices, prefill=p,
                                    decode_dispatch=d["role_dispatch"], role_dispatch="PASS" if ok else "FAIL")
+        if args.require_packed_mla:
+            result["layerwise"]["packed_mla"] = {
+                "prefill": p.pop("packed_mla"), "decode": d["packed_mla"],
+            }
     elif args.graph_logs:
         from tools.vllm_model_suite import graph_evidence
 

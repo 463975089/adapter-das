@@ -121,6 +121,14 @@ python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
   --rdma-tx-counters tx.before tx.after --rdma-rx-counters rdma.before rdma.after
 ```
 
+验证稀疏 MLA 的打包 KV 时，两端服务使用
+`--attention-backend FLASHMLA_SPARSE --kv-cache-dtype fp8_ds_mla`。
+在分端检查命令和上面的联合验收命令中追加 `--require-packed-mla`。
+检查每端启动时的实际层表。主干和 MTP 自注意力必须由同一个已注册的
+Mooncake Worker 输出，进程号和并行组须匹配，两个角色都要标出指定后端与 KV 格式。
+索引器有独立的缓存格式，不计入这两行。计分期间若重新输出层表，需重新采集窗口。
+此检查不改变图覆盖和 RDMA 的通过条件。
+
 两端分开归档时，保留各自的图报告。对已有两端计数和两端日志的评测目录，
 将上述命令的 `--layerwise-mtp` 和 `--rdma-devices` 两行换成下列参数。
 缺少引擎、无外部 KV、草稿位置缺失或任意位置全程未被接受都会失败。

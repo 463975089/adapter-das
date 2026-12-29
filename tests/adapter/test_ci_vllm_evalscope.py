@@ -1232,7 +1232,7 @@ def _marked_window(start, delta, before, after, *, frontend="python", round_id="
     return start, start + delta + marker("after", after)
 
 
-def _layerwise_case(root, *, fault=None, full_only=True, task_count=32):
+def _layerwise_case(root, *, fault=None, full_only=True, task_count=32, packed=False):
     """Two real log shapes, including the producer rank-zero bootstrap server."""
     from tools import vllm_mooncake_probe as probe
 
@@ -1251,6 +1251,8 @@ def _layerwise_case(root, *, fault=None, full_only=True, task_count=32):
                     speculative_config=dict(method="mtp", num_speculative_tokens=3),
                     all2all_backend="deepep_high_throughput" if producer else "deepep_low_latency",
                     kv_transfer_config=cfg)
+        if packed:
+            opts.update(attention_backend="FLASHMLA_SPARSE", kv_cache_dtype="fp8_ds_mla")
         start, access, graph = _frontend_logs("python")
         start = "".join(line for line in start.splitlines(keepends=True)
                         if "Graph capturing finished" not in line)
@@ -1268,6 +1270,14 @@ def _layerwise_case(root, *, fault=None, full_only=True, task_count=32):
                 start += prefix + "The Mooncake Transfer Engine is using tcp as its protocol.\n"
             if fault != "protocol" or producer or not i:
                 start += prefix + "The Mooncake Transfer Engine is using rdma as its protocol.\n"
+        if packed:
+            # Core publishes its inventory once, not once for every EP rank.
+            row = f"(Worker_{rank}0_EP0 pid=30) INFO [utils.py:486]   attention | "
+            layer = "FLASHMLA_SPARSE [kv_cache=fp8_ds_mla] | model.layers."
+            start += row + "78 | " + layer + "[0-77].self_attn\n"
+            start += row + ("21 | DEEPSEEK_V32_INDEXER | "
+                            "model.layers.[0-74 (21)].self_attn.indexer.k_cache\n")
+            start += row + "1 | " + layer + "[78].mtp_block.self_attn\n"
         if producer:
             if fault not in ("override", "mixed_prefill"):
                 start += ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
@@ -1323,6 +1333,85 @@ def _layerwise_case(root, *, fault=None, full_only=True, task_count=32):
             "--graph-logs", "d.start", "d.end", "--rdma-devices", "p", "d",
             "--parallel-size", "2", "--draft-width", "3", "--mooncake-metrics", *paths,
             "--rdma-tx-counters", "p0.port", "p1.port", "--rdma-rx-counters", "d0.port", "d1.port"]
+
+
+@pytest.mark.parametrize("side", ["p", "d"])
+@pytest.mark.parametrize("fault", [
+    None, "foreign_pid", "foreign_rank", "split", "other_backend", "other_kv", "no_draft",
+    "untagged", "wrong_startup", "wrong_cli", "wrong_draft", "wrong_draft_kv", "late_inventory",
+])
+def test_layerwise_packed_mla_binds_both_inventories(tmp_path, monkeypatch, side, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    argv = _layerwise_case(tmp_path, packed=True, full_only=False)
+    args = suite.parse_args(argv + ["--require-packed-mla"])
+    rank = "PCP" if side == "p" else "DP"
+    for phase in ("start", "end"):
+        path = tmp_path / f"{side}.{phase}"
+        text = path.read_text()
+        draft = next(line for line in text.splitlines() if "mtp_block" in line)
+        if fault == "late_inventory" and phase == "end":
+            records = text.splitlines(keepends=True)
+            records.insert(-1, draft + "\n")
+            text = "".join(records)
+        if fault == "wrong_startup":
+            text = text.replace("'kv_cache_dtype': 'fp8_ds_mla'", "'kv_cache_dtype': 'auto'")
+        if fault == "wrong_cli":
+            text = text.replace("'attention_backend': 'FLASHMLA_SPARSE'",
+                                "'attention_backend': 'TRITON_MLA'")
+        if fault == "wrong_draft":
+            text = text.replace("'method': 'mtp'", "'method': 'mtp', 'attention_backend': 'FLASHMLA'")
+        if fault == "wrong_draft_kv":
+            text = text.replace("'method': 'mtp'", "'method': 'mtp', 'kv_cache_dtype': 'bfloat16'")
+        if fault in ("foreign_pid", "foreign_rank"):
+            old = f"Worker_{rank}0_EP0 pid=30) INFO [utils.py:"
+            new = (old.replace("pid=30", "pid=77") if fault == "foreign_pid"
+                   else old.replace("0_EP0", "1_EP1"))
+            text = text.replace(old, new)
+        replacement = {
+            "split": draft.replace("0_EP0 pid=30", "1_EP1 pid=31"),
+            "other_kv": draft.replace("fp8_ds_mla", "fp8_e4m3"),
+            "other_backend": draft.replace("FLASHMLA_SPARSE", "ROCM_AITER_MLA_SPARSE"),
+            "no_draft": "",
+            "untagged": draft.replace(" [kv_cache=fp8_ds_mla]", ""),
+        }.get(fault, draft)
+        path.write_text(text.replace(draft, replacement))
+    if fault:
+        with pytest.raises(ValueError, match="attention|packed MLA"):
+            suite.validate(args)
+    else:
+        report = suite.validate(args)
+        assert suite.passed(args, report)
+        assert report["layerwise"]["packed_mla"] == {
+            name: {"target": "FLASHMLA_SPARSE", "draft": "FLASHMLA_SPARSE"}
+            for name in ("prefill", "decode")
+        }
+
+
+@pytest.mark.parametrize("value", [
+    "'attention_backend': 'flashmla_sparse'",
+    "'attention_backend': 'auto'",
+    "'attention_config': AttentionConfig(backend=<AttentionBackendEnum.FLASHMLA_SPARSE: "
+    "'vllm.v1.attention.backends.mla.flashmla_sparse.FlashMLASparseBackend'>)",
+    "'attention_config': {'backend': 'TRITON_MLA', "
+    "'backend_per_kind': {'mla_attention': 'FLASHMLA_SPARSE'}}",
+])
+def test_layerwise_packed_mla_core_backend_selection(tmp_path, value):
+    from tools.vllm_parallel_profile import check_layerwise_startup
+
+    _layerwise_case(tmp_path, packed=True)
+    log = (tmp_path / "d.start").read_text().replace("'attention_backend': 'FLASHMLA_SPARSE'", value)
+    assert check_layerwise_startup(log, SpeculativeWindowTests.model, "decode", 2, 3, "d",
+                                   require_packed_mla=True) == 2
+
+
+def test_packed_mla_requires_layerwise_endpoints():
+    from tools import vllm_evalscope as suite
+
+    with pytest.raises(SystemExit) as exc:
+        suite.parse_args(["run", "--model", "m", "--require-packed-mla"])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("full_only", [False, True])

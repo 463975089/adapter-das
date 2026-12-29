@@ -591,6 +591,8 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
             # language_model to distinguish the target instead.
             hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
             role = "draft" if match[2] or hybrid_draft else "target"
+            if worker_pids is not None and not dense_mla and worker not in identities:
+                raise SuiteError(f"{kind} attention row belongs to an unexpected worker")
             if dense_mla:
                 if worker not in identities:
                     raise SuiteError("DCP attention requires a worker from this engine's TP+EP groups")

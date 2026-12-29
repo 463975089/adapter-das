@@ -188,35 +188,6 @@ def sweep_suffixes(fetch, generate, tokens, tail, unit):
                 verdict="PASS" if all(r["verdict"] == "PASS" for r in rows) else "FAIL")
 
 
-def _dcp_attention_requests(options, spec):
-    """Resolve Core's dense MLA target and draft requests before checking worker rows."""
-    def backend(value):
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            raise ValueError("invalid attention backend")
-        return None if value.lower() == "auto" else value.upper()
-
-    config = options.get("attention_config", {})
-    if not isinstance(config, dict) or not isinstance(config.get("backend_per_kind", {}), dict):
-        raise ValueError("invalid attention configuration")
-    target = backend(config.get("backend"))
-    if options.get("attention_backend") is not None:
-        if target is not None:
-            raise ValueError("attention_backend and attention_config.backend are mutually exclusive")
-        target = backend(options["attention_backend"])
-    draft = backend(spec.get("attention_backend"))
-    # The draft replaces only the global backend. Core's group selector runs
-    # afterwards on both models and accepts concrete enum names, not 'auto'.
-    kinds = config.get("backend_per_kind", {})
-    if "mla_attention" in kinds:
-        mla = backend(kinds["mla_attention"])
-        if mla is None:
-            raise ValueError("expected a concrete MLA backend override")
-        return mla, mla
-    return target, draft
-
-
 def _dcp_launch(log, model, port, tp, backend):
     """Require a single homogeneous dense MLA engine before sending any requests."""
     from tools import vllm_model_suite as suite, vllm_parallel_profile as profile
@@ -247,7 +218,7 @@ def _dcp_launch(log, model, port, tp, backend):
             or options.get("kv_cache_dtype", "auto") not in ("auto", "bfloat16")
             or spec.get("kv_cache_dtype") not in (None, "auto", "bfloat16")):
         raise ValueError("DCP dense MLA probe requires auto or BF16 KV")
-    requested_attention, requested_draft = _dcp_attention_requests(options, spec)
+    requested_attention, requested_draft = profile.mla_attention_requests(options, spec)
     attention = suite._attention_evidence(
         text, requested_attention, mtp=True, dense_mla=True,
         worker_pids=groups["worker_pids"],
