@@ -895,14 +895,18 @@ def check_mtp(case, server, output, base, name, *, before=None):
         time.sleep(1)
 
 
+def auto_fit_decisions(log):
+    return [line.strip() for line in log.splitlines()
+            if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+
+
 def auto_fit_evidence(models, name, log):
     """Use the served value after warmup, including any extensible KV re-fit."""
     lengths = [row.get("max_model_len") for row in models.get("data", [])
                if isinstance(row, dict) and row.get("id") == name]
     if len(lengths) != 1 or type(lengths[0]) is not int or lengths[0] <= 0:
         raise SuiteError("missing or ambiguous served max_model_len")
-    decisions = [line.strip() for line in log.splitlines()
-                 if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+    decisions = auto_fit_decisions(log)
     if not decisions:
         raise SuiteError("missing engine auto-fit decision")
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
@@ -1446,8 +1450,18 @@ def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
              for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
-                         *_PREFIX_GATES)
+                         "context-limit", *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
+    if "context-limit" in gates or any("context_length" in arm for arm in (first, second)):
+        from tools.vllm_context_limit import verify_receipt
+
+        try:
+            if first.get("served_model_name") == second.get("served_model_name"):
+                raise ValueError("auto-fit pair reused one service alias")
+            for arm in (first, second):
+                verify_receipt(arm)
+        except ValueError:
+            gates["context-limit"] = "FAIL"
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
     if gates.get("aiter-experts") == "PASS":
@@ -1955,6 +1969,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             if "aiter_experts" in runtime:
                 result["gates"]["aiter-experts"] = "PASS"
             if case.get("max_model_len") == -1:
+                result["gates"]["context-limit"] = "FAIL"
                 result["context_length"] = auto_fit_evidence(
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
             result["gates"]["G1-launch"] = "PASS"
@@ -2073,6 +2088,12 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                         vllm_observation._validate_gsm8k(result["observation"]["gsm8k"], "candidate")
                 except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
                     result["observation_error"] = str(exc)
+            if case.get("max_model_len") == -1:
+                # Run after scoring. The overflow control intentionally returns 400.
+                from tools import vllm_context_limit
+
+                result["context_limit"] = vllm_context_limit.run(name, port, result["context_length"]["served"])
+                result["gates"]["context-limit"] = result["context_limit"]["verdict"]
             if server.process.poll() is not None:
                 raise SuiteError("server exited before validation finished")
         result["verdict"] = "PASS" if all(state == "PASS" for state in result["gates"].values()) else "FAIL"

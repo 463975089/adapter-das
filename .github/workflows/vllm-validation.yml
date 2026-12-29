@@ -358,7 +358,10 @@ jobs:
               value = validate_pp_mtp(value, path.parent, suite)
           if suite.startswith('vllm-kv-'):
               target = suite.removeprefix('vllm-kv-')
+              models = value.get('models')
+              gates = models.get('q3-fp8') if isinstance(models, dict) else None
               if (value.get('target_arch') != target or value.get('observed_architectures') != [target]
+                      or not isinstance(gates, dict) or gates.get('context-limit') != 'PASS'
                       or value.get('status') != 'VERIFIED' or value.get('items') != {'q3-fp8': 'PASS'}):
                   value.update(verdict='FAIL', items={'q3-fp8': 'FAIL'})
                   value.setdefault('status', 'MISSING_EVIDENCE')

@@ -872,6 +872,33 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 须另记一组结果。探针要求输入至少六个匹配单元，单元至少十个 token，以免预热生成
 填满下一单元。此限制只适用于探针。任一检查失败时保留失败状态。
 
+### 核验自动长度的实际边界
+
+`tools.vllm_model_suite` 对 `max_model_len=-1` 的用例执行 `context-limit` 检查。
+该项安排在精度、图调度及其他采样窗口之后。先记录 Core 的自动调整决策和
+`/v1/models` 中的有效上限 L，再对同一个服务发送两条原始 token ID 请求。
+
+1. 输入 L−1 个 token 并要求生成 1 个。核对 HTTP 200、完整回显的输入 ID、
+   输出 ID 个数、停止原因和实际用量。拒绝截断或补入特殊 token。
+2. 输入 L 个 token 并继续要求生成 1 个。核对 HTTP 400 和明确的长度拒绝原因。
+   其他参数错误、连接异常或缺失记录都不能通过。
+
+默认图和 eager 的剩余显存可能不同。两组分别以自己的最终上限为准，验收会
+核对启动别名、命令、有效长度和计数。FP8 KV 验收还会重新读取两侧的启动日志。
+探针以本机服务的分词器生成有效 ID 序列，独立测试容量。长文检索和答案质量
+另用下文的 `tools.vllm_long_context` 和 HumanEval 验证。
+
+已有独占服务时，可从 Adapter 根目录执行以下命令。示例服务的模型 ID 为
+`/llm-models-qua/Hy4.1-flash/Hy4.1-flash-Channel-INT4-w4a8`，有效长度为 131072。
+指定过 `--served-model-name` 时使用该别名。此检查会占用一条接近满长度的请求，
+请勿在共有流量上执行。
+
+```bash
+python -m tools.vllm_context_limit \
+  --model /llm-models-qua/Hy4.1-flash/Hy4.1-flash-Channel-INT4-w4a8 \
+  --port 39921 --limit 131072
+```
+
 ### 长输入检索与前缀复用
 
 在独占的单引擎服务上单独计量。模型目录需要 `tokenizer.json`，服务需开启

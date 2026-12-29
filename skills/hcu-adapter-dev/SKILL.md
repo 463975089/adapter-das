@@ -257,6 +257,12 @@ gfx938 的可扩展 KV 回归要覆盖 TP1 和 TP2。使用带线性注意力的
 用户配置判断。覆盖 TP1、TP2+EP、TP4、不同显存容量和非线性注意力模型，
 用 `--max-model-len -1`、默认图和 MTP3 核对提交 KV 后的长请求和缓存容量。
 
+对 `--max-model-len -1`，用 `tools.vllm_model_suite` 的 `context-limit` 核对
+每个进程图捕获后的实际长度。独立复核用 `python -m tools.vllm_context_limit`，
+传入服务别名和有效上限 L。正例须逐个核对 L−1 个输入 ID 和 1 个输出的用量，
+负例须确认为超限 1 个 token。将预期的 400 请求放在计分窗口之外。
+各组单独保留服务身份、自动调整日志和上限证据，禁止跨前端或模式借用结果。
+
 扩展上下文时，先核对 `/v1/models` 的有效长度，再用独占服务运行
 `python -m tools.vllm_long_context`。详见 `docs/frameworks/vllm-ci-gates.md`。
 同时给出实际输入、生成上限、实际生成、停止原因、精确检索、换题和换盐命中数。

@@ -24,6 +24,82 @@ GRAPH_LOG = ("Graph capturing finished in 2 secs\n- Mode: FULL_AND_PIECEWISE\n"
 
 
 class KVQualificationTests(unittest.TestCase):
+    def test_exact_context_and_first_overflow(self):
+        from tools import vllm_context_limit as check
+
+        def exercise(fault=None):
+            def send(path, body):
+                if path == "/v1/models":
+                    rows = [{"id": "served", "max_model_len": 8}]
+                    if fault == "duplicate":
+                        rows *= 2
+                    return 200, {"data": rows}
+                if path == "/tokenize":
+                    return 200, {"tokens": [True] if fault == "bad-id" else [3, 7, 8]}
+                self.assertEqual(path, "/v1/completions")
+                self.assertFalse(body["add_special_tokens"])
+                self.assertEqual(body["max_tokens"], 1)
+                if len(body["prompt"]) == 8:
+                    self.assertEqual(body["prompt"], [3, 7, 8, 3, 7, 8, 3, 7])
+                    if fault in ("rust", "other-length", "other-param"):
+                        n = 7 if fault == "other-length" else 8
+                        param = "input_tokens" if fault != "other-param" else "max_tokens"
+                        msg = (f"This model's maximum context length is {n} tokens. However, your "
+                               f"prompt fills it with {n} input tokens, leaving no room for output tokens.")
+                        return 400, {"error": {"message": msg, "param": param}}
+                    msg = "max_tokens must be at least 1, got 0. (parameter=max_tokens, value=0)"
+                    if fault == "unrelated":
+                        msg = "unsupported parameters"
+                    return 200 if fault == "overflow" else 400, {"error": {"message": msg}}
+                self.assertEqual(body["prompt"], [3, 7, 8, 3, 7, 8, 3])
+                choice = dict(token_ids=[9], finish_reason="length", prompt_token_ids=body["prompt"])
+                usage = dict(prompt_tokens=7, completion_tokens=1, total_tokens=8)
+                if fault == "truncated":
+                    choice["prompt_token_ids"] = body["prompt"][:-1]
+                if fault == "substitution":
+                    choice["prompt_token_ids"] = [3] * 7
+                if fault == "count":
+                    usage["completion_tokens"] = True
+                if fault == "no-output":
+                    choice["token_ids"] = []
+                if fault == "finish":
+                    choice["finish_reason"] = "stop"
+                return 200, dict(model="other" if fault == "model" else "served", choices=[choice], usage=usage)
+
+            return check.measure("served", 8, send)
+
+        receipt = exercise()
+        self.assertEqual(receipt["verdict"], "PASS")
+        self.assertEqual(receipt["overflow_prompt_tokens"], 8)
+        self.assertEqual(receipt["overflow_reason"], "zero_output_budget")
+        self.assertEqual(exercise("rust")["overflow_reason"], "prompt_fills_context")
+        for fault in ("duplicate", "bad-id", "unrelated", "overflow", "other-length", "other-param",
+                      "truncated", "substitution",
+                      "count", "finish", "no-output", "model"):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                exercise(fault)
+
+    def test_auto_fit_is_checked_in_both_arms(self):
+        from ci.vllm_l2_report import _required_gates
+
+        self.assertIn("context-limit", _required_gates(dict(max_model_len=-1)))
+        self.assertNotIn("context-limit", _required_gates(dict(max_model_len=4096)))
+        case = dict(gates={"context-limit": "PASS"}, served_model_name="cold",
+                    command=["--served-model-name", "cold", "--max-model-len", "-1"],
+                    context_length=dict(served=8, requested=-1, decisions=["auto-fit"]),
+                    context_limit=dict(model="cold", verdict="PASS", prompt_tokens=7, completion_tokens=1,
+                                       total_tokens=8, overflow_status=400, overflow_prompt_tokens=8,
+                                       prompt_ids_verified=True, overflow_reason="zero_output_budget"))
+        other = dict(case, served_model_name="second",
+                     command=["--served-model-name", "second", "--max-model-len", "-1"],
+                     context_limit=dict(case["context_limit"], model="second"))
+        self.assertEqual(suite._paired_gates(other, case)["context-limit"], "PASS")
+        for altered in (other, dict(gates={}), dict(case, context_limit=None), dict(case, command=[]),
+                        dict(case, context_limit=dict(case["context_limit"], prompt_ids_verified=1)),
+                        dict(case, context_limit=dict(case["context_limit"], completion_tokens=True))):
+            with self.subTest(arm=altered):
+                self.assertEqual(suite._paired_gates(other, altered)["context-limit"], "FAIL")
+
     def test_manual_choices_are_restricted_to_one_device(self):
         workflows = ROOT / ".github/workflows"
         pr = (workflows / "pr-hcu-test.yml").read_text(encoding="utf-8")
@@ -51,8 +127,10 @@ class KVQualificationTests(unittest.TestCase):
         lane = "vllm-kv-gfx936"
         env = dict(os.environ, HCU_ADAPTER_HOST="none", SUITE=lane, OUTCOME="success")
         receipt = dict(verdict="PASS", status="VERIFIED", items={"q3-fp8": "PASS"},
+                       models={"q3-fp8": {"context-limit": "PASS"}},
                        target_arch="gfx936", observed_architectures=["gfx936"])
-        for value in (None, dict(receipt, observed_architectures=["gfx938"]), receipt):
+        for value in (None, dict(receipt, observed_architectures=["gfx938"]), dict(receipt, models={}),
+                      dict(receipt, models={"q3-fp8": {"context-limit": "FAIL"}}), receipt):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp) / "results" / lane
                 if value:
@@ -92,16 +170,31 @@ class KVQualificationTests(unittest.TestCase):
             self.assertEqual((case["id"], case["kv_cache_dtype"], devices), ("q3-fp8", "fp8", [7]))
             self.assertTrue(case["verify_graphs"])
             self.assertEqual(case["attention_backend"], "FLASH_ATTN")
-            log = f"Initializing a V1 LLM engine dtype=torch.bfloat16, kv_cache_dtype={fmt}\n"
+            alias = "test-eager" if case["eager"] or fault == "same-alias" else "test-default"
+            owner = "different-run" if not case["eager"] and fault == "foreign-log" else alias
+            log = (f"Initializing a V1 LLM engine dtype=torch.bfloat16, kv_cache_dtype={fmt}, "
+                   f"served_model_name={owner}, enable_prefix_caching=True\n")
+            log += "Auto-fit max_model_len: full context fits\n"
             row = (f"(EngineCore pid=17) INFO attention | 36 | FLASH_ATTN [kv_cache={fmt}] | "
                    "model.layers.[0-35].self_attn.attn\n")
             record = dict(id=case["id"], devices=devices, architectures=[arch], fp8_weights=False, rust_requested=False,
                           requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256="same",
                           runtime=dict(dtype="bfloat16", kv_cache_dtype=fmt), graph_probes=[" 3", " 9"],
-                          command=suite.server_argv(case, root, 8000, "test"), verdict="PASS",
+                          command=suite.server_argv(case, root, 8000, alias), verdict="PASS",
                           gates=dict.fromkeys(suite.GATES, "PASS"),
                           responses={g: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]}
                                      for g in suite.GATES[1:]})
+            # A different amount of KV memory can remain after graph capture.
+            length = 40960 if case["eager"] else 32768
+            record.update(served_model_name=alias,
+                          context_length=dict(requested=-1, served=length,
+                                              decisions=suite.auto_fit_decisions(log)),
+                          context_limit=dict(model=alias, verdict="PASS", prompt_ids_verified=True,
+                                             overflow_reason="zero_output_budget",
+                                             prompt_tokens=length - 1, completion_tokens=1,
+                                             total_tokens=length, overflow_status=400,
+                                             overflow_prompt_tokens=length))
+            record["gates"]["context-limit"] = "PASS"
             if case["eager"]:
                 if fault == "wrong-kv":
                     record["runtime"]["kv_cache_dtype"] = "auto"
@@ -131,7 +224,19 @@ class KVQualificationTests(unittest.TestCase):
             (out / "server.log").write_bytes((log + row).encode())
             # Alter only the persisted receipt to exercise the report's independent replay.
             saved = dict(record)
+            if case["eager"] and fault == "old-eager":
+                saved.pop("context_limit")
             if not case["eager"]:
+                if fault == "overflow":
+                    saved["context_limit"] = dict(record["context_limit"], overflow_status=200)
+                if fault == "alias":
+                    saved["context_limit"] = dict(record["context_limit"], model="other")
+                if fault == "old-default":
+                    saved.pop("context_limit")
+                if fault == "auto-fit":
+                    saved["context_length"] = dict(record["context_length"], decisions=["another process"])
+                if fault == "stale-length":
+                    saved["context_length"] = dict(record["context_length"], served=40960)
                 window = record["probe_graph_window"]
                 if fault == "missing-window":
                     saved.pop("probe_graph_window")
@@ -178,6 +283,8 @@ class KVQualificationTests(unittest.TestCase):
 
     def test_reject_wrong_runner_weights_or_incomplete_pair(self):
         for fault in ("wrong-runner", "int8", "wrong-kv", "wrong-device", "no-graphs", "parity",
+                      "overflow", "alias", "foreign-log", "same-alias", "old-eager", "old-default",
+                      "auto-fit", "stale-length",
                       "missing-window", "offset", "digest", "single-mode", "missing-g5",
                       "wrong-eager-backend", "no-eager-layer", "wrong-default-layer-kv", "wrong-default-config"):
             with self.subTest(fault=fault):
