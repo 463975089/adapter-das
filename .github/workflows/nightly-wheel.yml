@@ -123,6 +123,8 @@ jobs:
           if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
           if [[ "${BUILD_VLLM}" == "1" ]]; then
             bash third_party/vllm/build_wheel.sh
+            export DAS_BUILD_STAMP="$(cat dist/.das_build_stamp)"
+            bash packaging/build.sh
           else
             bash packaging/build.sh
           fi

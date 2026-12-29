@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #
-# Generic Linux build helper: prepares the DTK toolchain, then calls
-# packaging/build.sh --with-vllm. manylinux repair is intentionally a separate
-# OS/glibc-specific step (`repair_manylinux.py`).
+# Generic Linux build helper for the raw vLLM wheel only. It does not build the
+# adapter or sgl-kernel and does not run manylinux repair.
 #   cd <adapter-das checkout>
 #   bash third_party/vllm/build_wheel.sh
 #
@@ -105,9 +104,9 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
 git config --file "$HOME/.gitconfig" --add safe.directory "$REPO_ROOT"
 
 # --- vLLM build inputs: five HCU architectures supported by hcu.patch ---
-: "${AMDGPU_TARGETS:=gfx928;gfx92a;gfx936;gfx938;gfx946}"
 : "${VLLM_AMDGPU_TARGETS:=gfx928;gfx92a;gfx936;gfx938;gfx946}"
-export AMDGPU_TARGETS VLLM_AMDGPU_TARGETS
+export AMDGPU_TARGETS="$VLLM_AMDGPU_TARGETS"
+export VLLM_AMDGPU_TARGETS
 : "${MAX_JOBS:=32}"
 : "${CARGO_BUILD_JOBS:=16}"
 export MAX_JOBS CARGO_BUILD_JOBS
@@ -122,11 +121,13 @@ export DAS_PLATFORM_TAG="dtk${DAS_DTK_TAG#dtk}.${TORCH_TAG}"
 
 echo "DAS_PLATFORM_TAG=$DAS_PLATFORM_TAG"
 echo "DAS_BUILD_STAMP=$DAS_BUILD_STAMP"
+mkdir -p dist
+printf '%s\n' "$DAS_BUILD_STAMP" > dist/.das_build_stamp
 
-# --- Build raw vLLM + adapter + kernel wheels; repair manylinux separately ---
-args=(--with-vllm)
+# --- Build raw vLLM wheel only; adapter/kernel and manylinux are separate ---
+args=()
 if [[ -n "${VLLM_MIRROR:-}" ]]; then
-  args+=(--vllm-mirror="$VLLM_MIRROR")
+  args+=(--mirror "$VLLM_MIRROR")
 fi
-bash packaging/build.sh "${args[@]}"
+python3 third_party/vllm/build.py "${args[@]}"
 ls -lh dist/vllm-*.whl
