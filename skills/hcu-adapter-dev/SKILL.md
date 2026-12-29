@@ -1787,7 +1787,9 @@ modify vLLM's shared installation.
 ## vLLM 0.36 权重加载和升级验证
 
 - 日常使用官方 `vllm serve /models/Qwen3-8B`。不要默认加加载参数、平台选择变量或可见卡掩码。CI 仅在隔离并发作业时指定分配的卡。按实际挂载点确认文件系统，不能根据目录名或卡型猜测。
+- 注意力后端和量化适配保留 Core 的权重读取配置。未指定策略时保留 `None`，让 Core 根据文件系统和主存选择。不要从模型名称或卡型推断存储。对模型配置改写的回归测试应构造真实 `DefaultModelLoader`，覆盖默认、显式多线程、lazy、prefetch 和 eager。
 - 对同一个 checkpoint、精度、TP、图模式和 KV 预算轮换四组。默认不传参数，多线程只传 `--model-loader-extra-config '{"enable_multithread_load":true}'`，预取只传 `--safetensors-load-strategy prefetch`，顺序读只传 `--safetensors-load-strategy eager`。多线程默认 8 个线程，受分片数限制。禁止与 prefetch 或 eager 组合。加载 eager 不关闭图，不能换成 `--enforce-eager`。
+- 主干和 MTP 草稿分别记录权重加载、MoE 后端与量化格式。草稿省略 `moe_backend` 时继承主干设置。主干指定 `deep_gemm` 且草稿使用 Core INT8 时，用草稿 `"moe_backend":"auto"` 避免传入不支持的后端。先检查展开或重排后的权重大小，再分配并行任务。预取耗时、最慢 rank 的模型加载耗时和服务就绪耗时要分别记录。
 - 本地 NVMe 保留默认。两台机器 Qwen3-8B 的 8 线程比预取快 0.01–0.72 秒，35B MoE 换卡后排序会反转。ParaStor 上 8B 预取约 137–140 秒，多线程约 140–185 秒，主机内存足够时优先试顺序读（11–17 秒）。按并发 rank、同时启动实例和最大分片预留主机内存。更换文件系统、存储负载、分片或版本后重测。
 - 区分权重读取、模型初始化、编译、就绪和第一条有效回复。记录实际命中日志、缓存冷热和 HumanEval 32 逐题差异，不能相加重叠阶段或把预取线程耗时当权重耗时。单次最快不改变全局默认。新策略必须通过同一批功能和精度检查。
 - 同配置复用一个服务完成健康检查、短长请求、图回放和精度。不同配置同时占用独立空闲卡，避免共享盘被并发读取压满。多轮同权重且显存充足可复用官方 `vllm preload` 和 `--load-format ipc_cache`。校验命中、禁用静默回退、单列守护进程初始化时间，结束时只回收本作业的服务、守护进程和私有缓存。

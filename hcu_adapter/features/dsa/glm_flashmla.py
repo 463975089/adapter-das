@@ -121,12 +121,6 @@ def configure(config, architecture):
         if draft.hf_text_config is original_draft:
             draft.hf_text_config = selected_draft
 
-    load = config.load_config
-    if load.load_format in ("auto", "safetensors") and load.safetensors_load_strategy is None:
-        # Read each shard sequentially instead of faulting pages separately
-        # from every TP worker on storage with expensive random reads.
-        load.safetensors_load_strategy = "eager"
-
     compiler = config.compilation_config.inductor_compile_config
     compiler["combo_kernels"] = False
     compiler["benchmark_combo_kernel"] = False
