@@ -17,6 +17,34 @@ import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
+
+def _vllm_host_exclusions():
+    """vLLM-host modules/tests stay with the vLLM lane (see the manifest).
+
+    Without them a module-level vllm import the image's vllm cannot satisfy
+    fails collection, and a collection error fails this whole lane before
+    tests/adapter/conftest.py gets a chance to skip the file.
+    """
+    manifest = os.path.join(
+        ROOT, "tests", "manifests", "sglang_lane_vllm_host_exclusions.txt"
+    )
+    args = []
+    if not os.path.isfile(manifest):
+        return args
+    with open(manifest, encoding="utf-8") as handle:
+        for line in handle:
+            entry = line.split("#", 1)[0].strip()
+            if not entry:
+                continue
+            kind, _, target = entry.partition(" ")
+            target = target.strip()
+            if kind == "ignore":
+                args.append("--ignore=%s" % target)
+            elif kind == "deselect":
+                args += ["--deselect", target]
+    return args
+
+
 rc = subprocess.call(
     [
         sys.executable,
@@ -29,6 +57,7 @@ rc = subprocess.call(
         "-q",
         "--no-header",
         "--tb=short",
+        *_vllm_host_exclusions(),
     ],
     cwd=ROOT,
 )
