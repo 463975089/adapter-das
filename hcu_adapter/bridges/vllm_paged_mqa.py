@@ -64,6 +64,16 @@ def aiter_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
     )
 
 
+def deepgemm_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
+                             schedule_metadata, max_model_len, indices=None):
+    from hcu_adapter.kernels.vllm_paged_mqa_deepgemm import fp32_paged_mqa_logits
+
+    return fp32_paged_mqa_logits(
+        q, kv_cache, weights, context_lens, block_tables, schedule_metadata,
+        max_model_len, indices=indices,
+    )
+
+
 def get_paged_mqa_provider():
     """Return paired scheduler/scorer at model construction (also in workers).
 
@@ -77,6 +87,15 @@ def get_paged_mqa_provider():
     backend = hcu_config.load()["ops"].get(OP, "aiter")
     if backend == "aiter":
         metadata, scorer = get_triton_paged_mqa_metadata, aiter_paged_mqa_logits
+    elif backend == "deepgemm":
+        from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+        # The DTK schedule depends on sanitized device lengths. Construct
+        # it inside the scorer and capture it with the actual kernel.
+        metadata = get_triton_paged_mqa_metadata
+        if not vllm_custom_ops_allowed():
+            backend = "triton"
+        scorer = deepgemm_paged_mqa_logits if backend == "deepgemm" else triton_paged_mqa_logits
     elif backend == "triton":
         metadata, scorer = get_triton_paged_mqa_metadata, triton_paged_mqa_logits
     elif backend == "emu":

@@ -24,6 +24,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   仅将真正执行 DeepGEMM 的设备计入后端验证。其他设备验证保留原实现。
   C4 保留官方已有的原生分派，仅将 Torch 回退接到公共接口。依赖 Core
   `prefill_logits_provider` 参数的旧 LightOp 路径单独判定。
+  对分页 MQA，从缓存写入方确认整页行优先键和页尾缩放，再复用
+  `hcu_adapter.bridges.vllm_paged_mqa.get_paged_mqa_provider()`。
+  不凭 shape 推测字节布局，分别验证空行、跨页、页跨度、无效列和输出所有权。
 - 服务命令默认省略 `speculative-config` 中的 `moe_backend`，让 MTP 继承主干配置。
   主干指定了后端时，先核对草稿的实际权重与后端兼容性。只有需要独立选路时才写
   `"moe_backend":"auto"`，在验证记录中贴出同一权重的选择依据和对照结果。

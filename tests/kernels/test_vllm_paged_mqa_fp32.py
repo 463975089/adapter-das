@@ -290,7 +290,7 @@ def test_triton_unsupported_native_faces_keep_generic_abi(face, device):
                                rtol=1e-4, atol=2e-4)
 
 
-@pytest.mark.parametrize("backend", ["default", "emu", "triton", "aiter"])
+@pytest.mark.parametrize("backend", ["default", "emu", "triton", "aiter", "deepgemm"])
 def test_provider_getter_is_framework_free_in_fresh_interpreter(tmp_path, backend):
     import json
     import os
@@ -316,6 +316,7 @@ assert registry.get('vllm_paged_mqa_logits')['implementation'] == sys.argv[2]
 assert not {'torch', 'vllm', 'sglang'}.intersection(sys.modules)
 """
     env = dict(os.environ, HCU_CONFIG=str(config))
+    env["VLLM_HCU_USE_CUSTOM_OPS"] = "1"
     env.pop("HCU_DISABLE_OPS", None)
     completed = subprocess.run([sys.executable, "-I", "-S", "-c", source,
                                 str(Path(__file__).resolve().parents[2]), "aiter" if backend == "default" else backend],

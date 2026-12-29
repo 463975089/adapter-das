@@ -268,13 +268,14 @@ Non-paged FP8 MQA scores with absolute key positions
 
 ## vllm_paged_mqa_logits
 
-vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales
+vLLM/plugin non-MX row-major page64 FP8 MQA with FP32 page-tail scales
 
 | 档位 | 状态 / 备注 |
 |---|---|
 | triton | candidate Opt-in existing official vLLM Triton |
 | emu | candidate Explicit HCU page64/D128 next_n=1 pr |
 | aiter | candidate Default HCU AITER Opus page64 provid |
+| deepgemm | candidate gfx936/gfx938. Fallback uses Triton. |
 
 路由变量：（auto）
 

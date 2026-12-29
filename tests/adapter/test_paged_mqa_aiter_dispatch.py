@@ -129,7 +129,7 @@ def test_native_api_capability_and_error_policy(monkeypatch, dispatch, kind, con
         assert len(fallback_calls) == 1 and not native_calls
 
 
-@pytest.mark.parametrize("backend", ["emu", "aiter", "triton"])
+@pytest.mark.parametrize("backend", ["emu", "aiter", "triton", "deepgemm"])
 @pytest.mark.parametrize("prefill", ["core", "deepgemm"])
 def test_ui_export_load_provider_round_trip(monkeypatch, tmp_path, backend, prefill):
     from hcu_adapter.bridges import vllm_paged_mqa as bridge
@@ -165,6 +165,7 @@ console.log(buildYaml({vllm_paged_mqa_logits: paged, vllm_prefill_mqa_logits: pr
         "emu": bridge.fp8_fp4_paged_mqa_logits,
         "aiter": bridge.aiter_paged_mqa_logits,
         "triton": bridge.triton_paged_mqa_logits,
+        "deepgemm": bridge.deepgemm_paged_mqa_logits,
     }
     assert scorer is expected[backend]
 

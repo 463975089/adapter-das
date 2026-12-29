@@ -1,4 +1,4 @@
-# vLLM 0.36 非分页 FP8 MQA 预填充
+# vLLM 0.36 FP8 MQA 预填充与分页评分
 
 ## 选择后端
 
@@ -67,3 +67,32 @@ gfx938 的第一条测试禁止回退，逐项核对绝对列、掩码、FP32 �
 TopK 和三次变输入图重放。其他架构验证保留原实现。第二条独立检查 C4 图。
 Core 对部分点积使用 BF16，真实输入的 TopK 边界可能发生变化。
 切换部署默认值前需对同一模型、权重、请求和服务参数分别评测准确率与性能。
+
+## Page64
+
+分页评分沿用 `hcu_adapter.bridges.vllm_paged_mqa.get_paged_mqa_provider()`。
+默认 AITER。只有已确认写入布局的调用方才能选择下面的配置。若同时配置预填充，
+将两个键写在同一个 `ops` 下。
+
+```yaml
+version: 1
+ops:
+  vllm_paged_mqa_logits: deepgemm
+```
+
+适用于 gfx936 和 gfx938，每页先按行写入 64 × 128 字节的 E4M3FN 键，再写
+64 个 FP32 缩放值。仅凭张量形状不能识别实际写入顺序，不能传入 SHUFFLE、
+逐 token 交错的缩放或 MX 数据。此配置不会改变 GLM 的 SHUFFLE 解码路径。
+请求的查询形状为 [B,1,H,128]，H 为 32 或 64，评分宽度按 64 对齐。
+DTK 的 `get_paged_mqa_logits_metadata` 和 `fp8_fp4_paged_mqa_logits`
+在同一张图中执行。输出为独立的 FP32 张量，超出行有效长度的列填零。
+这里不会调用旧的 `paged_mqa_logits`。
+
+关闭总控、缺少该接口或原生约束不满足时，沿用现有 Triton 入口的能力判断。
+显式禁用分页算子时，沿用该入口原有的启动拒绝行为。使用以下命令验证。
+
+```bash
+python -m pytest -q tests/adapter/test_paged_deepgemm_cpu.py
+python -m pytest -q tests/kernels/test_vllm_deepgemm_paged_mqa.py
+python -m pytest -q tests/kernels/test_vllm_paged_mqa_fp32.py
+```

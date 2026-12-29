@@ -378,6 +378,11 @@ See [the public API, routing and checks](frameworks/vllm036-prefill-mqa.md).
 
 ### Explicit vLLM/plugin paged MQA candidate
 
+The default `ops.vllm_paged_mqa_logits` is `aiter`. The optional `deepgemm`
+provider uses DTK's non-MX page64 API on gfx936 and gfx938 for row-major
+E4M3FN keys followed by FP32 page-tail scales. It never consumes SHUFFLE
+pages. See [paged MQA prerequisites](frameworks/vllm036-prefill-mqa.md#page64).
+
 `HCU_DISABLE_OPS=vllm_paged_mqa_logits` refuses the non-MX FP8 page64
 provider at model construction in a fresh process. No CUDA/native fallback
 is implied. Existing aliases and captured graphs are not hot-reconfigured.
