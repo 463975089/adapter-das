@@ -42,12 +42,14 @@ class PairedGate(unittest.TestCase):
         cmd = suite.server_argv(case, model, 8000, name)
         self.assertNotIn("--max-num-seqs", cmd)
         frontend = "rust" if case["rust"] else "python"
+        leaf = "mla_attn.mla_attn" if case["attention_backend"] == "FLASHMLA" else "attn"
         log = (f"Frontend selection: frontend={frontend}\n"
                f"Initializing a V1 LLM engine (v0.36.0+dtk) with config: model={model!r}, tensor_parallel_size=2, "
                f"served_model_name={name}, "
                f"enforce_eager={case['eager']}, dtype=torch.bfloat16, kv_cache_dtype={kv}, "
                "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3)\n"
-               f"attention | 36 | {case['attention_backend']} [kv_cache={kv}] | model.layers\n")
+               f"(Worker_TP0 pid=17) INFO attention | 36 | {case['attention_backend']} [kv_cache={kv}] | "
+               f"model.layers.[0-35].self_attn.{leaf}\n")
         if case["rust"]:
             log += "Launching Rust frontend\n"
         record = dict(id=case["id"], devices=devices, workers=2, tp=2, model_path=model, model_config_sha256="a"*64,

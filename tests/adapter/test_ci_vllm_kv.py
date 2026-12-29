@@ -91,6 +91,10 @@ class KVQualificationTests(unittest.TestCase):
         def launch(case, root, out, *, devices, startup_timeout):
             self.assertEqual((case["id"], case["kv_cache_dtype"], devices), ("q3-fp8", "fp8", [7]))
             self.assertTrue(case["verify_graphs"])
+            self.assertEqual(case["attention_backend"], "FLASH_ATTN")
+            log = f"Initializing a V1 LLM engine dtype=torch.bfloat16, kv_cache_dtype={fmt}\n"
+            row = (f"(EngineCore pid=17) INFO attention | 36 | FLASH_ATTN [kv_cache={fmt}] | "
+                   "model.layers.[0-35].self_attn.attn\n")
             record = dict(id=case["id"], devices=devices, architectures=[arch], fp8_weights=False,
                           requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256="same",
                           runtime=dict(dtype="bfloat16", kv_cache_dtype=fmt), graph_probes=[" 3", " 9"],
@@ -101,14 +105,24 @@ class KVQualificationTests(unittest.TestCase):
             if case["eager"]:
                 if fault == "wrong-kv":
                     record["runtime"]["kv_cache_dtype"] = "auto"
+                if fault == "wrong-eager-backend":
+                    row = row.replace("FLASH_ATTN", "TRITON_ATTN")
+                if fault == "no-eager-layer":
+                    row = ""
             else:
-                out.mkdir(parents=True)
-                (out / "server.log").write_text("" if fault == "no-graphs" else GRAPH_LOG)
+                if fault == "wrong-default-layer-kv":
+                    row = row.replace(fmt, "fp8_e4m3")
+                if fault == "wrong-default-config":
+                    log = log.replace(fmt, "fp8_e4m3")
+                if fault != "no-graphs":
+                    log += GRAPH_LOG
                 record["graphs"] = suite.graph_evidence(GRAPH_LOG)
                 if fault == "wrong-device":
                     record["architectures"] = ["gfx938"]
                 if fault == "parity":
                     record["graph_probes"][1] += " "
+            out.mkdir(parents=True)
+            (out / "server.log").write_text(log + row)
             suite.write_json(out / "result.json", record)
             return record
 
@@ -141,6 +155,7 @@ class KVQualificationTests(unittest.TestCase):
                 self.check_lane(arch)
 
     def test_reject_wrong_runner_weights_or_incomplete_pair(self):
-        for fault in ("wrong-runner", "int8", "wrong-kv", "wrong-device", "no-graphs", "parity"):
+        for fault in ("wrong-runner", "int8", "wrong-kv", "wrong-device", "no-graphs", "parity",
+                      "wrong-eager-backend", "no-eager-layer", "wrong-default-layer-kv", "wrong-default-config"):
             with self.subTest(fault=fault):
                 self.check_lane("gfx936", fault)

@@ -30,6 +30,58 @@ DeepEP 管理器或 Mooncake 初始化 rank 不符都会失败。此处只验证
 `tools.vllm_mooncake_probe` 对照代理和直连请求，并核对两端 RDMA 计数、传输结果和图分派。
 这一检查不适用于 DSpark 的分层连接器或独立单机 HumanEval。
 
+### 分层 MTP 的双节点评测
+
+在不接收其他请求的服务上，先给每个 D 引擎做预热，确认草稿位置指标齐全。
+两端空闲后分别保存服务日志、指标和 RDMA 端口计数的起始快照。经代理运行
+EvalScope HumanEval 前 32 题，再等服务空闲和指标刷新后保存结束快照。
+P 端抓取 `port_xmit_data`，D 端抓取 `port_rcv_data`。使用原始值，工具负责换算字节。
+日志留在对应节点，在两个 Adapter 根目录各执行本端的命令。
+
+```bash
+python -m tools.vllm_parallel_profile --side prefill --model "$MODEL" \
+  --size 8 --width 3 --rdma-device "$P_HCA" \
+  --before-log pgraph.before --server-log pgraph.after
+```
+
+```bash
+python -m tools.vllm_parallel_profile --side decode --model "$MODEL" \
+  --size 8 --width 3 --rdma-device "$D_HCA" \
+  --before-log dgraph.before --server-log dgraph.after
+```
+
+`role_dispatch` 只回答该端的工作是否命中预期图。P 要看到实际 PIECEWISE，
+D 要看到按 `1 + 草稿宽度` 分组的 FULL，两个窗口都不能混入 NONE。每端独立检查
+32 条聊天请求、服务进程、并行轴、DeepEP 管理器、连接器、设备与 RDMA worker。
+P 端可能另有引导服务，只有已核实的第 0 号 worker 可以提供它。
+`graphs.verdict` 保留完整的图覆盖要求。远端 KV 全命中时，MTP3 可能只剩
+4 token 的 FULL 调度。即使 D 端角色检查通过，缺少 PIECEWISE 仍返回非零。
+直连预热不得拼入计分窗口。单端报告不证明端到端精度或传输成功。
+
+当 CI 已能在同一受信目录读取两端记录时，可用一次命令联合复核。
+`RUN` 指向 EvalScope 结果目录。不要把服务日志或请求内容贴到 MR。
+使用 `--expected-generation` 校验本次实验的采样配置，示例对应 16K 上下文。
+
+```bash
+python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
+  --require-thinking --require-reasoning-content --minimum-passed 32 \
+  --expected-generation '{"max_tokens":15360,"temperature":1,"top_p":0.95,"seed":0,"timeout":3600,"retries":0,"enable_thinking":true,"batch_size":8}' \
+  --layerwise-mtp pgraph.before pgraph.after --graph-logs dgraph.before dgraph.after \
+  --rdma-devices "$P_HCA" "$D_HCA" --parallel-size 8 --draft-width 3 \
+  --mooncake-metrics p.before p.after d.before d.after \
+  --rdma-tx-counters tx.before tx.after --rdma-rx-counters rdma.before rdma.after
+```
+
+两端分开归档时，保留各自的图报告。对已有两端计数和 D 端日志的评测目录，
+将上述命令的 `--layerwise-mtp` 和 `--rdma-devices` 两行换成下列参数。
+缺少引擎、无外部 KV、草稿位置缺失或任意位置全程未被接受都会失败。
+
+```text
+--graph-logs dgraph.before dgraph.after --expected-graph-mode FULL_AND_PIECEWISE \
+--verify-chat-window --expected-frontend python --expected-decode-engines 8 \
+--require-active-decode-engines --draft-width 3 --require-all-draft-positions \
+```
+
 ### 同步流水线逐 token 验收
 
 0.36 的同步 PP 在采样结果到达前可能已收到草稿，导致只含草稿的行进入解码。

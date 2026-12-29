@@ -1134,6 +1134,174 @@ def test_rust_chat_window_requires_one_source(count, extra, passed):
     assert result["verdict"] == ("PASS" if passed else "FAIL")
 
 
+def _layerwise_case(root, *, fault=None, full_only=True):
+    """Two real log shapes, including the producer rank-zero bootstrap server."""
+    from tools import vllm_mooncake_probe as probe
+
+    samples = SpeculativeWindowTests()
+    make_run(root, model=samples.model, complete=True)
+    paths = []
+    for tag in ("p", "d"):
+        producer = tag == "p"
+        count = 1 if producer else 2
+        role = "kv_producer" if producer else "kv_consumer"
+        rank = "PCP" if producer else "DP"
+        cfg = dict(kv_connector="MooncakeConnector", kv_role=role,
+                   kv_connector_extra_config=dict(device_name=tag, transfer_mode="layerwise"))
+        opts = dict(model=samples.model, cudagraph_metrics=True, enable_expert_parallel=True,
+                    prefill_context_parallel_size=2 if producer else 1, data_parallel_size=count,
+                    speculative_config=dict(method="mtp", num_speculative_tokens=3),
+                    all2all_backend="deepep_high_throughput" if producer else "deepep_low_latency",
+                    kv_transfer_config=cfg)
+        start, access, graph = _frontend_logs("python")
+        start = "".join(line for line in start.splitlines(keepends=True)
+                        if "Graph capturing finished" not in line)
+        start += f"[startup.py:96] non-default args: {opts!r}\n"
+        start += f"Using DeepEP{'HT' if producer else 'LL'}All2AllManager all2all manager.\n"
+        for i in range(2):
+            prefix = f"(Worker_{rank}{i}_EP{i} pid={30+i}) INFO [mooncake_connector.py:2419] "
+            capture = prefix.replace("mooncake_connector", "model_runner")
+            if fault == "foreign_capture" and i:
+                capture = capture.replace("pid=31", "pid=94")
+            if fault != "missing_capture" or i:
+                start += capture + "Graph capturing finished in 5 secs\n"
+            start += prefix + "Initializing Mooncake Transfer Engine worker id\n"
+            if fault == "mixed_protocol" and not producer and not i:
+                start += prefix + "The Mooncake Transfer Engine is using tcp as its protocol.\n"
+            if fault != "protocol" or producer or not i:
+                start += prefix + "The Mooncake Transfer Engine is using rdma as its protocol.\n"
+        if producer:
+            if fault not in ("override", "mixed_prefill"):
+                start += ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
+                          "Prefill context parallel (PCP) is enabled, which is incompatible with "
+                          "full CUDA graphs. Overriding cudagraph_mode to PIECEWISE.\n")
+            start += "INFO:     Started server process [30]\n"
+            if fault == "bootstrap":
+                start = start.replace("[30]", "[31]")
+            if fault == "worker":
+                start = start.replace("PCP1_EP1", "PCP0_EP0")
+            if fault != "mixed_prefill":
+                graph = graph.replace("FULL_AND_PIECEWISE", "PIECEWISE")
+                graph = "".join(row for row in graph.splitlines(keepends=True) if "| FULL |" not in row)
+        elif full_only:
+            graph = "".join(row for row in graph.splitlines(keepends=True) if "| PIECEWISE |" not in row)
+            graph = graph.replace("8 | 8", "4 | 4")
+            if fault == "bad_width":
+                graph = graph.replace("4 | 4", "3 | 3")
+            if fault in ("bad_row", "bad_color_row"):
+                graph += graph.splitlines()[-1].replace("4 | 4", "4 | 3") + "\n"
+                if fault == "bad_color_row":
+                    graph = graph.replace("] |", "] \x1b[37m|")
+            if fault == "fallback":
+                graph += graph.splitlines()[-1].replace("FULL", "NONE") + "\n"
+        (root / (tag + ".start")).write_text(start)
+        end = start + access * (31 if fault == "missing_" + tag else 32) + graph
+        if fault == "new_worker" and not producer:
+            end += prefix.replace("pid=31", "pid=32") + "Initializing Mooncake Transfer Engine worker id\n"
+        if fault == "late_protocol" and producer:
+            end += prefix + "The Mooncake Transfer Engine is using tcp as its protocol.\n"
+        (root / (tag + ".end")).write_text(end)
+        for step in (0, 1):
+            metrics = ""
+            for i in range(count):
+                labels = f'model_name="{samples.model}",engine="{i}"'
+                transfer = dict.fromkeys(probe.TRANSFER_COUNTERS, 0)
+                if producer:
+                    transfer.update({probe.TRANSFERS: 32 * step, probe.BYTES: 200 * step})
+                    metrics += samples.scrape(i, 0, 0)
+                else:
+                    transfer[probe.EXTERNAL] = 0 if i and fault == "idle" else step * 42
+                    values = (3, 2, 0 if fault == "position" else 1) if step else (0, 0, 0)
+                    metrics += samples.positions(i, 4 * step, values)
+                for key, value in transfer.items():
+                    metrics += f'vllm:{key}{{{labels},source="external_kv_transfer"}} {value}\n'
+            metrics_path = root / (tag + str(step))
+            metrics_path.write_text(metrics)
+            paths.append(str(metrics_path))
+            (root / (tag + str(step) + ".port")).write_text(str(100 * step))
+    return [str(root), "--model", samples.model, "--layerwise-mtp", "p.start", "p.end",
+            "--graph-logs", "d.start", "d.end", "--rdma-devices", "p", "d",
+            "--parallel-size", "2", "--draft-width", "3", "--mooncake-metrics", *paths,
+            "--rdma-tx-counters", "p0.port", "p1.port", "--rdma-rx-counters", "d0.port", "d1.port"]
+
+
+@pytest.mark.parametrize("full_only", [False, True])
+def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, full_only=full_only))
+    report = suite.validate(args)
+    assert report["layerwise"]["prefill"]["graphs"]["dispatches"]["PIECEWISE"] == 2
+    assert report["layerwise"]["prefill"]["chat_window"]["successful_chat"] == 32
+    assert report["layerwise"]["role_dispatch"] == "PASS"
+    assert report["mooncake"]["speculative"]["accepted_by_position"] == [6, 4, 2]
+    assert report["mooncake"]["speculative"]["verified_by_position"] == [8, 8, 8]
+    if full_only:
+        assert report["graphs"]["verdict"] == "FAIL"
+        with pytest.raises(ValueError, match="no PIECEWISE"):
+            suite.passed(args, report)
+    else:
+        assert suite.passed(args, report)
+
+
+@pytest.mark.parametrize("fault", ["override", "protocol", "bootstrap", "worker", "missing_p",
+                                    "missing_d", "idle", "position", "bad_width", "bad_row",
+                                    "fallback", "different_role", "wrong_device", "mixed_protocol",
+                                    "late_protocol", "new_worker", "mixed_prefill", "bad_color_row",
+                                    "foreign_capture", "missing_capture"])
+def test_eval_layerwise_mtp_rejects_wrong_window(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    argv = _layerwise_case(tmp_path, fault=fault)
+    if fault == "different_role":
+        argv[argv.index("p.start")] = "d.start"
+    if fault == "wrong_device":
+        argv[argv.index("--rdma-devices") + 1] = "other"
+    args = suite.parse_args(argv)
+    try:
+        result = suite.validate(args)
+    except ValueError:
+        return
+    assert result.get("layerwise", {}).get("role_dispatch") != "PASS"
+    with pytest.raises(ValueError):
+        suite.passed(args, result)
+
+
+@pytest.mark.parametrize("side,exit_code", [("prefill", 0), ("decode", 1)])
+def test_layerwise_local_logs_keep_strict_graph_result(tmp_path, monkeypatch, capsys, side, exit_code):
+    from tools.vllm_parallel_profile import main
+
+    monkeypatch.chdir(tmp_path)
+    _layerwise_case(tmp_path)
+    tag = side[0]
+    startup = ["--server-log", tag + ".end", "--model", SpeculativeWindowTests.model,
+               "--side", side, "--rdma-device", tag, "--size", "2", "--width", "3"]
+    assert main(startup) == 0
+    assert json.loads(capsys.readouterr().out)["startup"] == "PASS"
+    assert main([*startup, "--before-log", tag + ".start"]) == exit_code
+    data = capsys.readouterr().out
+    assert "127.0.0.1" not in data and SpeculativeWindowTests.model not in data
+    report = json.loads(data)
+    assert report["role_dispatch"] == "PASS"
+    assert report["graphs"]["verdict"] == ("FAIL" if exit_code else "PASS")
+
+
+@pytest.mark.parametrize("flag,n", [("--draft-width", 1), ("--parallel-size", 1), ("--graph-logs", 2),
+                                   ("--rdma-devices", 2), ("--rdma-rx-counters", 2),
+                                   ("--rdma-tx-counters", 2), ("--mooncake-metrics", 4)])
+def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
+    from tools.vllm_evalscope import parse_args
+
+    argv = _layerwise_case(tmp_path)
+    index = argv.index(flag)
+    del argv[index:index + 1 + n]
+    with pytest.raises(SystemExit) as error:
+        parse_args(argv)
+    assert error.value.code == 2
+
+
 def _frontend_logs(frontend):
     parent = "(MainProcess pid=42) INFO 12-28 01:30:13 "
     worker = "(Worker_TP0_EP0 pid=63) INFO 12-28 01:31:50 "

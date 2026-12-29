@@ -362,6 +362,44 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 with self.assertRaisesRegex(suite.SuiteError, "dense attention"):
                     suite.runtime_evidence(case, base + bad, {})
 
+    def test_explicit_attention_uses_language_rows_and_resolved_kv(self):
+        case = dict(attention_backend="FLASH_ATTN", kv_cache_dtype="fp8_e5m2")
+        base = ("Initializing a V1 LLM engine kv_cache_dtype=fp8_e5m2\n"
+                "--attention-backend FLASH_ATTN\n"
+                "(EngineCore pid=9) attention | 4 | FLASH_ATTN [kv_cache=fp8_e5m2] | visual.blocks.[0-3].attn\n"
+                "(EngineCore pid=9) attention | 3 | GDN_ATTN | language_model.model.layers.[2-4].linear_attn\n")
+        row = ("(EngineCore pid=9) attention | 5 | FLASH_ATTN [kv_cache=fp8_e5m2] | "
+               "visual.blocks.[0].attn, language_model.model.layers.[0-1, 5-6].self_attn.attn\n")
+        other = "  attention | 1 | FLASH_ATTN | model.layers.7.self_attn.attn\n"
+        suite.runtime_evidence(case, base + row + other, {})
+        for invalid in ("", other, row.replace("FLASH_ATTN", "TRITON_ATTN"),
+                        row + other.replace("FLASH_ATTN", "TRITON_ATTN"),
+                        row + row.replace("fp8_e5m2", "fp8_e4m3"),
+                        row.replace("5 |", "0 |"), row.replace("self_attn.attn", "self_attn.indexer")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(suite.SuiteError, "attention"):
+                suite.runtime_evidence(case, base + invalid, {})
+
+    def test_native_and_mla_inventory_can_be_partial_across_pipeline_stages(self):
+        for backend in ("TRITON_ATTN", "TRITON_MLA", "FLASHMLA", "FLASHMLA_SPARSE"):
+            with self.subTest(backend=backend):
+                case = dict(pp=2, attention_backend=backend)
+                leaf = "attn" if backend == "TRITON_ATTN" else "mla_attn.mla_attn"
+                log = ""
+                label = ""
+                if backend == "FLASHMLA_SPARSE":
+                    case["kv_cache_dtype"] = "fp8_ds_mla"
+                    log = "Initializing a V1 LLM engine kv_cache_dtype=fp8_ds_mla\n"
+                    label = " [kv_cache=fp8_ds_mla]"
+                row = (f"(Worker_PP0_TP0_EP0 pid=17) INFO attention | 16 | {backend}{label} | "
+                       f"model.layers.[0-15].self_attn.{leaf}\r\n")
+                draft = row.replace("PP0", "PP1").replace("].self_attn", "].mtp_block.self_attn")
+                suite.runtime_evidence(case, log + row, {})
+                suite.runtime_evidence(case, log + row + draft, {})
+                for invalid in (draft, row + draft.replace(backend, "WRONG"),
+                                row + row.replace("PP0", "PP1").replace(backend, "WRONG")):
+                    with self.assertRaisesRegex(suite.SuiteError, "attention"):
+                        suite.runtime_evidence(case, log + invalid, {})
+
     def test_mtp_attention_requires_target_and_draft_rows(self):
         case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
         prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
@@ -1113,9 +1151,15 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual(cmd[cmd.index("--kv-cache-dtype") + 1], kv)
             line = ("Initializing a V1 LLM engine (v0.36.0) with config: "
                     f"dtype=torch.bfloat16, max_seq_len=4096, kv_cache_dtype={kv}, seed=0")
+            layer = (f"\n(Worker_TP0_EP0 pid=42) INFO [utils.py:486] attention | 10 | "
+                     f"QWEN4_EXP_QSA_HCU_FLASH_ATTN [kv_cache={kv}] | "
+                     "language_model.model.layers.[3-39 (10)].self_attn")
+            line += layer
             self.assertEqual(suite.runtime_evidence(case, line, {}),
                              {"dtype": "bfloat16", "kv_cache_dtype": kv})
-            for bad in (" ".join(cmd), line.replace(kv, "auto"), line.replace(kv, kv + "_extra"),
+            for bad in (" ".join(cmd), line.removesuffix(layer), line + layer.replace(kv, "other"),
+                        line.replace(".self_attn", ".self_attn.indexer"),
+                        line.replace(kv, "auto"), line.replace(kv, kv + "_extra"),
                         line.replace("bfloat16", "float16"), line.replace(" dtype=", " other_dtype="),
                         line + "\n" + line.replace(kv, "auto")):
                 with self.subTest(log=bad), self.assertRaises(suite.SuiteError):

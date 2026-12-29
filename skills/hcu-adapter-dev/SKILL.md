@@ -63,6 +63,11 @@ Rust 对照组只切换 `VLLM_USE_RUST_FRONTEND=1`，核对实际前端与忽略
 FLASH_ATTN 的 eager 与默认图模式。用 EngineCore 或 Worker 的语言层表确认实际
 后端。视觉层、包导入和启动参数都不能代替语言层证据。区分图捕获与请求分派。
 
+指定注意力后端或 KV 格式时，分别从 eager 和默认图的语言层表核实生效值。
+包含视觉层、GDN、QSA 索引或草稿的模型要区分主 KV 与辅助缓存。主干必须有
+符合要求的自注意力记录。显式 FP8 需有主干 KV 标签，显式冲突必须失败。
+Core 全局只打印一次的层表无需每个 rank 重复。保留请求正确、实际层错误的反例。
+
 用 `tests/manifests/vllm_qwen_mtp_v036.json` 区分具体权重、架构与解析器。
 Qwen4、Qwen3.8 的本轮容量对照要求 `--max-num-seqs 64` 或更大。
 分开记录调度上限、成功请求数和实测并发。前缀组单独加
@@ -73,6 +78,12 @@ token。失败时查看 `first_mismatch_1based`，不得仅凭命中量或热缓
 先查 PLE 层和实际权重，再测 Engram。用 CPU 权重位置、跨进程同一映射与
 ETP 分片分别证明卸载、同机 DP 共享和跨 DP 分片。KV 卸载优先验证
 Mooncake Store 的写入和回读。图文、思考、流式和非流式工具调用分别留证。
+
+Mooncake 分层 MTP 的精度窗口，两端分别核验 32 条聊天请求、RDMA worker 与图分派。
+按[分层 MTP 的双节点评测](../../docs/frameworks/vllm-ci-gates.md#分层-mtp-的双节点评测)
+对齐传输、活跃引擎和逐位置验证与接受计数。分开记录角色命中、完整图覆盖与精度。
+D 端满命中外部 KV 后可能只调度 FULL，禁止补入其他窗口的 PIECEWISE 或改写期望模式。
+默认就地验日志，MR 只记录汇总、命令和失败边界。
 
 将空闲节点上的单机对照、跨机 PP、Mooncake PD 和 CPU 单测分组并行。
 启动前复查授权卡的占用，给每组独立端口、日志和退出清理。跨机 PP 必须核实

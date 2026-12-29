@@ -84,8 +84,8 @@ def _arm(folder, case, arch, devices, kv, version):
     log = raw.decode(errors="replace")
     if suite.runtime_evidence(config, log, {}) != run["runtime"]:
         raise ValueError("inconsistent engine evidence")
-    # The layer inventory distinguishes the installed backend from the requested
-    # CLI and from the separate prefill backend reported by the MLA selector.
+    # In addition to runtime_evidence's language rows, these homogeneous G5
+    # cases require every tagged attention row to agree, including drafts.
     layers = re.findall(r"\battention\s*\|\s*[1-9]\d*\s*\|\s*(\w+)\s+\[kv_cache=(\w+)\]", log)
     if set(layers) != {(case["attention_backend"], kv)}:
         raise ValueError("missing or inconsistent attention implementation")

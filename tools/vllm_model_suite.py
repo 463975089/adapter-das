@@ -442,28 +442,40 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
-def _attention_evidence(log, expected, *, mtp):
-    """Check language attention rows. TP1 can run directly inside EngineCore."""
+def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
+    """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
-        r"^\(((?:Worker\S*|EngineCore) pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
-        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
+        r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=(\w+)\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
     )
-    layer = re.compile(r"(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\.attn")
+    # Core can group disjoint layer ranges (including commas) and several
+    # module paths in one row. Ignore visual, GDN and sparse indexer layers.
+    layer = re.compile(
+        r"(?:^|,)\s*(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\."
+        r"(mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
+    )
     workers = {}
-    for worker, backend, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
-        # Core groups visual and language layers when they share a backend.
-        for path in paths.split(","):
-            match = layer.fullmatch(path.strip())
-            if not match:
-                continue
-            role = "target" if not mtp or match[1] else "draft"
-            if backend != expected:
-                kind = "MTP" if mtp else "dense"
+    tagged = False
+    kind = "MTP" if mtp else "dense" if dense else "language"
+    for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+        if not worker and (mtp or dense):
+            continue  # The existing per-worker contracts require a process identity.
+        for match in layer.finditer(paths):
+            role = "draft" if match[2] or (mtp and not match[1]) else "target"
+            if expected and backend != expected:
                 raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
+            if dtype and kv != "auto" and dtype != kv:
+                raise SuiteError(f"{kind} attention {role} expected KV {kv}, observed {dtype}")
+            if role == "target" and dtype:
+                tagged = True
             workers.setdefault(worker, {})[role] = backend
+    # Core logs once globally and omits kv_cache for layers using auto.
+    # An explicit KV format must still be visible on the target itself.
+    if kv != "auto" and not tagged:
+        raise SuiteError(f"{kind} attention requires a target layer with kv_cache={kv}")
     if not mtp:
-        if not workers:
-            raise SuiteError("dense attention requires a language self-attention row")
+        if not any("target" in roles for roles in workers.values()):
+            raise SuiteError(f"{kind} attention requires a language self-attention row")
         return expected
     if not workers or any(len(rows) != 2 for rows in workers.values()):
         raise SuiteError("MTP attention requires both target and draft self-attention in the same worker")
@@ -473,12 +485,13 @@ def _attention_evidence(log, expected, *, mtp):
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
-    if case.get("verify_mtp_attention"):
-        evidence["mtp_attention"] = _attention_evidence(log, case["attention_backend"], mtp=True)
-    if case.get("verify_dense_attention"):
-        evidence["dense_attention"] = _attention_evidence(log, case["attention_backend"], mtp=False)
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
+    if case.get("attention_backend") or kv != "auto":
+        mtp, dense = case.get("verify_mtp_attention"), case.get("verify_dense_attention")
+        observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense, kv=kv)
+        if mtp or dense:
+            evidence["mtp_attention" if mtp else "dense_attention"] = observed
     performance = case.get("performance_mode")
     compiler = case.get("compilation_config")
     paired = _paired_ops(compiler)

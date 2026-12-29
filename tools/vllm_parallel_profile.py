@@ -81,9 +81,15 @@ def _check_axes(log, args, model, layout, size, width):
 
 def check_layerwise_startup(log, model, side, size, width, device):
     """Check one Mooncake endpoint. Live transport still requires the RDMA probe."""
+    _layerwise_workers(log, model, side, size, width, device, require_rdma=False)
+    return 1 if side == "prefill" else size
+
+
+def _layerwise_workers(log, model, side, size, width, device, *, require_rdma):
+    """Bind Mooncake registrations and optional RDMA records to the same ranks."""
     layout, role = {"prefill": ("pcp", "kv_producer"), "decode": ("dp", "kv_consumer")}[side]
     args = _startup(log, layerwise=True)
-    engines = _check_axes(log, args, model, layout, size, width)
+    _check_axes(log, args, model, layout, size, width)
     transfer = args.get("kv_transfer_config")
     if (not isinstance(transfer, dict) or transfer.get("kv_connector") != "MooncakeConnector"
             or transfer.get("kv_connector_module_path") is not None or transfer.get("kv_role") != role):
@@ -92,12 +98,25 @@ def check_layerwise_startup(log, model, side, size, width, device):
     if (not isinstance(extra, dict) or extra.get("transfer_mode") != "layerwise"
             or not device or extra.get("device_name") != device):
         raise ValueError("unexpected Mooncake transfer mode or device")
-    workers = re.findall(
-        r"\(Worker_(PCP|DP)(\d+)_EP(\d+) pid=\d+\)[^\n]*"
-        r"\[mooncake_connector\.py:\d+\] Initializing Mooncake Transfer Engine worker ", log)
-    if len(workers) != size or set(workers) != {(layout.upper(), str(i), str(i)) for i in range(size)}:
+    prefix = (r"\(Worker_(PCP|DP)(\d+)_EP(\d+) pid=([1-9]\d*)\)[^\n]*"
+              r"\[mooncake_connector\.py:\d+\] ")
+    workers = re.findall(prefix + "Initializing Mooncake Transfer Engine worker ", log)
+    expected = {(layout.upper(), str(i), str(i)) for i in range(size)}
+    if (len(workers) != size or {w[:3] for w in workers} != expected
+            or len({w[3] for w in workers}) != size):
         raise ValueError("missing, duplicate or mismatched Mooncake rank")
-    return engines
+    if require_rdma:
+        rdma = re.findall(prefix + r"The Mooncake Transfer Engine is using rdma as its protocol\.", log)
+        if (len(rdma) != log.count("The Mooncake Transfer Engine is using ")
+                or sorted(workers) != sorted(rdma)):
+            raise ValueError(f"missing or conflicting {side} Mooncake RDMA workers")
+        # The model and draft may log capture separately on the same rank.
+        captures = re.findall(
+            r"\(Worker_(PCP|DP)(\d+)_EP(\d+) pid=([1-9]\d*)\)[^\n]*"
+            r"\[model_runner\.py:\d+\] Graph capturing finished in ", log)
+        if set(captures) != set(workers):
+            raise ValueError(f"{side} graph capture does not match Mooncake workers")
+    return {int(index): pid for _, index, _, pid in workers}
 
 
 def resolve_graph_mode(before, after, layout, size):
@@ -123,15 +142,30 @@ def resolve_graph_mode(before, after, layout, size):
     return "FULL_AND_PIECEWISE", None
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=check_layerwise_startup.__doc__)
     parser.add_argument("--server-log", type=Path, required=True)
+    parser.add_argument("--before-log", type=Path,
+                        help="Also verify this node's isolated 32-request log window")
     parser.add_argument("--model", required=True)
     parser.add_argument("--side", choices=("prefill", "decode"), required=True)
     parser.add_argument("--rdma-device", required=True)
     parser.add_argument("--size", type=int, required=True)
     parser.add_argument("--width", type=int, required=True)
-    cli = parser.parse_args()
-    count = check_layerwise_startup(cli.server_log.read_text(encoding="utf-8", errors="replace"),
-                                    cli.model, cli.side, cli.size, cli.width, cli.rdma_device)
-    print(json.dumps(dict(startup="PASS", side=cli.side, engines=count, workers=cli.size)))
+    cli = parser.parse_args(argv)
+    end = cli.server_log.read_text(encoding="utf-8", errors="replace")
+    if not cli.before_log:
+        count = check_layerwise_startup(end, cli.model, cli.side, cli.size, cli.width, cli.rdma_device)
+        print(json.dumps(dict(startup="PASS", side=cli.side, engines=count, workers=cli.size)))
+        return 0
+    from tools.vllm_evalscope import inspect_layerwise_endpoint
+
+    start = cli.before_log.read_text(encoding="utf-8", errors="replace")
+    result = inspect_layerwise_endpoint(start, end, model=cli.model, side=cli.side,
+                                        size=cli.size, draft_width=cli.width, device=cli.rdma_device)
+    print(json.dumps(dict(side=cli.side, **result)))
+    return int(result["role_dispatch"] != "PASS" or result["graphs"]["verdict"] != "PASS")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
