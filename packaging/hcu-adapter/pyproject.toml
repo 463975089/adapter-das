@@ -146,8 +146,7 @@ hcu-runtime-kernels = [
     "sageattention-das",
 ]
 hcu-runtime-serve = [
-    # vLLM 本体按线卡目标钉死，避免 nightly 归档同时有 0.33/0.36 时解析到其他线路。
-    "vllm==0.36.0",
+    # vLLM 本体及其运行依赖由 vllm-runtime extra 承载，镜像里以 --no-deps 安装本体。
     "tilelang",
     "lmcache",
     "mooncake-transfer-engine",
@@ -167,6 +166,48 @@ hcu-runtime = [
     "hcu-adapter[hcu-runtime-aux]",
 ]
 vllm-runtime = [
+    # vLLM 本体由 Dockerfile 按 line card 目标版本以 --no-deps 单独安装；这里只承载
+    # 官方 vLLM 0.36 的 Requires-Dist，不把 vllm 本体写进 adapter extra。
+    # 改为 --no-deps 后这些依赖不再由 vllm 自己拉取；2026-12-29 在 DTK 26.10 main
+    # 镜像中按不含 vllm 的 adapter extras 闭包实测，下列包原先只随 vllm 0.33 进入环境。
+    "anthropic>=0.71.0",
+    "cbor2",
+    "compressed-tensors==0.20.1",
+    "conch-triton-kernels==1.2.1",
+    "datasets",
+    "depyf==0.20.0",
+    "fastapi[standard]>=0.133.0,<0.137.0",
+    "grpcio-reflection==1.78.0",
+    "ijson",
+    "jsonschema>=4.23.0",
+    "lark==1.2.2",
+    'llguidance<1.8.0,>=1.7.0; platform_machine == "x86_64" or platform_machine == "arm64" or platform_machine == "aarch64" or platform_machine == "ppc64le" or platform_machine == "s390x"',
+    "mcp<3.0.0,>=2.2.0",
+    "meteorjson>=3.13.0,<4",
+    "mistral_common[image]>=1.13.0",
+    "model-hosting-container-standards<1.0.0,>=0.1.14",
+    "openai>=2.25.0",
+    "opencv-python-headless>=4.13.0",
+    "opentelemetry-api>=1.45.1",
+    "opentelemetry-exporter-otlp>=1.45.1",
+    "opentelemetry-sdk>=1.45.1",
+    "opentelemetry-semantic-conventions-ai>=0.4.1",
+    "oss-harmony>=0.0.11",
+    "outlines_core==0.2.14",
+    "partial-json-parser",
+    "peft",
+    "prometheus-fastapi-instrumentator>=8.0.0",
+    "pybase64",
+    "python-json-logger",
+    "runai-model-streamer[azure,gcs,s3]==0.15.7",
+    "sentencepiece",
+    "setproctitle",
+    'six>=1.16.0; python_version > "3.11"',
+    "tensorizer==2.10.1",
+    "tiktoken>=0.6.0",
+    "timm>=1.0.17",
+    "watchfiles",
+    'xgrammar==0.2.9; platform_machine == "x86_64" or platform_machine == "aarch64" or platform_machine == "arm64" or platform_machine == "s390x" or platform_machine == "ppc64le"',
     "modelscope",
 ]
 

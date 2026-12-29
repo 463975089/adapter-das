@@ -107,7 +107,9 @@ python -m pip install --dry-run --no-index dist/*.whl
 
 已有包版本冲突与缺包分开处理。例如 0.36.0 要求 `xgrammar==0.2.9`、
 `compressed-tensors==0.20.1` 和 OpenTelemetry API、SDK、OTLP exporter
-`>=1.45.1`。遇到版本冲突时记录差异，使用已匹配的环境验证，不自动升级镜像。
+`>=1.45.1`。main 镜像按 line card 目标版本以 `--no-deps` 安装 vLLM 本体，
+`hcu-adapter[vllm-runtime]` extra 只承载其运行依赖。遇到版本冲突时记录差异，
+使用已匹配的环境验证，不自动升级镜像。
 保留配套的海光 PyTorch 和 Triton。运行依赖检查通过后，
 只在新虚拟环境安装本次四个产物。即使镜像已有同版本号的旧构建，也能验证实际导入路径。
 

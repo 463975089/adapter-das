@@ -79,7 +79,14 @@ class WheelTargetsTests(unittest.TestCase):
         self.assertIn("ci/line_version", workflow)
         self.assertNotIn("ci/line_version", docker)
         adapter = (root / "packaging/hcu-adapter/pyproject.toml").read_text()
-        self.assertIn(f'"vllm=={target["version"]}"', adapter)
+        # vLLM is installed by the Dockerfile from the line-card target with
+        # --no-deps; adapter extras only carry dependencies, not vLLM itself.
+        self.assertNotIn('"vllm==', adapter)
+        self.assertRegex(
+            docker,
+            r'pip install\s+--no-cache-dir\s+--no-deps\s+\\\n\s+'
+            r'"vllm==\$\(cat /tmp/vllm-version\)"',
+        )
         self.assertIn("hcu_vllm_das_plugin==$(cat /tmp/vllm-version)", docker)
 
     def test_all_bundles_must_cover_target(self):

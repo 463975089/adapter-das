@@ -85,7 +85,7 @@ RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-kernels]"
 
-# 3) 服务组（vllm/tilelang/lmcache/mooncake/nixl）
+# 3) 服务组（tilelang/lmcache/mooncake/nixl）；vLLM 本体在 vllm-runtime extra，不在 SGLang 镜像里安装。
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-serve]"
 
