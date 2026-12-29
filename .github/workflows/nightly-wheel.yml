@@ -137,7 +137,7 @@ jobs:
           # safe.directory 只在临时 global config 里，会在此丢失并导致后续
           # sgl-kernel egg_info 报 dubious ownership。写入真实 HOME 配置兜底。
           git config --file "$HOME/.gitconfig" --add safe.directory "$GITHUB_WORKSPACE"
-          python3 -m pip install --no-cache-dir "setuptools>=78.1.1,<81" "wheel==0.45.1" setuptools-scm setuptools-rust
+          python3 -m pip install --no-cache-dir "setuptools>=78.1.1,<81" "wheel==0.45.1" setuptools-scm setuptools-rust auditwheel patchelf
 
       # AMDGPU_TARGETS 由基础镜像/runner 环境提供，setup_hip.py 会为其中
       # 每个目标生成 --offload-arch；--no-stamp/时间戳由 build.sh 统一管理。

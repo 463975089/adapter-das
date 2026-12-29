@@ -25,6 +25,7 @@ python -m pip show wheel >/dev/null || python -m pip install --no-deps "wheel==0
 python -m pip show setuptools-scm >/dev/null || python -m pip install --no-deps setuptools-scm
 python -m pip show setuptools-rust >/dev/null || python -m pip install --no-deps setuptools-rust
 python -m pip show ninja >/dev/null || python -m pip install --no-deps ninja
+python -m pip show auditwheel >/dev/null || python -m pip install auditwheel patchelf
 python -c 'import torch; print(torch.__version__, torch.version.hip); assert torch.version.hip'
 cmake --version
 ninja --version
@@ -83,8 +84,14 @@ python third_party/vllm/build.py --check-source --mirror "$PWD/../vllm-mirror"
 bash packaging/build.sh --with-vllm --vllm-mirror="$PWD/../vllm-mirror"
 ```
 
+vLLM 构建完成后会调用 `auditwheel repair` 生成
+`dist/vllm-0.36.0+dtk2610.torch2130.<stamp>-cp312-cp312-manylinux_2_28_x86_64.whl`
+（stamp 与 adapter/sgl-kernel 同戳），运行时库的排除项复用 torch HCU wheel 的
+reviewed manylinux 清单。
+
 从无 Git 元数据的 Adapter 源码归档构建时，在构建命令末尾加 `--no-stamp`。
-此参数只去掉 Adapter 和配套内核的时间与提交后缀。Rust 前端与 vLLM 共用 DTK 和 PyTorch 版本标签。
+此参数去掉 Adapter、配套内核和 vLLM wheel 的时间与提交后缀；Rust 前端与 vLLM
+共用 DTK 和 PyTorch 版本标签。
 
 ## 4. 验证产物并安装
 
