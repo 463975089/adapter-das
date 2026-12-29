@@ -182,6 +182,16 @@ cat /sys/class/infiniband/mlx5_1/ports/1/counters/port_rcv_data >"$RUN/rdma.afte
 Mooncake 还要求每个 D 引擎消费外部 KV。单次回执允许其他引擎空闲，
 沿用 `--expected-decode-engines` 单独核对上报的引擎集合。
 
+### MTP 短测的验证次数和接受次数
+
+G2–G4 前后从同一个空闲引擎采集指标。查看两种模式的 `result.json` 中
+`speculation.verified_by_position` 和 `speculation.accepted_by_position`。
+例如 12 次固定宽度为 3 的草稿，验证次数为 `[12,12,12]`，接受次数为
+`[10,5,0]`，表示第三位参与了验证，但该窗口没有样本接受第三位。
+接受数必须逐位不增且合计与接受总数一致。验证次数缺失、计数重置、宽度
+错误或首位完全没有接受时检查失败。旧版报告若缺少验证次数，请重新运行。
+EvalScope 和并行长窗口仍要求每个位置实际接受过 token。
+
 ### 可扩展 KV cache 与推测采样显存
 
 使用同一份权重分别测 eager 和默认图。运行前确认两张卡空闲，并把模型根目录改成

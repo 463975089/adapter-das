@@ -570,28 +570,15 @@ def _mtp_snapshot(text, name, width):
     """The private server has one engine even when PP/TP span several cards."""
     from tools import vllm_mooncake_probe as probe
 
-    counters = probe.metrics(text)
+    counters = probe.metrics(text, position_width=width)
     probe.check_engines(counters, counters, expected_engines=1, expected_model=name, require_idle=True)
-    if not all(key in counters and counters[key].is_integer() for key in probe.SPEC_COUNTERS):
-        raise SuiteError("missing or invalid speculation counter")
-    positions = {}
-    prefix = "vllm:spec_decode_num_accepted_tokens_per_pos_total"
-    for line in text.splitlines():
-        if not line.startswith(prefix):
-            continue
-        metric, raw = line.rsplit(None, 1)
-        if not metric.startswith(prefix + "{") or not metric.endswith("}"):
-            raise SuiteError("missing speculation position")
-        labels = probe._labels(metric[len(prefix) + 1:-1])
-        pos = labels.get("position", "")
-        count = float(raw)
-        if (labels.get("model_name") != name or labels.get("engine") != "0"
-                or not pos.isdecimal() or int(pos) in positions or not count.is_integer() or count < 0):
-            raise SuiteError("invalid speculation position")
-        positions[int(pos)] = int(count)
-    if set(positions) != set(range(width)) or sum(positions.values()) != counters[probe.ACCEPTED]:
+    if not all(key in counters for key in (*probe.SPEC_COUNTERS, probe.VERIFIED)):
         raise SuiteError("missing or inconsistent MTP counters")
-    return counters, [positions[i] for i in range(width)]
+    for total, position in ((probe.ACCEPTED, probe.ACCEPTED_POS), (probe.VERIFIED, probe.VERIFIED_POS)):
+        values = [counters.get(f"{position}:{i}") for i in range(width)]
+        if None in values or sum(values) != counters[total]:
+            raise SuiteError("missing or inconsistent MTP counters")
+    return counters
 
 
 def mtp_evidence(case, log, before, after):
@@ -611,13 +598,14 @@ def mtp_evidence(case, log, before, after):
     ranks = sorted({int(rank) for rank in re.findall(worker, log) + re.findall(r"\bPP rank (\d+)\b", log)})
     if pp > 1 and ranks != list(range(pp)):
         raise SuiteError("missing pipeline ranks")
-    delta = probe.speculative_deltas(before[0], after[0], width)
-    positions = [end - start for start, end in zip(before[1], after[1])]
-    if not delta[probe.ACCEPTED] or min(positions) < 0 or max(positions) > delta[probe.DRAFTS]:
-        raise SuiteError("missing acceptance or invalid MTP position deltas")
+    delta = probe.speculative_deltas(before, after, width)
+    if not delta[probe.ACCEPTED]:
+        raise SuiteError("missing acceptance during MTP probe")
+    # Short probes can verify every position without accepting the final token.
+    # EvalScope and parallel acceptance windows still require every position.
+    positions = probe.draft_position_deltas(before, after, width, require_all_accepted=False)
     return {"drafts": int(delta[probe.DRAFTS]), "draft_tokens": int(delta[probe.DRAFT_TOKENS]),
-            "accepted_tokens": int(delta[probe.ACCEPTED]), "accepted_by_position": positions,
-            "pp_ranks": ranks}
+            "accepted_tokens": int(delta[probe.ACCEPTED]), "pp_ranks": ranks, **positions}
 
 
 def check_mtp(case, server, output, base, name, *, before=None):
@@ -631,7 +619,7 @@ def check_mtp(case, server, output, base, name, *, before=None):
             snapshot = _mtp_snapshot(metrics, name, case["mtp"])
             if before is None:
                 # Wait for the warmup counters to reach the metrics endpoint.
-                if not snapshot[0][probe.DRAFTS]:
+                if not snapshot[probe.DRAFTS]:
                     raise SuiteError("no warmup drafts observed")
                 return snapshot
             return mtp_evidence(case, (output / "server.log").read_text(errors="replace"), before, snapshot)

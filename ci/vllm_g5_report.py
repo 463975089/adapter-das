@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ci.vllm_kv_report import MANIFEST
 from tools import vllm_model_suite as suite
+from tools.vllm_mooncake_probe import check_mtp_receipt
 
 # The acceptance matrix must not come from the runtime capability being tested.
 LANES = {
@@ -94,12 +95,8 @@ def _arm(folder, case, arch, devices, kv, version):
     if not engines or any(field not in line for line in engines for field in required):
         raise ValueError("inconsistent model, TP or eager mode")
     if case.get("mtp"):
-        stats = run["speculation"]
-        positions = stats["accepted_by_position"]
-        if (run["gates"]["MTP"] != "PASS" or len(positions) != case["mtp"]
-                or stats["draft_tokens"] != case["mtp"] * stats["drafts"]
-                or any(type(n) is not int or not 0 <= n <= stats["drafts"] for n in positions)
-                or not 0 < sum(positions) == stats["accepted_tokens"]
+        check_mtp_receipt(run["speculation"], case["mtp"])
+        if (run["gates"]["MTP"] != "PASS"
                 or not all("SpeculativeConfig(method='mtp'" in line and "num_spec_tokens=3)" in line
                            for line in engines)):
             raise ValueError("missing MTP3 activity")

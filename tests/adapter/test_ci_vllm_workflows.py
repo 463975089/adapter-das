@@ -409,7 +409,8 @@ class WorkflowTests(unittest.TestCase):
                             model_path="/models/q36", model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
                             verdict="PASS", runtime={"dtype": "bfloat16", "frontend": "rust" if rust else "python"}, gates=gates,
                             speculation=dict(pp_ranks=[0, 1], drafts=4, draft_tokens=12,
-                                             accepted_tokens=6, accepted_by_position=[3, 2, 1]),
+                                             accepted_tokens=6, accepted_by_position=[3, 2, 1],
+                                             verified_by_position=[4, 4, 4]),
                             graphs={"dispatches": {"FULL": 4, "PIECEWISE": 2}})
                 for mode in ("eager", "default"):
                     path = root / mid / mode / "result.json"
@@ -444,6 +445,8 @@ class WorkflowTests(unittest.TestCase):
                                {"command": ["--enforce-eager"]}, {"served_model_name": "ci-eager"},
                                {"model_config_sha256": "b" * 64}, {"devices": [1, 2, 3, 4]},
                                {"speculation": dict(case["speculation"], accepted_by_position=[3, 2, True])},
+                               {"speculation": dict(case["speculation"], accepted_by_position=[2, 3, 1])},
+                               {"speculation": dict(case["speculation"], verified_by_position=[4, 4, 3])},
                                {"speculation": dict(case["speculation"], pp_ranks=[0])},
                                {"speculation": dict(case["speculation"], draft_tokens=11)},
                                {"graphs": {"dispatches": {"FULL": 0, "PIECEWISE": 2}}},

@@ -59,7 +59,8 @@ class PairedGate(unittest.TestCase):
                       responses={g: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]} for g in suite.GATES[1:]})
         if case.get("mtp"):
             record["gates"]["MTP"] = "PASS"
-            record["speculation"] = dict(drafts=3, draft_tokens=9, accepted_tokens=3, accepted_by_position=[2, 1, 0])
+            record["speculation"] = dict(drafts=3, draft_tokens=9, accepted_tokens=3,
+                                         accepted_by_position=[2, 1, 0], verified_by_position=[3, 3, 3])
         if not case["eager"]:
             table = RUST_TABLE if case["rust"] else TABLE
             log += CAPTURE + table
@@ -186,6 +187,9 @@ class PairedGate(unittest.TestCase):
                          {"kv_cache_dtype": "fp8_e5m2"}, {"weight_format": "fp8"},
                          {"command": original["command"] + ["--performance-mode", "interactivity"]},
                          {"speculation": dict(original["speculation"], accepted_tokens=0)},
+                         {"speculation": dict(original["speculation"], accepted_by_position=[1, 2, 0])},
+                         {"speculation": dict(original["speculation"], verified_by_position=[3, 3, 0])},
+                         {"speculation": dict(original["speculation"], verified_by_position=[3, 3, 3.0])},
                          {"probe_receipts": None}, {"sampling": []}, {"rust_requested": False}):
             suite.write_json(record / "result.json", dict(original, **mutation))
             with self.subTest(key=next(iter(mutation))), self.assertRaises(ValueError):

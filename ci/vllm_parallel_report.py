@@ -99,6 +99,8 @@ def _tool_evidence(run, config):
 
 def validate_pp_mtp(report, root, suite):
     """Bind a paired L2 result to the requested weight format and both runs."""
+    from tools.vllm_mooncake_probe import check_mtp_receipt
+
     variant = suite.removeprefix("vllm-pp-mtp-")
     precision = variant.removesuffix("-rust")
     rust = variant.endswith("-rust")
@@ -150,13 +152,8 @@ def validate_pp_mtp(report, root, suite):
             if run["gates"]["tools"] != "PASS" or not _tool_evidence(run, config):
                 problems.append(f"{mode} tool calls")
             spec = run["speculation"]
-            positions = spec["accepted_by_position"]
-            counts = (spec["drafts"], spec["draft_tokens"], spec["accepted_tokens"], *positions)
-            if (any(type(x) is not int for x in counts)
-                    or spec["pp_ranks"] != [0, 1] or spec["draft_tokens"] != 3 * spec["drafts"]
-                    or not 0 < spec["accepted_tokens"] <= spec["draft_tokens"]
-                    or len(positions) != 3 or sum(positions) != spec["accepted_tokens"]
-                    or not all(0 <= n <= spec["drafts"] for n in positions)):
+            check_mtp_receipt(spec, 3)
+            if spec["pp_ranks"] != [0, 1]:
                 problems.append(f"{mode} MTP3")
             if mode == "default":
                 dispatches = run["graphs"]["dispatches"]

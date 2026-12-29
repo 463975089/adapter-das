@@ -287,7 +287,23 @@ def check_draft_baseline(text, *, model, draft_width, expected_decode_engines=1)
                                  "and take a new idle snapshot before evaluation")
 
 
-def draft_position_deltas(before, after, width):
+def check_mtp_receipt(stats, width):
+    """Recheck a fixed-width MTP activity receipt, including rarely accepted tails."""
+    drafts = stats["drafts"]
+    accepted = stats["accepted_by_position"]
+    verified = stats["verified_by_position"]
+    if (type(width) is not int or width < 1 or not isinstance(accepted, list)
+            or not isinstance(verified, list) or len(accepted) != width or len(verified) != width
+            or any(type(n) is not int for n in (
+                drafts, stats["draft_tokens"], stats["accepted_tokens"], *accepted, *verified))
+            or drafts < 1 or stats["draft_tokens"] != width * drafts
+            or not 0 < sum(accepted) == stats["accepted_tokens"]
+            or verified != [drafts] * width
+            or any(not 0 <= n <= prev for n, prev in zip(accepted, [drafts] + accepted))):
+        raise ValueError("invalid MTP position evidence")
+
+
+def draft_position_deltas(before, after, width, *, require_all_accepted=True):
     """Check a fixed-width draft window per engine before merging position totals."""
     positions = range(width)
     accepted = [0] * width
@@ -302,7 +318,7 @@ def draft_position_deltas(before, after, width):
                 raise ValueError(f"inconsistent draft counters at position {i}")
             accepted[i] += a[i]
             verified[i] += v[i]
-    if not all(accepted):
+    if require_all_accepted and not all(accepted):
         raise ValueError("not all draft positions were accepted in the window")
     return {"accepted_by_position": accepted, "verified_by_position": verified}
 

@@ -883,8 +883,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     @staticmethod
     def _mtp_metrics(drafts=6, positions=(5, 3, 1), name="ci-test"):
         labels = f'engine="0",model_name="{name}"'
-        counts = {"drafts": drafts, "draft_tokens": drafts * 3, "accepted_tokens": sum(positions)}
+        counts = {"drafts": drafts, "draft_tokens": drafts * 3,
+                  "accepted_tokens": sum(positions), "verified_tokens": drafts * 3}
         rows = [f"vllm:spec_decode_num_{key}_total{{{labels}}} {n}" for key, n in counts.items()]
+        rows += [f'vllm:spec_decode_num_verified_tokens_per_pos_total{{{labels},position="{i}"}} {drafts}'
+                 for i in range(3)]
         rows += [f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{{labels},position="{i}"}} {n}'
                  for i, n in enumerate(positions)]
         rows += [f"vllm:num_requests_{key}{{{labels}}} 0" for key in ("running", "waiting")]
@@ -901,6 +904,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         receipt = suite.mtp_evidence(case, log, before, after)
         self.assertEqual((receipt["drafts"], receipt["draft_tokens"], receipt["accepted_tokens"]), (4, 12, 6))
         self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
+        self.assertEqual(receipt["verified_by_position"], [4, 4, 4])
         self.assertEqual(receipt["pp_ranks"], [0, 1])
         config = log.splitlines()[0] + "\n"
         workers = "\n".join(f"(Worker_PP{pp}_TP{tp}_EP{tp} pid={100 + pp * 2 + tp}) INFO"
@@ -922,12 +926,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for end, reason in (
             (self._mtp_metrics(2, (2, 1, 0)), "no speculative decoding"),
             (self._mtp_metrics(1, (1, 0, 0)), "counter reset"),
-            (metrics.replace("} 18", "} 17"), "draft width"),
+            (metrics.replace("} 18", "} 17", 1), "draft width"),
             (self._mtp_metrics(6, (2, 1, 0)), "missing acceptance"),
-            (self._mtp_metrics(6, (5, 0, 0)), "invalid MTP position"),
+            (self._mtp_metrics(6, (5, 0, 0)), "counter reset"),
+            # Each snapshot is a plausible prefix, but the window [1, 2, 0] is impossible.
+            (self._mtp_metrics(6, (3, 3, 0)), "inconsistent draft"),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 suite.mtp_evidence(case, log, before, suite._mtp_snapshot(end, "ci-test", 3))
+
+    def test_short_mtp_probe_checks_verification_even_without_tail_acceptance(self):
+        log = ("Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+               "num_spec_tokens=3), pipeline_parallel_size=1")
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        text = self._mtp_metrics(6, (5, 3, 0))
+        # The Rust frontend does not emit the counters in position order.
+        after = suite._mtp_snapshot("\n".join(reversed(text.splitlines())), "ci-test", 3)
+        report = suite.mtp_evidence({"mtp": 3}, log, before, after)
+        self.assertEqual(report["accepted_by_position"], [3, 2, 0])
+        self.assertEqual(report["verified_by_position"], [4, 4, 4])
+        rows = text.splitlines()
+        last = next(row for row in rows if 'verified_tokens_per_pos' in row and 'position="2"' in row)
+        for altered in ("", last.replace('position="2"', 'position="02"'),
+                        last.replace("} 6", "} 5"), last.replace("} 6", "} 6.5"),
+                        last + "\n" + last):
+            with self.subTest(row=altered), self.assertRaises(ValueError):
+                end = suite._mtp_snapshot(text.replace(last, altered), "ci-test", 3)
+                suite.mtp_evidence({"mtp": 3}, log, before, end)
 
     def test_mtp_snapshot_requires_one_idle_served_engine_and_all_positions(self):
         metrics = self._mtp_metrics()
