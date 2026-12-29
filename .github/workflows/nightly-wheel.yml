@@ -133,6 +133,10 @@ jobs:
           echo "RUSTUP_HOME=${RUSTUP_HOME}" >> "$GITHUB_ENV"
           echo "RUSTUP_TOOLCHAIN=1.95.0" >> "$GITHUB_ENV"
           echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+          # setuptools-scm 会清掉 GIT_CONFIG_GLOBAL 后调用 git；checkout 的
+          # safe.directory 只在临时 global config 里，会在此丢失并导致后续
+          # sgl-kernel egg_info 报 dubious ownership。写入真实 HOME 配置兜底。
+          git config --file "$HOME/.gitconfig" --add safe.directory "$GITHUB_WORKSPACE"
           python3 -m pip install --no-cache-dir "setuptools>=78.1.1,<81" "wheel==0.45.1" setuptools-scm setuptools-rust
 
       # AMDGPU_TARGETS 由基础镜像/runner 环境提供，setup_hip.py 会为其中
