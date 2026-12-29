@@ -14,6 +14,7 @@ from pathlib import Path
 from ci.vllm_kv_report import MANIFEST
 from tools import vllm_model_suite as suite
 from tools.vllm_mooncake_probe import check_mtp_receipt
+from tools.vllm_runtime_versions import check_versions
 
 # The acceptance matrix must not come from the runtime capability being tested.
 LANES = {
@@ -34,12 +35,6 @@ def _read(path):
     if not isinstance(data, dict):
         raise ValueError(f"expected an object in {path.name}")
     return data
-
-
-def _check_versions(packages):
-    for name in ("vllm", "hcu-vllm-das-plugin"):
-        if packages[name].split("+")[0] != "0.36.0":
-            raise ValueError(f"unexpected {name} version")
 
 
 def _plugin_sources():
@@ -125,7 +120,7 @@ def _collect(root, arch, devices):
             or {"performance_mode", "compilation_config", "kernel_config", "hf_overrides"} & summary.keys()):
         raise ValueError("missing or unexpected G5 cases")
     packages = summary["packages"]
-    _check_versions(packages)
+    check_versions(packages, require_plugin=True)
     results = []
     checkpoints = set()
     for mid in ids:
@@ -183,7 +178,8 @@ def main(argv=None):
     report = {"arch": args.arch, "verdict": "FAIL", "cases": []}
     try:
         devices = _devices(args.devices)
-        _check_versions({name: importlib.metadata.version(name) for name in ("vllm", "hcu-vllm-das-plugin")})
+        check_versions({name: importlib.metadata.version(name) for name in ("vllm", "hcu-vllm-das-plugin")},
+                       require_plugin=True)
         arches = suite._device_arches({"HIP_VISIBLE_DEVICES": args.devices, "CUDA_VISIBLE_DEVICES": args.devices})
         if arches != [args.arch, args.arch]:
             raise ValueError(f"expected two {args.arch} devices, got {arches}")

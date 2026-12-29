@@ -207,6 +207,23 @@ class PairedGate(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.verify_report(out, "gfx938", "2,3")
 
+    def test_release_target_follows_line_card_and_rejects_missing_target(self):
+        from tools import vllm_runtime_versions as runtime
+
+        with tempfile.TemporaryDirectory() as root:
+            line = Path(root) / "line_card.json"
+            packages = {"vllm": "0.37.0+dtk2610", runtime.PLUGIN: "0.37.0"}
+            with patch.object(runtime, "LINE_CARD", line):
+                line.write_text(json.dumps({"targets": {"vllm": {"version": "0.37.0"}}}))
+                runtime.check_versions(packages, require_plugin=True)
+                with self.assertRaisesRegex(ValueError, "vllm"):
+                    runtime.check_versions(dict(packages, vllm="0.36.0"), require_plugin=True)
+                with self.assertRaisesRegex(ValueError, runtime.PLUGIN):
+                    runtime.check_versions({"vllm": "0.37.0"}, require_plugin=True)
+                line.write_text("{}")
+                with self.assertRaises(KeyError):
+                    runtime.check_versions(packages, require_plugin=True)
+
     def test_missing_or_stale_plugin_fails_before_model_load(self):
         for arch, version in (("gfx936", None), ("gfx938", "0.33.0")):
             rc, out = self.execute(arch, plugin=version)

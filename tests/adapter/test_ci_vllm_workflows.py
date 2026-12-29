@@ -135,7 +135,8 @@ class WorkflowTests(unittest.TestCase):
         ids = "q25-05b q3-32b q3-30b-a3b"
         passed = dict.fromkeys(ids.split(), "PASS")
         base = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long"), "PASS")
-        report = {"verdict": "PASS", "items": passed, "models": {mid: dict(base) for mid in passed}}
+        report = {"verdict": "PASS", "items": passed, "models": {mid: dict(base) for mid in passed},
+                  "packages": {"vllm": "0.36.0+dtk2610.torch2130"}}
         self.assertFalse(check_summary(report, ids, ""))
         report.update(probe_logprobs=True, placements={
             mid: {"eager": {"devices": [0]}, "default": {"devices": [0]}} for mid in passed})
@@ -144,6 +145,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(check_summary(report, ids, ""))
         report["models"]["q25-05b"]["sampling"] = "PASS"
         self.assertTrue(check_summary(report, ids, ""))
+        plugin = "hcu-vllm-das-plugin"
+        mixed = {"vllm": "0.36.0", plugin: "0.33.0"}
+        for packages in (None, {}, [], {"vllm": None}, {"vllm": "0.33.0"}, mixed,
+                         {**mixed, plugin: None}, {"vllm": "0.36.0+"}, {"vllm": "0.36.0rc1"}):
+            with self.subTest(packages=packages):
+                self.assertFalse(check_summary(dict(report, packages=packages), ids, ""))
+        self.assertTrue(check_summary(dict(report, packages={**mixed, plugin: "0.36.0+local.4"}), ids, ""))
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp) / "results/vllm-l2/summary.json"
             p.parent.mkdir(parents=True)
@@ -166,11 +174,15 @@ class WorkflowTests(unittest.TestCase):
                                "MTP", "tools", "prefix-cache", "G5-graph", "probe-logprobs"), "PASS")
         placements = dict.fromkeys(("eager", "default"), {"devices": [0, 1]})
         result = {"items": {model: "PASS"}, "models": {model: gates}, "verdict": "PASS",
+                  "packages": {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0+git.1"},
                   "placements": {model: placements}, "graph_frontend": "rust", "probe_logprobs": True}
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "results/vllm-l2/summary.json"
             path.parent.mkdir(parents=True)
             for changes in (None, {"graph_frontend": "python"}, {"probe_logprobs": False},
+                            {"packages": {"vllm": "0.33.0", "hcu-vllm-das-plugin": "0.33.0"}},
+                            {"packages": {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.33.0"}},
+                            {"packages": {}},
                             {"items": {"stale": "PASS"}}, {"placements": {model: {"default": {}}}},
                             {"models": {model: dict(gates, MTP="FAIL")}},
                             {"models": {model: {k: v for k, v in gates.items() if k != "G5-graph"}}}):

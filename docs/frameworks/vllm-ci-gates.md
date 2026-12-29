@@ -875,6 +875,11 @@ LightOp INT8 或其图路径时不应用此选择。TRITON_ATTN、后端留空�
   未指定时沿用四卡池，仅使用预留的 0、1 卡。两类 runner 在容器内沿用同一个
   `HCU_VLLM_MODEL_ROOT`，按上表的目录名将各自的模型挂载到该路径下。
   L1.5、普通 L2 和 Preload 等任务也读取该变量，避免为单次 G5 修改仓库共用根目录。
+- **版本核验**　L2 的 `summary.json` 必须记录 `packages.vllm`。已安装的
+  `hcu-vllm-das-plugin` 与 Core 均须匹配 `ci/line_card.json` 中的
+  `targets.vllm.version`。允许 `+dtk2610.torch2130` 等本地构建后缀。
+  普通 L2 可以独立验收 Adapter，G5 专项要求 Plugin 在场。L1.5 使用上游清单指定的版本，
+  在开始 pytest 前核对已安装组件。版本一致仍需分别核对构建来源和设备证据。
 - **镜像与构建**　手动 G5 的构建和验收共用 `HCU_VLLM_CI_IMAGE`，留空时沿用
   `ci/ci_docker_image`。L0 在 `ubuntu-latest` 上独立运行。建议用受信镜像的
   `@sha256:<摘要>` 固定版本，预装 vLLM 和 hcu-vllm-das-plugin 0.36.0，保留镜像摘要和

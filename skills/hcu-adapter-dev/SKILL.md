@@ -44,6 +44,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 Adapter 和 Plugin 后续开发都从各自最新的 `upstream/main` 建分支，经个人
 fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目标版本。
 主线 vLLM 版本从 `ci/line_card.json` 的 `targets.vllm.version` 读取。
+L2 汇总和 G5 复验共用 `tools/vllm_runtime_versions.py`。缺 Core 版本、混装旧版
+Plugin 或构建后缀不合法时验收失败。普通 L2 可以只安装 Core 与 Adapter，联合 G5
+必须提供配套 Plugin。L1.5 按所选上游清单校验，历史复测与当前主线分开记录。
+检查 L1 插件发现时另用无 Plugin 扩展的环境，避免已安装的入口影响发现结果。
 保留 SGLang 的版本、镜像矩阵和主线双包互锁。检查 `vllm --version`、
 `vllm serve --help` 和随包 Rust 运行程序，单独导入 Python 模块不足以验收。
 

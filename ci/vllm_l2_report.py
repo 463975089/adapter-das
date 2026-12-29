@@ -2,6 +2,7 @@
 """Match an L2 summary to the requested cases, frontend and reserved devices."""
 
 from tools.vllm_model_suite import DEFAULT_MANIFEST, GATES, load_models, worker_count
+from tools.vllm_runtime_versions import check_versions
 
 
 def _required_gates(case):
@@ -19,6 +20,10 @@ def _required_gates(case):
 
 def check_summary(report, request, devices, *, pair="graphs", nightly=True):
     """Require the selected mode even if a stale report claims success."""
+    try:
+        check_versions(report.get("packages"), require_plugin=False)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
     manifest = DEFAULT_MANIFEST
     selected = request.split()
     reserved = [0]
