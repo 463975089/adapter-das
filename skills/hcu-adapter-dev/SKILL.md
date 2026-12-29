@@ -1218,12 +1218,14 @@ env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none PYTEST_D
   复核 INT8 时包含三维空批、空序列、非空输入和预量化输入，保留分区输出宽度与 TP 通信。
   这些契约在 CPU 上验证接口和形状，HCU 数值与图回放需要另测。
 - 分片必须使用同一类卡。每片写入实际架构，`--summary` 直接读取分片记录，无需可见设备。
+- 本地复测沿用 CI 构建提交的完整测试目录。离线测试需一并准备 `ci/`、`tools/`、`tests/`（含 `tests/tools/` 和夹具）、`docs/env-vars.md` 和相应技能文档。先校验安装包与测试代码的来源。缺文件时补齐同一提交，再用新目录重跑整轮，不能拼接不同轮次的分片。
+- 用 PR 工作流的 `HCU_L1_TIMEOUT_SCALE` 复测。扩展发现套件包含独立解释器和 spawn 子进程，按文件累计计时。保留超时日志，区分文件级超时、子进程超时和断言失败。实测结果按卡型列出，不能用另一种卡的结果改写本卡的 `incomplete`。
 - L1 在分片探测设备前自动核对入口。先运行 `HCU_ADAPTER_HOST=none python -c 'from tools.vllm_lane import check_host_discovery; check_host_discovery()'` 可单独检查环境。汇总与普通清单查询不触发预检。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
 - L1 宿主测试使用独立环境，先安装 Core 和 Adapter，保留真实的 `hcu_adapter` 通用入口。运行 `test_vllm_commit_fatal_discovery.py` 前，`hcu_adapter.extensions` 应为空，测试会自己安装三个探针。已装 Plugin 的环境会额外发现业务入口，单独设置 `VLLM_PLUGINS` 无法移除包元数据。保留断言，在另一份装有 Plugin 的环境做集成和 L2 验证。
 - 单卡仍用 `bash ci/vllm_host_lane.sh 0`。分片时在同一提交、环境和卡型上给每片独占一张卡。以下示例使用两张 gfx938，卡号按实际分配调整。每轮新建共享目录，索引从 0 开始。全部结束后必须运行 `--summary` 核对当前完整清单。汇总拒绝空文件、缺片、重复或错位结果。检查 `incomplete` 的逐项原因，gfx936 专属测试另在对应机器补跑，保留每片日志。
 
 ```bash
-export HCU_L1_SHARD_COUNT=2
+export HCU_L1_SHARD_COUNT=2 HCU_L1_TIMEOUT_SCALE=2
 export HCU_L1_SHARD_DIR="$(mktemp -d)"
 HCU_L1_SHARD_INDEX=0 bash ci/vllm_host_lane.sh 0 >"$HCU_L1_SHARD_DIR/0.log" 2>&1 &
 first=$!
