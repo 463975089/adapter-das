@@ -1818,7 +1818,71 @@ def test_frontend_binding_checks_all_output_workers():
                 _check_frontend("rust", before, delta, window, stats)
 
 
-def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, capsys):
+def _prefill_access(frontend="python", *, bootstrap=True):
+    startup, access, _ = _frontend_logs(frontend)
+    startup = "".join(line for line in startup.splitlines(keepends=True)
+                      if "Graph capturing finished" not in line)
+    startup += ("(Worker_PCP0_EP0 pid=30) INFO [mooncake_connector.py:2419] "
+                "Initializing Mooncake Transfer Engine worker id\n")
+    if bootstrap:
+        startup += "INFO:     Started server process [30]\n"
+    return startup, access
+
+
+@pytest.mark.parametrize("fault", [
+    None, "empty", "missing", "extra", "http_error", "wrong_path", "restart", "foreign_pid",
+    "wrong_bootstrap", "wrong_rank", "mixed_pid", "no_selection", "worker_restart",
+])
+def test_plain_mooncake_prefill_access_window(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    _layerwise_case(tmp_path, full_only=False)
+    args = suite.parse_args([".", "--model", SpeculativeWindowTests.model,
+                             "--mooncake-metrics", "p0", "p1", "d0", "d1",
+                             "--prefill-logs", "p.start", "p.end", "--graph-logs", "d.start", "d.end",
+                             "--expected-graph-mode", "FULL_AND_PIECEWISE", "--expected-decode-engines", "2"])
+    startup, access = _prefill_access()
+    delta = access * 32
+    if fault == "empty":
+        delta = ""
+    elif fault == "missing":
+        delta = access * 31
+    elif fault == "extra":
+        delta += access
+    elif fault == "http_error":
+        delta = delta.replace("200 OK", "500 Internal Server Error", 1)
+    elif fault == "wrong_path":
+        delta = delta.replace("/v1/chat/completions", "/v1/completions", 1)
+    elif fault == "restart":
+        delta += "INFO:     Started server process [99]\n"
+    elif fault == "worker_restart":
+        delta += ("(Worker_PCP0_EP0 pid=91) INFO [mooncake_connector.py:2419] "
+                  "Initializing Mooncake Transfer Engine worker 1\n")
+    elif fault == "foreign_pid":
+        startup = startup.replace("process [42]", "process [44]")
+    elif fault == "wrong_bootstrap":
+        startup = startup.replace("process [30]", "process [31]")
+    elif fault == "wrong_rank":
+        startup = startup.replace("PCP0_EP0", "PCP1_EP1")
+    elif fault == "mixed_pid":
+        delta = "(APIServer pid=99) " + delta
+    elif fault == "no_selection":
+        startup = startup.replace("Frontend selection:", "Unknown:")
+    marked = _marked_window(startup, delta, *args.mooncake_metrics[:2])
+    for path, text in zip(args.prefill_logs, marked):
+        path.write_text(text)
+    if fault:
+        with pytest.raises(ValueError):
+            suite.validate(args)
+    else:
+        report = suite.validate(args)
+        assert suite.passed(args, report)
+        assert report["mooncake"]["prefill_chat_window"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("frontend,bootstrap", [("python", True), ("python", False), ("rust", True)])
+def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, capsys, frontend, bootstrap):
     from tools import vllm_evalscope, vllm_mooncake_probe
 
     before, after = tmp_path / "before", tmp_path / "after"
@@ -1830,7 +1894,9 @@ def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, cap
     before.write_text(start)
     after.write_text(end)
     prefill = tmp_path / "p.start", tmp_path / "p.end"
-    for path, text in zip(prefill, _marked_window("producer\n", access * 32, *metrics[:2])):
+    p_start, p_access = _prefill_access(frontend, bootstrap=bootstrap)
+    marked = _marked_window(p_start, p_access * 32, *metrics[:2], frontend=frontend)
+    for path, text in zip(prefill, marked):
         path.write_text(text)
     summary = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=summary))
@@ -1846,7 +1912,10 @@ def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, cap
              "--verify-chat-window", "--expected-decode-engines", "8"]
     monkeypatch.setattr("sys.argv", flags)
     vllm_evalscope.main()
-    assert json.loads(capsys.readouterr().out)["mooncake"]["dspark_receipts"] == receipts.return_value
+    result = json.loads(capsys.readouterr().out)["mooncake"]
+    assert result["prefill_chat_window"]["successful_chat"] == 32
+    assert result["prefill_chat_window"]["frontend"] == frontend
+    assert result["dspark_receipts"] == receipts.return_value
     receipts.assert_called_once_with(start, end,
                                      expected_requests=32, expected_decode_engines=8)
     reused = vllm_evalscope.parse_args(flags[1:])

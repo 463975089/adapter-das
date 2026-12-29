@@ -34,7 +34,9 @@ DeepEP 管理器或 Mooncake 初始化 rank 不符都会失败。此处只验证
 
 联合验收从同一端口读取 Prometheus 原始字节，再用一次只读的
 `GET /v1/models` 把阶段、轮号和摘要写入该服务的访问日志。保持访问日志开启。
-不改模型提示、采样参数或服务启动选项。工具只向本机回环端口采集。
+保留原模型提示与采样参数。工具只向本机回环端口采集。
+Python 前端的联合验收每端只接受一个 API 进程。DP 大于 1 且默认会启动多个
+API 进程时加 `--api-server-count 1`，保留原有 DP 数。该选项仅用于明确验收日志的来源。
 如服务端口为 8000，可省略 `--port`。每轮使用新目录。日志与指标应保留在受信环境内。
 
 在预热完成、服务空闲且统计刷新后执行。设置 `SERVER_LOG` 为该服务从启动开始的完整日志。
@@ -55,6 +57,9 @@ python -m tools.vllm_metric_window after --server-log "$SERVER_LOG" --out "$WIND
 `--round "$ROUND"`，两端各用自己的目录、端口和服务日志。两端都完成 before
 再开始评测。下文用 `p.before` 和 `pgraph.before` 表示 P 端两类文件，
 D 端和 after 同理。只有原始抓取、没有访问标记的旧记录须重新采集。
+普通 Mooncake 的 P 和 D 端都须在窗口内记录相同数量的成功聊天请求。
+前后端可分别选择 Python 或 Rust。P 端无需提供图调度表。若另有本机
+bootstrap 进程，其 PID 必须与 Mooncake 的零号 worker 一致。
 这些检查用于防止混用历史数据，不能对抗能改写全部日志与原始记录的操作者。
 
 ### 分层 MTP 的双节点评测

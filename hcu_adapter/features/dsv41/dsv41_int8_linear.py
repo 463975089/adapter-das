@@ -73,6 +73,10 @@ def _empty_safe_forward(forward):
 def _bind_empty_rows(layer):
     # Preserve Core's bias, TP collectives and return protocol. Do not replace
     # class methods, external wrappers or a previous binding on reload.
+    if getattr(linear.apply_flattened, "_hcu_empty_linear", False):
+        # Normal 0.36 startup already handles zero rows inside Core forward.
+        # Keep class lookup live for instrumentation installed at any time.
+        return
     forward = getattr(getattr(layer, "forward", None), "__func__", None)
     # Class attributes may already point at a wrapper. functools.wraps copies
     # the name and module, but not the function's defining namespace.

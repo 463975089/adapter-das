@@ -10,7 +10,42 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import pytest
 from hcu_adapter.features.dsa import glm_flashmla
-config = runpy.run_path(str(Path(__file__).with_name("test_vllm_glm_flashmla.py")))["config"]
+_fixtures = runpy.run_path(str(Path(__file__).with_name("test_vllm_glm_flashmla.py")))
+config = _fixtures["config"]
+
+
+def test_core_v32_channel_int4_indexer_keeps_native_architecture(monkeypatch):
+    from hcu_adapter.bridges import vllm
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+    from hcu_adapter.infra import hcu_env
+
+    # Core 0.36 constructs the platform V32 model without the 0.33 rewrite.
+    cfg = _fixtures["_channel_int4_config"]()
+    hf = cfg.model_config.hf_text_config
+    pc = cfg.parallel_config
+    device = NS(detected=True, architecture="gfx936")
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: device)
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    assert indexer.matches(cfg)
+    assert cfg.model_config.hf_config is hf
+    assert hf.architectures == ["GlmMoeDsaForCausalLM"]
+    for obj, key, value in (
+        (device, "architecture", "gfx938"), (device, "detected", False),
+        (pc, "tensor_parallel_size", 4), (pc, "pipeline_parallel_size", 2),
+        (pc, "data_parallel_size", 2), (pc, "enable_expert_parallel", True),
+        (pc, "prefill_context_parallel_size", 8), (pc, "decode_context_parallel_size", 2),
+        (cfg, "speculative_config", object()), (hf, "num_hidden_layers", 77),
+        (hf, "index_topk", 1024), (hf, "model_type", "deepseek_v32"),
+        (cfg.attention_config, "hisparse_config", object()),
+        (cfg.attention_config, "backend", "TRITON_MLA"),
+        (cfg.cache_config, "cache_dtype", "auto"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not indexer.matches(cfg), key
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not indexer.matches(cfg)
+
 
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 def test_ep_mtp_uses_private_core_configs(monkeypatch, arch):

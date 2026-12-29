@@ -68,9 +68,9 @@ def _chat_window(log_delta, expected, *, check_source=False):
     return result
 
 
-def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=None):
-    """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
-    from tools.vllm_model_suite import _core_graph_rows, runtime_evidence
+def _check_access(frontend, before, delta, window, *, bootstrap_pid=None):
+    """Match one API process to the HTTP responses in its measured interval."""
+    from tools.vllm_model_suite import runtime_evidence
 
     if not before.endswith("\n") or not delta.endswith("\n"):
         raise ValueError("incomplete log record at a snapshot boundary")
@@ -82,7 +82,7 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
         # Keep the ordinary one-server check for the API and every other mode.
         bootstrap = rf"^INFO:\s+Started server process \[{bootstrap_pid}\]\s*$"
         before, count = re.subn(bootstrap, "", before, flags=re.MULTILINE)
-        if count != 1 or rust:
+        if count != 1:
             raise ValueError("missing or ambiguous Mooncake bootstrap process")
     markers = ("Frontend selection:", "Launching Rust frontend", "Started server process [")
     if (tuple(before.count(text) for text in markers) != (1, int(rust), int(not rust))
@@ -97,8 +97,6 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
     pid = selection[1]
     if window["access_source"] != ("rust" if rust else "uvicorn"):
         raise ValueError("wrong HTTP access source")
-    if graphs.get("source") != ("worker_dispatch" if rust else None):
-        raise ValueError("wrong graph source")
     if rust:
         launch = (rf"^\(MainProcess pid={pid}\) INFO [\d:., -]+"
                   r"\[(?:v1/)?utils\.py:\d+\] Launching Rust frontend: ")
@@ -108,6 +106,23 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
         frontend_pids = set(re.findall(r"^\(RustFrontend pid=(\d+)\)", before, re.MULTILINE))
         if frontend_pids != {window["access_pid"]}:
             raise ValueError("Rust frontend PID changed or missing at baseline")
+    elif (not re.search(rf"^INFO:\s+Started server process \[{pid}\]\s*$", before, re.MULTILINE)
+          or window["access_pid"] not in (None, pid)):
+        # Stock Uvicorn access records omit the PID. Its sole API startup
+        # must still belong to the process that selected the frontend.
+        raise ValueError("Uvicorn PID does not match frontend selection")
+    return pid, before, delta
+
+
+def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=None):
+    """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
+    from tools.vllm_model_suite import _core_graph_rows
+
+    pid, before, delta = _check_access(frontend, before, delta, window, bootstrap_pid=bootstrap_pid)
+    rust = frontend == "rust"
+    if graphs.get("source") != ("worker_dispatch" if rust else None):
+        raise ValueError("wrong graph source")
+    if rust:
         worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
         known = set(re.findall(worker, before, re.MULTILINE))
         # The worker extension writes a complete one-batch row atomically.
@@ -124,12 +139,6 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
                 or len(producers) != len({dp for _, dp, _ in workers})):
             raise ValueError("unknown or ambiguous graph worker")
     else:
-        # Stock Uvicorn access lines are PID-less. Require a unique Uvicorn
-        # startup and Core stats from that same process. Check an explicit
-        # access PID as well when the deployment prefixes those lines.
-        if (not re.search(rf"^INFO:\s+Started server process \[{pid}\]\s*$", before, re.MULTILINE)
-                or window["access_pid"] not in (None, pid)):
-            raise ValueError("Uvicorn PID does not match frontend selection")
         logger = (rf"^\(APIServer(?:_\d+)? pid={pid}\) INFO [\d:., -]+"
                   r"\[cuda_graph\.py:\d+\] [ \t]*")
         tables = re.findall(logger + r"\*\*CUDAGraph Stats:\*\*", delta, re.MULTILINE)
@@ -137,6 +146,31 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
         if (not tables or len(tables) != delta.count("**CUDAGraph Stats:**")
                 or [row.strip() for row in rows] != _core_graph_rows(delta)):
             raise ValueError("graph table does not belong to the Python API server")
+
+
+def _prefill_chat_window(before, after, expected):
+    """The proxy forwards the same chat route to P, independently of D's frontend."""
+    delta = after[len(before):]
+    if "Initializing Mooncake Transfer Engine worker " in delta:
+        raise ValueError("Mooncake prefill worker changed during scoring")
+    window = _chat_window(delta, expected, check_source=True)
+    if window["verdict"] != "PASS":
+        raise ValueError("invalid prefill chat window")
+    frontend = "rust" if window["access_source"] == "rust" else "python"
+    bootstrap_pid = None
+    # External bootstrap has no local Uvicorn process. If an extra startup
+    # exists, it must be the Mooncake worker with rank zero on every axis.
+    if before.count("Started server process [") > int(frontend == "python"):
+        owners = re.findall(
+            r"^\((?:Worker|EngineCore)(?:_(?:DP|PP|PCP|TP|DCP|EP)0)* pid=([1-9]\d*)\) [^\n]*"
+            r"\[mooncake_connector\.py:\d+\] Initializing Mooncake Transfer Engine worker ",
+            re.sub(r"\x1b\[[0-9;]*m", "", before), re.MULTILINE)
+        if len(owners) != 1:
+            raise ValueError("missing or ambiguous prefill bootstrap owner")
+        bootstrap_pid = owners[0]
+    _check_access(frontend, before, delta, window, bootstrap_pid=bootstrap_pid)
+    window["frontend"] = frontend
+    return window
 
 
 def _one(root, pattern):
@@ -664,6 +698,8 @@ def validate(args):
         )
         if "request_window" not in result["mooncake"]:
             result["unverified_metrics"] = "Missing model and engine labels on Mooncake metrics"
+        if args.prefill_logs:
+            result["mooncake"]["prefill_chat_window"] = _prefill_chat_window(start, end, result["total"])
     elif args.speculative_metrics:
         result["speculative"] = inspect_speculative(
             metrics, model=args.model, draft_width=args.draft_width,

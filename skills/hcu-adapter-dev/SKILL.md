@@ -73,10 +73,14 @@ EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server
 普通 Mooncake 联合验收加 `--prefill-logs P_BEFORE P_AFTER`，分层 MTP 用
 `--layerwise-mtp`。P 和 D 的 before 使用同一轮号，第二端用 `--round` 指定第一端
 输出的轮号。各自留存独立证据，不得把一端的快照重复用于另一端。
+联合验收的 Python 端使用单个 API 进程。DP 会默认启动多个进程时加
+`--api-server-count 1`，不改变 DP 数。普通 Mooncake 也须逐端核对 32 个成功
+聊天请求、前端及 PID。缺请求、HTTP 失败、重启、冒用 bootstrap 进程均须拒绝。
 只有 curl 抓取的独立指标可供预检，不能替代联合验收的原始快照。
 单个请求超时应保留其他编号、结束指标和可用日志边界，失败项只记编号和错误类型。
 禁止删掉失败项后重算通过率。GSM8K 的独立观测失败与 L2 结果分开报告。
-INT8 空行修复只绑定 Core 原始 Linear 实现。覆盖类级 `forward` 在层构造前后
+v0.36 已安装通用空批次修复时，INT8 保留类级方法查找，在包装生效和解除后都测试
+三维空批次。缺少通用修复时，局部修复只绑定 Core 原始 Linear 实现。覆盖类级 `forward` 在层构造前后
 被包装及恢复的情况，包含带或不带 `functools.wraps` 的包装、继承和重复加载。
 保留外部包装的调用路径，并以 `test_int8_empty_layer_contract.py` 验证。
 图统计必须逐行检查模式、正整数计数和填充关系。Rust 每条记录只含一个批次，
@@ -1723,6 +1727,10 @@ modify vLLM's shared installation.
   验证查询精度由实际后端能力决定。每行 KV 包含 512 字节 FP8、16 字节缩放值
   和 128 字节 BF16 旋转位置编码，共 656 字节。不要把它传给普通 FP8 读取器，
   不要伪造卡型或删除其他内核的设备检查。
+- 在 gfx936 上单独验证显式 `glm53-channel-int4` 的 TP8 路径。直接用未改写的
+  `GlmMoeDsaForCausalLM` 配置验证索引器，确认 FP8 预填充和 SHUFFLE 解码。
+  分开记录分片加载、首次前向、短请求、超过 2048 token 的预填充和后续解码。
+  不把这条路径的结果用于 EP、MTP 或其他并行策略。
 - GLM-5.4 Loop 的多组缓存、滑窗和 LSE 合并需单独验证。DeepSeek V4/V4.1
   有独立压缩缓存路径。不得把 V3.2 路径的通过结果外推到这些模型。
 - 先对照 [HCU cookbook 中对应的权重、卡型和并行策略](https://github.com/HYGON-AI/inference-cookbook-das/blob/main/docs/model-deployment/vllm/glm-5.3.md)。

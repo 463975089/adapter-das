@@ -158,6 +158,8 @@ def matches(config):
         return True
     text = getattr(model, "hf_text_config", None)
     family = getattr(text, "model_type", None)
+    explicit_int4 = (family == "glm_moe_dsa"
+                     and getattr(model, "quantization", None) == "glm53-channel-int4")
     if family not in ("glm_loop_text", "glm_loop_mtp"):
         # Core's platform DSA reader consumes the same shuffled FP8 indexer
         # cache for the packed backbone and its separately built MTP draft.
@@ -166,7 +168,7 @@ def matches(config):
                              "target_model_config", None)
             family = getattr(getattr(target, "hf_config", None), "model_type", None)
         if (family != "glm_moe_dsa"
-                or getattr(model, "quantization", None) != "hcu_channel_w4a8"
+                or (not explicit_int4 and getattr(model, "quantization", None) != "hcu_channel_w4a8")
                 or config.parallel_config.decode_context_parallel_size != 1):
             return False
     if (getattr(text, "index_n_heads", None), getattr(text, "index_head_dim", None),
@@ -179,7 +181,23 @@ def matches(config):
     from hcu_adapter.bridges.vllm import detect_hcu
 
     detected = detect_hcu()
-    return detected.detected and detected.architecture in SUPPORTED_ARCHES
+    if not detected.detected or detected.architecture not in SUPPORTED_ARCHES:
+        return False
+    if explicit_int4:
+        # Core 0.36 keeps its V32 owner. Reuse the explicit provider's
+        # admission checks without rewriting the model or enabling ROCm AITER.
+        from .glm_flashmla import _channel_int4
+
+        attention = config.attention_config
+        parallel = config.parallel_config
+        return (
+            _channel_int4(config, detected.architecture, text)
+            and parallel.prefill_context_parallel_size == parallel.data_parallel_size == 1
+            and getattr(attention.backend, "name", attention.backend) == "FLASHMLA_SPARSE"
+            and attention.hisparse_config is None
+            and config.cache_config.cache_dtype == "fp8_ds_mla"
+        )
+    return True
 
 
 def prepare(layer, config):

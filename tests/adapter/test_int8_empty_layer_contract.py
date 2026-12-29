@@ -223,9 +223,19 @@ def test_empty_binding_is_local_and_preserves_batched_nonempty():
 ])
 @pytest.mark.parametrize("wrap_first", [True, False])
 @pytest.mark.parametrize("copy_metadata", [True, False])
+@pytest.mark.parametrize("startup_bridge", [False, True])
 def test_class_forward_wrapper_survives_int8_binding(
-    monkeypatch, kind, owner, wrap_first, copy_metadata,
+    monkeypatch, kind, owner, wrap_first, copy_metadata, startup_bridge,
 ):
+    if startup_bridge:
+        # Mirror 0.36 startup. Its existing empty-batch bridge handles wrapped
+        # methods without binding a second copy of Core forward per instance.
+        from hcu_adapter.bridges import vllm_empty_linear
+
+        monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+        monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+        monkeypatch.setattr(linear, "apply_flattened", linear.apply_flattened)
+        vllm_empty_linear.install()
     original = owner.forward
     calls = []
 
@@ -239,6 +249,8 @@ def test_class_forward_wrapper_survives_int8_binding(
         if wrap_first:
             patch.setattr(owner, "forward", instrumented)
         obj, weight, scales = build(kind)
+        if startup_bridge:
+            assert "forward" not in vars(obj)
         if wrap_first:
             assert obj.forward.__func__ is instrumented
         else:
@@ -249,11 +261,17 @@ def test_class_forward_wrapper_survives_int8_binding(
         assert calls == [obj]
         assert CALLS[before:] == ["quant", "gemm"]
         assert torch.equal(out, ((x.float() @ weight.float().t()) * scales.t()).to(x.dtype))
+        if startup_bridge:
+            out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
+            assert out.shape == (2, 0, N)
+            assert calls == [obj, obj]
+            assert CALLS[before:] == ["quant", "gemm"]
 
-    if not wrap_first:
+    if startup_bridge or not wrap_first:
         out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
         assert out.shape == (2, 0, N)
-        assert calls == [obj]
+        assert calls == ([obj, obj] if startup_bridge else [obj])
+        assert CALLS[before:] == ["quant", "gemm"]
 
 
 @pytest.mark.parametrize('static', [False, True])
