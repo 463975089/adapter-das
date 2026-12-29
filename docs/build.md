@@ -121,16 +121,19 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - adapter 基础依赖已钉 `packaging>=23` / `torch==2.13.0` / `triton==3.7.0`，
   即使不带 extras 也不会漂到最新 nightly。
 - 三个 extra 的分工：`sglang-runtime` 官方 sglang 运行时、`sglang-diffusion`
-  扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
+  扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
   （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
-  （vllm/tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
+  （tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
   （torchvision/torchaudio）。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是
   基础依赖，先单独钉一层效果更好。
 - 官方 sglang 本体以 `--no-deps` 安装，依赖由 adapter extra 提供。
+- vLLM 本体也以 `--no-deps` 安装；`vllm-runtime` extra 承载 `vllm==<target>`
+  以及官方 vLLM 0.36 原先随本体安装、改为 `--no-deps` 后需要显式补回的运行依赖
+  （含 fastapi 标准 extras、mistral_common/image、runai-model-streamer 的 S3/GCS/Azure extras）。
 - 从旧单 dist 版升级：先 `pip uninstall sgl-kernel`，否则同名残留与
   entry-points 双注册。
 
@@ -176,7 +179,10 @@ main 线的 nightly 由
 阶段执行，发布流程不重复）；`workflow_dispatch` 只构建并保留 artifact，
 不推 nightly。workflow 在 DTK 容器里先从 nightly 归档补装 python 侧唯一缺件
 `torch==2.13.0`（其余编译依赖由 build.sh 兜底补装），再跑
-`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源按线路
+`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。push 变更了
+`third_party/vllm`、`ci/line_card.json`、`packaging/build.sh` 或本 workflow 时，
+同次构建改用 `--with-vllm` 联编 vLLM，并把 vLLM wheel 一起上传；手动触发可用
+`with_vllm` 输入启用。打包上源按线路
 各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
 各自分支 push 时上传对应线路的包。镜像侧
 [nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建

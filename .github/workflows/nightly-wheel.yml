@@ -7,6 +7,8 @@ name: Nightly Wheel
 # + hcu-adapter 两张 wheel，版本在构建期打成
 # +dtk<DTK>.torch<TORCH>.<时间>.g<commit6>，adapter 元数据精确互锁同戳内核，
 # 产物即最终包（不走 CIUpload REPAIR / 上传后改写）。
+# 当 third_party/vllm、line card 或构建方式变化时，同次构建还会用 --with-vllm
+# 构建官方 HCU vLLM wheel，并随 dist/*.whl 一起发包。
 # push main 直接上传 nightly 归档；workflow_dispatch 只构建并保留 artifact。
 
 on:
@@ -15,6 +17,12 @@ on:
       - main
   # 手动触发构建当前所选分支，不提供 ref 输入（无法手动指定）
   workflow_dispatch:
+    inputs:
+      with_vllm:
+        description: '同时构建 vLLM wheel（手动触发只构建 artifact，不上传 nightly）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -44,11 +52,34 @@ jobs:
 
     env:
       PYPI_URL: ${{ vars.PYPI_URL }}
+      RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
       # DTK token：决定 torch 归档路径，也参与 wheel 的 dtk<ver> 版本标签。
       DTK_VER: '2610'
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # push 时按 HEAD^1 比对 third_party/vllm / line card / 构建方式是否变化。
+          fetch-depth: 2
+
+      - name: Detect vLLM build changes
+        id: vllm_changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WITH_VLLM: ${{ inputs.with_vllm }}
+        run: |
+          build_vllm=0
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${WITH_VLLM}" == "true" ]]; then build_vllm=1; fi
+          elif ! git diff --quiet HEAD^1 HEAD -- third_party/vllm ci/line_card.json packaging/build.sh .github/workflows/nightly-wheel.yml; then
+            build_vllm=1
+          fi
+          echo "build_vllm=${build_vllm}" >> "$GITHUB_OUTPUT"
+          if [[ "${build_vllm}" == "1" ]]; then
+            echo "vLLM wheel will be built (third_party/vllm, line card or build method changed)."
+          else
+            echo "No vLLM build input change; only adapter + sgl-kernel will be built."
+          fi
 
       # 基础镜像带 DTK 工具链，python 侧只补 torch（必须来自 nightly 归档，
       # 裸 PyPI 会拉到同名 CUDA 构建）；ninja/wheel 等编译依赖缺失时由
@@ -64,12 +95,44 @@ jobs:
             -i "${PYPI_URL}/nightly/dtk${DTK_VER}/+simple/" \
             --trusted-host "${PYPI_HOST}"
 
+      - name: Prepare vLLM build toolchain
+        if: steps.vllm_changes.outputs.build_vllm == '1'
+        run: |
+          set -euo pipefail
+          # 官方 vLLM 的 HCU 联编需要 AI LLVM 22 与 Rust 1.95.0。基础镜像里只有
+          # 旧版 Rust；仅在本次确实要构建 vLLM 时补装，正常双包构建不受影响。
+          if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
+            : "${RESOURCE_SERVER_URL:?RESOURCE_SERVER_URL is required to install AI LLVM}"
+            wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
+            bash /tmp/hcu_llvm_installer.sh
+            rm -f /tmp/hcu_llvm_installer.sh
+          fi
+          export CARGO_HOME="$HOME/.cargo"
+          export RUSTUP_HOME="$HOME/.rustup"
+          if [[ ! -x "${CARGO_HOME}/bin/rustup" ]]; then
+            wget -q -O /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
+            chmod +x /tmp/rustup-init
+            /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0
+            rm -f /tmp/rustup-init
+          fi
+          echo "CARGO_HOME=${CARGO_HOME}" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=${RUSTUP_HOME}" >> "$GITHUB_ENV"
+          echo "RUSTUP_TOOLCHAIN=1.95.0" >> "$GITHUB_ENV"
+          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --no-cache-dir "setuptools>=78.1.1,<81" "wheel==0.45.1" setuptools-scm setuptools-rust
+
       # AMDGPU_TARGETS 由基础镜像/runner 环境提供，setup_hip.py 会为其中
       # 每个目标生成 --offload-arch；--no-stamp/时间戳由 build.sh 统一管理。
       - name: Build stamped wheels
+        env:
+          BUILD_VLLM: ${{ steps.vllm_changes.outputs.build_vllm }}
         run: |
           if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
-          bash packaging/build.sh
+          if [[ "${BUILD_VLLM}" == "1" ]]; then
+            bash packaging/build.sh --with-vllm
+          else
+            bash packaging/build.sh
+          fi
           echo "=== wheels ==="
           ls -lh dist/*.whl
 
