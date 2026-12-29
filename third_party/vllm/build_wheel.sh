@@ -45,10 +45,10 @@ if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
 fi
 
 # OpenSSL vendored build (vLLM Rust frontend) uses several Perl core modules
-# (IPC::Cmd, File::Compare, File::Temp, Pod::Usage, ...). Rocky8's minimal Perl
-# does not ship all of them; perl-core installs the full set.
+# (IPC::Cmd, File::Compare, File::Temp, Pod::Usage, Time::Piece, ...). Rocky8's
+# minimal Perl does not ship all of them; perl-core/perl-Time-Piece install them.
 perl_missing=0
-for module in IPC::Cmd File::Compare File::Temp Pod::Usage; do
+for module in IPC::Cmd File::Compare File::Temp Pod::Usage Time::Piece; do
   if ! perl -M"${module}" -e1 >/dev/null 2>&1; then
     perl_missing=1
     break
@@ -56,7 +56,7 @@ for module in IPC::Cmd File::Compare File::Temp Pod::Usage; do
 done
 if [[ "${perl_missing}" == "1" ]]; then
   if command -v dnf >/dev/null 2>&1; then
-    dnf install -y perl-core
+    dnf install -y perl-core perl-Time-Piece
   else
     echo "Perl core modules (IPC::Cmd, File::Compare, ...) are required; install them with your OS package manager" >&2
     exit 1
@@ -68,29 +68,15 @@ export CARGO_HOME="$HOME/.cargo"
 export RUSTUP_HOME="$HOME/.rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.95.0
+export RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static
+export RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup
 if [[ ! -x "$CARGO_HOME/bin/rustup" ]]; then
-  # Tuna mirrors the rustup-init binary; rsproxy.cn carries the versioned
-  # channel files (Tuna only has stable/beta/nightly aliases).
   wget -q -O /tmp/rustup-init \
-    "https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+    "${RUSTUP_UPDATE_ROOT}/dist/x86_64-unknown-linux-gnu/rustup-init"
   chmod +x /tmp/rustup-init
-  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0 --no-self-update
 fi
-rust_installed=0
-for server in https://rsproxy.cn https://static.rust-lang.org; do
-  for attempt in 1 2 3; do
-    echo "Installing Rust 1.95.0 from ${server} (attempt ${attempt}/3)"
-    if RUSTUP_DIST_SERVER="${server}" rustup toolchain install 1.95.0 --profile minimal; then
-      rust_installed=1
-      break 2
-    fi
-    sleep 5
-  done
-done
-if [[ "${rust_installed}" != "1" ]]; then
-  echo "ERROR: failed to install Rust 1.95.0 from all mirrors" >&2
-  exit 1
-fi
+rustup toolchain install 1.95.0 --profile minimal --no-self-update
 rustup default 1.95.0
 rustc --version
 cargo --version
