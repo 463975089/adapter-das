@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tools import vllm_model_suite as suite
+from tools import vllm_parallel_profile as profile
 from tools import vllm_prefix_probe as probe
 
 
@@ -436,6 +437,66 @@ class LongSuffixTests(unittest.TestCase):
         ):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 launch(**wrong)
+
+    def test_core_attention_config_repr(self):
+        flash = "<AttentionBackendEnum.FLASHMLA: 'vllm.v1.attention.backends.mla.flashmla.FlashMLABackend'>"
+        triton = "<AttentionBackendEnum.TRITON_MLA: 'vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend'>"
+        # Full repr emitted by vLLM 0.36.0, including ordinary literal defaults.
+        config = (
+            f"AttentionConfig(backend={flash}, minimax_m3_msa_decode_backend='cutlass', backend_per_kind={{}}, "
+            "flash_attn_version=None, flash_attn_max_num_splits_for_cuda_graph=32, tokenspeed_mla_min_split_kv=1, "
+            "tq_max_kv_splits_for_cuda_graph=32, use_trtllm_attention=None, disable_flashinfer_q_quantization=False, "
+            "mla_prefill_backend=None, use_prefill_query_quantization=False, flashinfer_paged_backend='trtllm-gen', "
+            "trtllm_ragged_backend='trtllm-gen', indexer_kv_dtype='auto', indexer_decode_cp=False, "
+            "indexer_sparse_logits=None, indexer_logits_dtype='auto', sparse_mla_shard_q=True, "
+            "sparse_mla_shard_q_mode='default', sparse_mla_shard_q_min_tokens=1024, minimax_m3_indexer_cp=False, "
+            "hisparse_config=None, use_non_causal=False, sparse_mla_force_mqa=False, "
+            "sparse_mla_prefill_workspace_factor=None, flex_attn_block_m=None, flex_attn_block_n=None, "
+            "flex_attn_q_block_size=None, flex_attn_kv_block_size=None)"
+        )
+
+        def startup(value, **kwargs):
+            return self.startup(attention="FLASHMLA", attention_config=None, **kwargs).replace(
+                "'attention_config': None", "'attention_config': " + value)
+
+        for value in (
+            config,
+            config.replace(flash, "None").replace("{}", f"{{'mla_attention': {flash}}}"),
+            f"AttentionConfig(backend={triton}, backend_per_kind={{'mla_attention': {flash}}})",
+        ):
+            with self.subTest(value=value):
+                log = startup(value)
+                self.assertEqual(probe._dcp_launch(log, "r1", 8000, 2, "aiter")["attention"], "FLASHMLA")
+                self.assertEqual(profile._startup(log, fields={"model"}), {"model": "test"})
+        log = startup(config, note="示例 " + flash)
+        self.assertEqual(profile._startup(log)["note"], "示例 " + flash)
+        self.assertEqual(profile._startup(log)["attention_config"]["backend"], "FLASHMLA")
+        log = self.startup(attention_config=None).replace(
+            "'attention_config': None", "'attention_config': " + config.replace(
+                flash, "None").replace("{}", f"{{'mla_attention': {triton}}}"))
+        self.assertEqual(probe._dcp_launch(log, "r1", 8000, 2, "aiter")["attention"], "TRITON_MLA")
+        for log in (
+            startup(f"AttentionConfig(backend={triton})"),
+            startup(f"AttentionConfig(backend_per_kind={{'mla_attention': {triton}}})"),
+            startup(f"AttentionConfig(backend={flash})", attention_backend="FLASHMLA"),
+            startup(f"AttentionConfig(backend={flash})").replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+        ):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                probe._dcp_launch(log, "r1", 8000, 2, "aiter")
+
+        for value in (
+            f"AttentionConfig({flash})", "AttentionConfig(**{})", "OtherConfig(backend=None)",
+            "AttentionConfig(unknown=True)", "AttentionConfig(backend=lookup())",
+            "AttentionConfig(backend=None, sparse_mla_shard_q=lookup())",
+            f"AttentionConfig(backend={triton}, backend={flash})",
+            f"AttentionConfig(backend_per_kind={{'mla_attention': {triton}, 'mla_attention': {flash}}})",
+            f"AttentionConfig(backend={flash.replace('FLASHMLA', 'UNKNOWN')})",
+            f"AttentionConfig(backend={flash.replace('FlashMLABackend', 'FakeBackend')})",
+            f"AttentionConfig(backend={flash}), 'unrelated': {triton}",
+            f"AttentionConfig(backend={flash}), 'unrelated': AttentionConfig(backend=None)",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                profile._startup(startup(value))
 
     def test_long_suffix_decode_budget(self):
         # The prefill yields one token. The last verification can be trimmed,

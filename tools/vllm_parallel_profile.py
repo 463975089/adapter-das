@@ -2,9 +2,11 @@
 """Verify MTP server layouts independently of accuracy and KV transfers."""
 import argparse
 import ast
+import io
 import json
 from pathlib import Path
 import re
+import tokenize
 
 # Keep single-node reference profiles separate from disaggregated KV transfer.
 PROFILES = {
@@ -17,13 +19,78 @@ PROFILES = {
 TP_EP_AXES = {"pp": "pipeline_parallel_size", "dcp": "decode_context_parallel_size"}
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
+# Core 0.36 logs AttentionConfig as a dataclass, including Python Enum reprs.
+# Only the dense MLA backends checked against the worker tables are supported.
+_MLA_ENUMS = {
+    "<AttentionBackendEnum.FLASHMLA: 'vllm.v1.attention.backends.mla.flashmla.FlashMLABackend'>": "FLASHMLA",
+    "<AttentionBackendEnum.TRITON_MLA: 'vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend'>": "TRITON_MLA",
+}
+_ATTENTION_FIELDS = frozenset("""
+    backend minimax_m3_msa_decode_backend backend_per_kind flash_attn_version
+    flash_attn_max_num_splits_for_cuda_graph tokenspeed_mla_min_split_kv
+    tq_max_kv_splits_for_cuda_graph use_trtllm_attention disable_flashinfer_q_quantization
+    mla_prefill_backend use_prefill_query_quantization flashinfer_paged_backend trtllm_ragged_backend
+    indexer_kv_dtype indexer_decode_cp indexer_sparse_logits indexer_logits_dtype
+    sparse_mla_shard_q sparse_mla_shard_q_mode sparse_mla_shard_q_min_tokens minimax_m3_indexer_cp
+    hisparse_config use_non_causal sparse_mla_force_mqa sparse_mla_prefill_workspace_factor
+    flex_attn_block_m flex_attn_block_n flex_attn_q_block_size flex_attn_kv_block_size
+""".split())
+
+
+def _startup_tree(text):
+    if "AttentionConfig(" not in text:
+        return ast.parse(text, mode="eval").body
+    # Enum reprs are not Python expressions. Mask only unquoted occurrences,
+    # preserving source positions. An unresolved name still fails literal_eval.
+    masked = list(text)
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.string == "<":
+            pos = token.start[1]
+            for raw in _MLA_ENUMS:
+                if text.startswith(raw, pos):
+                    masked[pos:pos + len(raw)] = "_" * len(raw)
+    node = ast.parse("".join(masked), mode="eval").body
+
+    def backend(value):
+        if isinstance(value, ast.Name):
+            name = _MLA_ENUMS.get(ast.get_source_segment(text, value))
+            if name:
+                return ast.Constant(name)
+        raise ValueError("unknown attention backend enum")
+
+    if not isinstance(node, ast.Dict):
+        return node
+    for index, (key, value) in enumerate(zip(node.keys, node.values)):
+        if ast.literal_eval(key) != "attention_config" or not isinstance(value, ast.Call):
+            continue
+        if (not isinstance(value.func, ast.Name) or value.func.id != "AttentionConfig"
+                or value.args or not value.keywords):
+            raise ValueError("invalid AttentionConfig")
+        names = [kw.arg for kw in value.keywords]
+        if len(set(names)) != len(names) or not set(names) <= _ATTENTION_FIELDS:
+            raise ValueError("unknown or duplicate AttentionConfig field")
+        for kw in value.keywords:
+            if kw.arg == "backend":
+                if not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                    kw.value = backend(kw.value)
+            elif kw.arg == "backend_per_kind":
+                if (not isinstance(kw.value, ast.Dict)
+                        or [ast.literal_eval(k) for k in kw.value.keys] not in ([], ["mla_attention"])):
+                    raise ValueError("invalid MLA attention override")
+                kw.value.values = [backend(v) for v in kw.value.values]
+            elif not isinstance(kw.value, ast.Constant) or type(kw.value.value) not in (type(None), str, bool, int):
+                raise ValueError("expected a literal AttentionConfig option")
+        node.values[index] = ast.Dict(keys=[ast.Constant(name) for name in names],
+                                      values=[kw.value for kw in value.keywords])
+    return node
+
 
 def _startup(log, *, layerwise=False, fields=None):
     entries = re.findall(r"\[startup\.py:\d+\] non-default args: (\{.*\})", log)
     if len(entries) != 1 or len(entries[0]) > 65536:
         raise ValueError("expected one vLLM 0.36 server startup")
     try:
-        node = ast.parse(entries[0], mode="eval").body
+        node = _startup_tree(entries[0])
         if fields is not None and isinstance(node, ast.Dict):
             # CLI options unrelated to topology may be dataclass reprs.
             # Read only requested literal values, never evaluate constructors.
@@ -46,7 +113,7 @@ def _startup(log, *, layerwise=False, fields=None):
             if isinstance(item, ast.Dict) and len({ast.literal_eval(k) for k in item.keys}) != len(item.keys):
                 raise ValueError("duplicate field")
         args = ast.literal_eval(node)
-    except (ValueError, TypeError, SyntaxError, RecursionError) as exc:
+    except (ValueError, TypeError, SyntaxError, RecursionError, tokenize.TokenError) as exc:
         raise ValueError("invalid vLLM startup arguments") from exc
     if not isinstance(args, dict):
         raise ValueError("expected a vLLM startup argument map")
