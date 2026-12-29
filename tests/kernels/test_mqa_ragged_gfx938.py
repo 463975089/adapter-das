@@ -78,7 +78,7 @@ def main():
     direct = torch.empty(N, T, dtype=torch.float64, device=dev)
     for n in range(N):
         scores = torch.matmul(kd, qd[n].transpose(0, 1))  # (T, H)
-        direct[n] = (scores * wd[n][None, :]).sum(-1) * sd
+        direct[n] = (scores.relu() * wd[n][None, :]).sum(-1) * sd
     rel_tri = ((out.double() - direct).abs() / direct.abs().clamp_min(1e-4))
     rel_emu = ((golden.double() - direct).abs() / direct.abs().clamp_min(1e-4))
     m_tri = rel_tri[~outside].median().item()

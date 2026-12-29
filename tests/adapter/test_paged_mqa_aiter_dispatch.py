@@ -130,27 +130,36 @@ def test_native_api_capability_and_error_policy(monkeypatch, dispatch, kind, con
 
 
 @pytest.mark.parametrize("backend", ["emu", "aiter", "triton"])
-def test_ui_export_load_provider_round_trip(monkeypatch, tmp_path, backend):
+@pytest.mark.parametrize("prefill", ["core", "deepgemm"])
+def test_ui_export_load_provider_round_trip(monkeypatch, tmp_path, backend, prefill):
     from hcu_adapter.bridges import vllm_paged_mqa as bridge
+    from hcu_adapter.bridges.vllm_prefill_mqa import get_prefill_mqa_backend
 
     root = Path(__file__).resolve().parents[2]
-    html = (root / "tools/hcu_config_ui.html").read_text()
+    html = (root / "tools/hcu_config_ui.html").read_text(encoding="utf-8")
     # Execute the actual catalog, defaults, and export function without DOM setup.
     catalog = re.search(r"const CATALOG = (\{.*?\});", html, re.S).group(0)
     defaults = re.search(r"const OP_DEFAULT = (\{.*?\});", html, re.S).group(0)
     exporter = html[html.index("function buildYaml("):html.index("// ---- launch command builder")]
-    script = catalog + defaults + exporter + "\nconsole.log(buildYaml({vllm_paged_mqa_logits: process.argv[1]}));"
-    result = subprocess.run(["node", "-e", script, backend], capture_output=True, text=True, check=True)
+    script = catalog + defaults + exporter + """
+const [paged, prefill] = process.argv.slice(2);
+console.log(buildYaml({vllm_paged_mqa_logits: paged, vllm_prefill_mqa_logits: prefill}));
+"""
+    result = subprocess.run(["node", "-", backend, prefill], input=script,
+                            capture_output=True, encoding="utf-8", check=True)
     yaml = result.stdout
     assert ("vllm_paged_mqa_logits:" in yaml) == (backend != "aiter")
+    assert ("vllm_prefill_mqa_logits:" in yaml) == (prefill != "core")
     config = tmp_path / "provider.yaml"
-    config.write_text(yaml)
+    config.write_text(yaml, encoding="utf-8")
     monkeypatch.setenv("HCU_CONFIG", str(config))
     monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.delenv("VLLM_HCU_USE_CUSTOM_OPS", raising=False)
     monkeypatch.setattr(hcu_config, "_STATE", dict(hcu_config._STATE))
     monkeypatch.setattr(registry, "_RECORDS", dict(registry._RECORDS))
     monkeypatch.setattr(registry, "_BOUND", dict(registry._BOUND))
     hcu_config.load(force=True)
+    assert get_prefill_mqa_backend() == prefill
     _, scorer = bridge.get_paged_mqa_provider()
     expected = {
         "emu": bridge.fp8_fp4_paged_mqa_logits,

@@ -276,6 +276,14 @@ BACKEND_CATALOG = {
         "summary": "Explicit Core033 target-only HiSparse native HIP cache ops",
         "backends": {"cpp": {"status": "candidate", "note": "Precompiled explicit load only; no import-time JIT. Wave-independent metadata, mapped pinned host alias. CPU compile/contracts are not GPU, Graph, DFly or model qualification."}},
     },
+    "vllm_prefill_mqa_logits": {
+        "var": None,
+        "summary": "Non-paged FP8 MQA scores with absolute key positions",
+        "backends": {
+            "core": {"status": "production", "note": "Keep the caller's Core scorer and chunking policy."},
+            "deepgemm": {"status": "candidate", "note": "gfx938 DTK E4M3FN prefill scores. Other inputs keep Core."},
+        },
+    },
     "vllm_paged_mqa_logits": {
         "var": None,
         "summary": "vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales",

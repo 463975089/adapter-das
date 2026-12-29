@@ -41,20 +41,9 @@ def _register(dispatch_key):
     def prefill_logits(q, kv, weights, starts, ends, *, provider_path=''):
         if provider_path:
             raise RuntimeError('GLM DSA cannot use a C4 prefill provider')
-        keys, scales = kv
-        # Keep Core's FP8 score math while bounding the per-head [H, Q, K]
-        # intermediates independently of Core's reduced [Q, K] logits budget.
-        per_row_bytes = max(1, q.shape[1] * keys.shape[0] * 4)
-        rows_per_chunk = max(1, (16 * 1024 * 1024) // per_row_bytes)
-        if q.shape[0] <= rows_per_chunk:
-            return core.fp8_mqa_logits_torch(q, kv, weights, starts, ends)
-        scores = torch.empty((q.shape[0], keys.shape[0]), dtype=torch.float32, device=q.device)
-        for first in range(0, q.shape[0], rows_per_chunk):
-            rows = slice(first, first + rows_per_chunk)
-            scores[rows].copy_(core.fp8_mqa_logits_torch(
-                q[rows], kv, weights[rows], starts[rows], ends[rows],
-            ))
-        return scores
+        from hcu_adapter.bridges.vllm_prefill_mqa import fp8_mqa_logits
+
+        return fp8_mqa_logits(q, kv, weights, starts, ends)
 
     has_layout = "cache_layout" in inspect.signature(core.rocm_fp8_paged_mqa_logits_triton).parameters
 
@@ -148,7 +137,7 @@ def _register(dispatch_key):
         fake_impl=fake, dispatch_key=dispatch_key,
     )
     _registered = forward
-    logger.info("GLM DSA uses Core FP8 prefill and Adapter SHUFFLE Triton decode")
+    logger.info("GLM DSA uses the shared FP8 prefill scorer and SHUFFLE decode")
     return _registered
 
 

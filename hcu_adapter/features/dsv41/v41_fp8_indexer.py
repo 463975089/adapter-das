@@ -492,9 +492,12 @@ def build():
                     _collaborator("gather_kv")(
                         cache, keys, scales, chunk.block_table, chunk.cu_seq_lens,
                         token_to_seq=chunk.token_to_seq)
-                    logits = _mqa_logits()(
+                    from hcu_adapter.bridges.vllm_prefill_mqa import fp8_mqa_logits
+
+                    logits = fp8_mqa_logits(
                         q[start:end], (keys, scales.view(torch.float32)),
-                        weights[start:end], chunk.cu_seqlen_ks, chunk.cu_seqlen_ke)
+                        weights[start:end], chunk.cu_seqlen_ks, chunk.cu_seqlen_ke,
+                        fallback=_mqa_logits())
                     _select(logits, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke,
                             selected_out[start:end],
                             None if candidates is None else candidates[start:end],

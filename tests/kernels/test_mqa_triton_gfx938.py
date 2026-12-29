@@ -110,7 +110,7 @@ def _golden(q_fp8, k_dec, s_dec, w, lens, bt, pages, PS, width, dev):
                     break
                 t = int(bt[i, p]) * PS + s
                 dots = (qdec[i] * k_dec[t].unsqueeze(0)).sum(-1)
-                out[i, col] = float(dots @ w[i].float()) * float(s_dec[t])
+                out[i, col] = float(dots.relu() @ w[i].float()) * float(s_dec[t])
     return out.to(dev)
 
 
