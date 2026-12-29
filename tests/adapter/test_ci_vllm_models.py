@@ -215,6 +215,94 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 with self.subTest(opts=opts), self.assertRaises(suite.SuiteError):
                     suite.load_models(path)
 
+    def test_graceful_teardown_keeps_short_cancellation_path(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "terminate_owned_group") as stop:
+            log = Path(tmp) / "server.log"
+            log.write_text("[shutdown] Executor: all workers exited gracefully")
+            with patch.dict(os.environ, {}, clear=True):
+                server = suite.OwnedServer(["vllm", "serve", "test"], log, {})
+            self.assertEqual(server.env[suite._WORKER_TIMEOUT], "90")
+            server.process = MagicMock(pid=98765, returncode=0)
+            server.process.poll.return_value = None
+            with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                server.__exit__(None, None, None)
+            server.process.terminate.assert_called_once_with()
+            server.process.wait.assert_called_once_with(timeout=150)
+            self.assertEqual(server.shutdown["returncode"], 0)
+            self.assertIsNone(server.shutdown["escalation"])
+            stop.assert_not_called()
+            server.__exit__(KeyboardInterrupt, KeyboardInterrupt(), None)
+            stop.assert_called_once_with(server.process)
+
+    def test_zero_parent_cannot_mask_internal_force_kill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for role, message in [
+                ("frontend", "Subprocess manager: force killing remaining processes count=1"),
+                ("engine", "Process manager: force killing remaining processes count=1"),
+                ("engine", "Process manager: force killing remaining process EngineCore"),
+                ("worker", "Executor: workers still running after SIGTERM"),
+            ]:
+                with self.subTest(role=role):
+                    log.write_text("[shutdown] " + message)
+                    server = suite.OwnedServer(["vllm", "serve", "test"], log,
+                                               {suite._WORKER_TIMEOUT: "47"})
+                    server.process = MagicMock(pid=98765, returncode=0)
+                    server.process.poll.return_value = None
+                    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                        with self.assertRaisesRegex(suite.SuiteError, "shutdown failed"):
+                            server.__exit__(None, None, None)
+                    self.assertEqual(server.shutdown["worker_timeout"], "47")
+                    self.assertEqual(server.shutdown["escalation"], role)
+
+    def test_shutdown_failure_reaps_owned_group(self):
+        for reason in ("premature_exit", "controller_timeout", "remaining_group"):
+            if reason == "remaining_group" and os.name != "posix":
+                continue
+            with self.subTest(reason=reason), patch.object(suite, "terminate_owned_group") as stop:
+                server = suite.OwnedServer(["vllm", "serve", "test"], "unused.log", {})
+                server.process = MagicMock(pid=98765)
+                server.process.poll.return_value = 1 if reason == "premature_exit" else None
+                if reason == "controller_timeout":
+                    server.process.wait.side_effect = subprocess.TimeoutExpired("vllm", 150)
+                with patch.object(os, "killpg", create=True):
+                    with self.assertRaises((suite.SuiteError, subprocess.TimeoutExpired)):
+                        server.__exit__(None, None, None)
+                stop.assert_called_once_with(server.process)
+                self.assertEqual(server.shutdown["escalation"], reason)
+
+    def test_recheck_selected_cards_before_each_real_launch(self):
+        # The first server exited, but another service took card 3 before graph replay.
+        idle = "2 0 0 0 0 0% 0%\n3 0 0 0 0 0% 0%\n4 0 0 0 0 99% 0%"
+        busy = idle.replace("3 0 0 0 0 0%", "3 0 0 0 0 69%")
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(suite, "serve_entrypoint", return_value="vllm"), \
+                patch.object(suite, "check_placement", return_value=False), \
+                patch.object(suite, "OwnedServer", side_effect=OSError("mock launch")) as server, \
+                patch("tools.hcu_ci_preflight.time.sleep") as pause, \
+                patch.object(suite.subprocess, "run") as smi:
+            root = Path(tmp)
+            (root / "config.json").write_text('{"dtype":"bfloat16"}')
+            smi.return_value = subprocess.CompletedProcess([], 0, busy)
+            smi.side_effect = [subprocess.CompletedProcess([], 0, row) for row in (busy, idle)]
+            case = {"id": "tp", "path": ".", "tp": 2}
+            first = suite.run_case(case, root, root / "eager", devices=[2, 3, 4])
+            self.assertEqual(first["error"], "mock launch")
+            pause.assert_called_once()
+            smi.side_effect = None
+            second = suite.run_case(case, root, root / "default", devices=[2, 3, 4])
+            self.assertEqual(second["verdict"], "FAIL")
+            self.assertIn("device 3 is busy", second["error"])
+            self.assertNotIn("pid", second)
+            server.assert_called_once()
+            self.assertGreater(smi.call_count, 2)
+            smi.reset_mock()
+            smi.return_value = subprocess.CompletedProcess([], 0, "invalid")
+            malformed = suite.run_case(case, root, root / "bad", devices=[2, 3, 4])
+            self.assertIn("absent", malformed["error"])
+            smi.assert_called_once()
+            server.assert_called_once()
+
     def test_parallel_refuses_one_device_before_launch(self):
         case = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_parallel_models.json"))[1]
         with tempfile.TemporaryDirectory() as temp, patch.object(suite, "OwnedServer") as server:
@@ -1980,6 +2068,8 @@ shutil.which = resolve
 importlib.metadata.version = lambda name: 'cpu-fixture'
 original = subprocess.Popen
 def launch(command, *args, **kwargs):
+    if command == ['rocm-smi']:
+        command = [sys.executable, '-c', "print('0 0 0 0 0 0% 0%')"]
     if command[0] == 'vllm':
         command = [sys.executable, '-c', os.environ['CI_CHILD_SCRIPT']]
         kwargs['env'] = dict(kwargs.get('env', os.environ), HCU_ADAPTER_HOST='none')

@@ -48,29 +48,24 @@ def localize_kv_cache_config(config, cache_config):
 
 
 def configure_extensible_allocator(worker):
-    """Keep the native allocator on gfx936/gfx938 with DTK 26.10 and VMM KV.
+    """Keep the native allocator for VMM KV when it is already active.
 
     After sizing the cache Core caps the torch pool. Switching to a separate
     expandable pool under this cap strands the free blocks from graph capture.
     On gfx936 the transition also breaks batched HIP radix sort during sampling.
     Use Core's explicit-setting guard in the worker, preserving user choices.
+    This protects allocations made by stock operators too. Only optional
+    tuning (configure_vmm_budget) follows the custom operator switch.
     """
     if not getattr(worker.cache_config, "enable_extensible_kv_cache", False):
         return
     import os
-    from pathlib import Path
 
     import torch
     from vllm.device_allocator import alloc_conf
 
     props = torch.cuda.get_device_properties(worker.device)
     if getattr(props, "gcnArchName", "").split(":")[0] not in {"gfx936", "gfx938"}:
-        return
-    try:
-        version = Path("/opt/dtk/.info/version-dev").read_text().strip()
-    except OSError:
-        return
-    if version != "26.10":
         return
     conf = alloc_conf.alloc_conf_from_env()
     flag = alloc_conf.EXPANDABLE_SEGMENTS
@@ -81,43 +76,34 @@ def configure_extensible_allocator(worker):
     os.environ[target] = alloc_conf.with_conf_flag(conf, flag, False)
 
 
-def _needs_vmm_headroom(worker, driver):
-    if driver == "6.4.3-V2.1.2":
-        return True
-    if driver != "6.4.2-V2.1.0":
-        return False
-    # At TP1 a full linear-attention prefill can require more temporary
-    # storage than the graph warmup measured. Preserve Core sizing for
-    # sharded prefill and models without these layers.
-    parallel = getattr(worker, "parallel_config", None)
-    text = getattr(getattr(worker, "model_config", None), "hf_text_config", None)
-    layers = getattr(text, "layer_types", None)
-    return (getattr(parallel, "tensor_parallel_size", None) == 1
-            and isinstance(layers, (list, tuple)) and "linear_attention" in layers)
-
-
 def configure_vmm_budget(worker):
-    """Reserve VMM headroom after Core measures memory occupied by communicators."""
+    """Limit an implicit VMM budget to physical free memory after communication.
+
+    Core 0.36 allows virtual reservations up to 100% of total memory. On gfx938
+    the later page commit and temporary prefill buffers can exhaust physical
+    memory. Keep the measured 5% margin independent of model and driver builds.
+    """
     cache = worker.cache_config
-    if (getattr(cache, "enable_extensible_kv_cache", False)
-            and getattr(cache, "gpu_memory_utilization", None) is None
-            and getattr(cache, "kv_cache_memory_bytes", None) is None):
-        from pathlib import Path
+    if (not getattr(cache, "enable_extensible_kv_cache", False)
+            or cache.gpu_memory_utilization is not None
+            or cache.kv_cache_memory_bytes is not None):
+        return
+    from hcu_adapter.bridges.vllm import LOG, detect_hcu
+    from hcu_adapter.infra import hcu_env
 
-        from hcu_adapter.bridges.vllm import LOG, detect_hcu
-
-        try:
-            driver = Path("/sys/module/hycu/version").read_text().strip()
-        except OSError:
-            driver = ""
-        if _needs_vmm_headroom(worker, driver) and detect_hcu().architecture == "gfx938":
-            # A cap derived only from total memory can already exceed free
-            # memory after TP/EP initialization. Use the same per-rank snapshot
-            # as Core. It deducts IPC weights separately, so count them once.
-            total = worker.init_snapshot.total_memory
-            free = worker.init_free_memory
-            external = worker._external_weight_charges.current_bytes
-            cache.gpu_memory_utilization = min(0.95, (free * 0.95 + external) / total)
-            worker.requested_memory = worker._resolve_requested_memory()
-            LOG.info("Reserved VMM headroom on gfx938 driver %s, utilization %.4f",
-                     driver, cache.gpu_memory_utilization)
+    if not hcu_env.vllm_custom_ops_allowed() or detect_hcu().architecture != "gfx938":
+        return
+    # Core subtracts IPC weight charges from the total cap once. Reuse its
+    # resolver so a later IPC fallback can recompute the budget consistently.
+    total = worker.init_snapshot.total_memory
+    free = worker.init_free_memory
+    external = worker._external_weight_charges.current_bytes
+    if not 0 < free <= total:
+        return
+    fraction = min(0.95, (free * 0.95 + external) / total)
+    if worker.requested_memory <= fraction * total - external:
+        return
+    cache.gpu_memory_utilization = fraction
+    worker.requested_memory = worker._resolve_requested_memory()
+    LOG.info("Reserved VMM headroom on gfx938 (free %d, total %d, utilization %.4f)",
+             free, total, fraction)
