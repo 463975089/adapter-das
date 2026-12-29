@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
+import io
 import json
+from unittest.mock import MagicMock
+from urllib.response import addinfourl
 
 import pytest
 
@@ -30,17 +33,26 @@ def post(i):
     return access(f"/v1/chat/completions?hcu_probe={ROUND}.{i}", "POST")
 
 
-def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path):
+@pytest.mark.parametrize("host", [None, "10.0.0.12", "fd00::12"])
+def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path, host):
     log = tmp_path / "server.log"
     log.write_text("startup\n")
     out = tmp_path / "window"
     args = ["--server-log", str(log), "--out", str(out)]
+    base = "http://127.0.0.1:8000"
+    if host:
+        args.extend(["--host", host, "--port", "28681"])
+        base = f"http://[{host}]:28681" if ":" in host else f"http://{host}:28681"
+    local = MagicMock()
+    local.__enter__.return_value.getsockname.return_value = (host, 12345)
+    monkeypatch.setattr(metrics.socket, "socket", MagicMock(return_value=local))
     samples = iter([b"before\n", b"after\n", b"before\n"])
 
     class Response:
         status = 200
 
         def open(self, url, timeout):
+            assert url.startswith(base + "/")
             self.url = url
             return self
 
@@ -56,14 +68,21 @@ def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path):
         def read(self):
             if self.url.endswith("/metrics"):
                 return next(samples)
-            target = self.url.removeprefix("http://127.0.0.1:8000")
+            target = self.url.removeprefix(base)
             log.write_text(log.read_text() + access(target) + "later message\n")
             return b"{}"
 
-    monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda _: Response())
+    monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda *handlers: Response())
     metrics.main(["before", *args, "--round", ROUND])
+    assert (out / "eval.endpoint").read_text() == base
+    # Reject even a switch to another local listener sharing the access log.
+    for option in (["--port", "28682"], ["--host", "127.0.0.2"]):
+        with pytest.raises(ValueError, match="endpoint"):
+            metrics.main(["after", *args, *option])
     log.write_text(log.read_text() + post(0))
     metrics.main(["after", *args])
+    if host:
+        local.__enter__.return_value.connect.assert_called_with((host, 28681))
     start = (out / "evalgraph.before").read_text()
     end = (out / "evalgraph.after").read_text()
     assert start == "startup\n" + marker("before", b"before\n")
@@ -75,7 +94,41 @@ def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path):
     # Reusing a round on the same service must not accept a previously
     # logged response, even when the next scrape would be byte-identical.
     with pytest.raises(ValueError, match="round"):
+        metrics.snapshot(base, log, "before", ROUND)
+
+
+@pytest.mark.parametrize("base", [
+    "http://example.org:8000", "http://127.0.0.1:8000/path", "file:///metrics",
+    "http://user@127.0.0.1:8000", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+    "http://0.0.0.0:8000", "http://255.255.255.255:8000", "http://224.0.0.1:8000",
+    "http://[::]:8000", "http://[ff02::1]:8000", "http://[fe80::1%eth0]:8000",
+    "http://192.0.2.1:8000",
+])
+def test_metric_endpoint_rejects_nonlocal_and_unsafe_inputs(monkeypatch, tmp_path, base):
+    sock = MagicMock()
+    sock.__enter__.return_value.getsockname.return_value = ("10.0.0.12", 12345)
+    monkeypatch.setattr(metrics.socket, "socket", lambda *args: sock)
+    monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda *args: pytest.fail("unsafe URL"))
+    with pytest.raises(ValueError):
+        metrics.snapshot(base, tmp_path / "unused", "before", ROUND)
+
+
+def test_metric_redirect_never_contacts_second_endpoint(monkeypatch, tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text("startup\n")
+    urls = []
+
+    def redirect(self, req):
+        urls.append(req.full_url)
+        assert len(urls) == 1
+        response = addinfourl(io.BytesIO(), {"location": "http://127.0.0.1:9000/"}, req.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setattr(metrics.urllib.request.HTTPHandler, "http_open", redirect)
+    with pytest.raises(ValueError, match="redirect"):
         metrics.snapshot("http://127.0.0.1:8000", log, "before", ROUND)
+    assert urls == ["http://127.0.0.1:8000/metrics"]
 
 
 def test_colored_probe_access_still_requires_one_endpoint():

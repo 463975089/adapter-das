@@ -2,10 +2,13 @@
 """Bind a Prometheus scrape to the endpoint writing a vLLM access log."""
 import argparse
 import hashlib
+import ipaddress
 from pathlib import Path
 import re
 import secrets
+import socket
 import time
+from urllib.parse import urlsplit
 import urllib.request
 
 
@@ -65,11 +68,37 @@ def verify_pair(before_log, after_log, before_metrics, after_metrics):
     return run
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise ValueError("redirect during metric collection")
+
+
+def _check_endpoint(base):
+    url = urlsplit(base)
+    ip = ipaddress.ip_address(url.hostname)
+    host = f"[{ip}]" if ip.version == 6 else str(ip)
+    if (not url.port or base != f"http://{host}:{url.port}" or "%" in host
+            or ip.is_multicast or ip.is_unspecified or (ip.is_reserved and not ip.is_loopback)):
+        raise ValueError("expected a local unicast IP and valid metric port")
+    if not ip.is_loopback:
+        # A UDP route lookup sends no datagram. For a local unicast target
+        # the OS selects that same address as the source, even on an IB NIC.
+        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((str(ip), url.port))
+                if ipaddress.ip_address(sock.getsockname()[0]) != ip:
+                    raise ValueError("metric endpoint is not local")
+        except OSError as exc:
+            raise ValueError("cannot verify local metric endpoint") from exc
+
+
 def snapshot(base, server_log, phase, run):
     """Make the same endpoint log a digest of the exact bytes just read."""
     if phase not in ("before", "after") or not re.fullmatch("[0-9a-f]{32}", run):
         raise ValueError("invalid metric phase or round")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    _check_endpoint(base)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def fetch(path):
         url = base + path
@@ -104,6 +133,8 @@ def snapshot(base, server_log, phase, run):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("before", "after"))
+    parser.add_argument("--host", type=ipaddress.ip_address, default="127.0.0.1",
+                        help="local service IP literal, e.g. a node's IB address")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -120,13 +151,22 @@ def main(argv=None):
         _, _, run = _begin(start, first)
     output = args.out / f"eval.{args.phase}"
     graph = args.out / f"evalgraph.{args.phase}"
-    if output.exists() or graph.exists():
+    endpoint = args.out / "eval.endpoint"
+    if output.exists() or graph.exists() or (args.phase == "before" and endpoint.exists()):
         raise ValueError("use a new directory for each measurement")
-    data, log = snapshot(f"http://127.0.0.1:{args.port}", args.server_log, args.phase, run)
+    host = f"[{args.host}]" if args.host.version == 6 else str(args.host)
+    base = f"http://{host}:{args.port}"
+    if args.phase == "after" and (
+        not endpoint.is_file() or endpoint.read_text(encoding="ascii") != base
+    ):
+        raise ValueError("metric endpoint missing or changed since before")
+    data, log = snapshot(base, args.server_log, args.phase, run)
     if args.phase == "after":
         verify_pair(start, log, first, data)
     else:
         _begin(log, data)
+        with endpoint.open("x", encoding="ascii") as stream:
+            stream.write(base)
     with output.open("xb") as stream:
         stream.write(data)
     with graph.open("x", encoding="utf-8") as stream:

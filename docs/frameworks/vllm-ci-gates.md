@@ -57,6 +57,19 @@ python -m tools.vllm_metric_window after --server-log "$SERVER_LOG" --out "$WIND
 `--round "$ROUND"`，两端各用自己的目录、端口和服务日志。两端都完成 before
 再开始评测。下文用 `p.before` 和 `pgraph.before` 表示 P 端两类文件，
 D 端和 after 同理。只有原始抓取、没有访问标记的旧记录须重新采集。
+
+服务只监听 IB 地址时，在该节点本机执行采集。两次都指定服务实际监听的
+IP 和端口。仅接受本机单播 IP，不跟随重定向。监听回环地址时省略
+`--host` 即可。保留工具写入的 `eval.endpoint`，切换地址或端口须重新开始一轮。
+
+```bash
+python -m tools.vllm_metric_window before --host "$P_IP" --port "$P_PORT" \
+  --server-log "$P_LOG" --out "$P_WINDOW" --round "$ROUND"
+# 等两端完成 before，执行评测，待图和指标刷新。
+python -m tools.vllm_metric_window after --host "$P_IP" --port "$P_PORT" \
+  --server-log "$P_LOG" --out "$P_WINDOW"
+```
+
 普通 Mooncake 的 P 和 D 端都须在窗口内记录相同数量的成功聊天请求。
 前后端可分别选择 Python 或 Rust。P 端无需提供图调度表。若另有本机
 bootstrap 进程，其 PID 必须与 Mooncake 的零号 worker 一致。

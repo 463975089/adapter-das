@@ -97,6 +97,8 @@ EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server
 普通 Mooncake 联合验收加 `--prefill-logs P_BEFORE P_AFTER`，分层 MTP 用
 `--layerwise-mtp`。P 和 D 的 before 使用同一轮号，第二端用 `--round` 指定第一端
 输出的轮号。各自留存独立证据，不得把一端的快照重复用于另一端。
+只监听 IB 地址的服务，在该节点本机两次都传 `--host "$P_IP" --port "$P_PORT"`。
+回环地址沿用默认值。保留 `eval.endpoint`，禁止更换端点或混写多个服务的日志。
 联合验收的 Python 端使用单个 API 进程。DP 会默认启动多个进程时加
 `--api-server-count 1`，不改变 DP 数。普通 Mooncake 也须逐端核对 32 个成功
 聊天请求、前端及 PID。缺请求、HTTP 失败、重启、冒用 bootstrap 进程均须拒绝。
