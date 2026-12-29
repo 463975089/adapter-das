@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+from tools.hcu_ci_preflight import require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
@@ -235,11 +236,34 @@ def serve_entrypoint():
     return str(Path(entry).absolute())
 
 
+# Core 0.36 uses this setting for both worker teardown and EngineCore grace
+# after an immediate request abort. Keep the service CLI and drain policy intact.
+_WORKER_TIMEOUT = "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"
+_CI_WORKER_SECONDS = 90
+_CI_SERVER_SECONDS = 150
+
+
+def _shutdown_escalation(path):
+    # Core tracks EngineCore and the Rust frontend with separate managers.
+    # Either can kill a child while the launcher still returns zero.
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if "[shutdown] Subprocess manager: force killing remaining processes" in line:
+                return "frontend"
+            if "[shutdown] Process manager: force killing remaining process" in line:
+                return "engine"
+            if "[shutdown] Executor: workers still running after" in line:
+                return "worker"
+    return None
+
+
 class OwnedServer:
     """Never discover/terminate processes by name or port."""
     def __init__(self, command, log_path, env):
         self.command, self.log_path, self.env = command, Path(log_path), {**os.environ, **env}
+        self.shutdown = {}
         if list(command[:2]) == ["vllm", "serve"]:
+            self.env.setdefault(_WORKER_TIMEOUT, str(_CI_WORKER_SECONDS))
             # The parent pytest/CI job can carry isolation settings. Exercise
             # installed entry points exactly as a clean CLI invocation would.
             self.env.pop("HCU_ADAPTER_HOST", None)
@@ -265,10 +289,46 @@ class OwnedServer:
             raise
         return self
 
-    def __exit__(self, *_):
+    def _stop_service(self):
+        # Signal the owner first. A group-wide SIGTERM races the controller's
+        # own worker shutdown and can orphan workers and the resource tracker.
+        process = self.process
+        started = time.monotonic()
+        evidence = self.shutdown
+        evidence.update(worker_timeout=self.env[_WORKER_TIMEOUT], escalation=None)
+        try:
+            if process.poll() is not None:
+                evidence["escalation"] = "premature_exit"
+                raise SuiteError("server exited before shutdown")
+            process.terminate()
+            process.wait(timeout=_CI_SERVER_SECONDS)
+            if os.name == "posix":
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    pass
+                else:
+                    evidence["escalation"] = "remaining_group"
+                    raise SuiteError("server exited with a surviving process group")
+        except BaseException as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                evidence["escalation"] = "controller_timeout"
+            terminate_owned_group(process)
+            raise
+        finally:
+            evidence.update(returncode=process.returncode,
+                            elapsed_seconds=round(time.monotonic() - started, 3))
+        evidence["escalation"] = _shutdown_escalation(self.log_path)
+        if process.returncode != 0 or evidence["escalation"]:
+            raise SuiteError(f"server shutdown failed: {evidence}")
+
+    def __exit__(self, exc_type, *_):
         try:
             if self.process is not None:
-                terminate_owned_group(self.process)
+                if exc_type is None and list(self.command[:2]) == ["vllm", "serve"]:
+                    self._stop_service()
+                else:
+                    terminate_owned_group(self.process)
         finally:
             if self.log:
                 self.log.close()
@@ -1496,6 +1556,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             result["fp8_weights"] = check_placement(path, env, workers, expected=expected, arches=arches)
             if expected:
                 result["weight_format"] = expected
+            # A long eager or frontend run can outlive the initial CI reservation check.
+            require_idle(visibility, retries=15)
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)
@@ -1504,6 +1566,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         started = time.monotonic()
         with OwnedServer(command, output/"server.log", env) as server:
             result["pid"] = server.process.pid
+            if isinstance(getattr(server, "shutdown", None), dict):
+                result["shutdown"] = server.shutdown
             ready = None
             try:
                 wait_ready(server, base, name, startup_timeout)

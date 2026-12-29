@@ -1,5 +1,8 @@
 # 构建说明（wheel）
 
+联编 vLLM 与 Rust 前端请参阅[海光 HCU 联编指南](../third_party/vllm/README.md)。
+下文说明不带 `--with-vllm` 的常规流程。
+
 双 dist（governance §7.4）：`sgl-kernel` 纯影子内核 + `hcu-adapter` 适配层。
 一次构建出两张 wheel，同戳互锁；构建期定版，上传环节不再改写版本号。
 

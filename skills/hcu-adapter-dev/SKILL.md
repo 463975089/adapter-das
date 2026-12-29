@@ -7,11 +7,34 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+海光加速卡统一称为 HCU。新增标识符、代码注释、测试、文档、日志、提交和 MR
+使用 HCU 命名。移植时先检查旧宏和接口的实际使用处，删除无效定义。确需
+保留的外部 ABI 名称须说明来源并按仓库合规流程复核，不改写外部 ABI。
+
 Adapter 和 Plugin 后续开发都从各自最新的 `upstream/main` 建分支，经个人
 fork 各提一笔面向 `main` 的 MR。区分主线开发版本和运行时目标版本。
 主线 vLLM 版本从 `ci/line_card.json` 的 `targets.vllm.version` 读取。
 保留 SGLang 的版本、镜像矩阵和主线双包互锁。检查 `vllm --version`、
 `vllm serve --help` 和随包 Rust 运行程序，单独导入 Python 模块不足以验收。
+
+联编按 [third_party/vllm](../../third_party/vllm/README.md) 操作。升级时同步审查
+上游 tag、line card 和本仓库的 hcu.patch。只取官方源码，不依赖第二个仓库。
+优先删除上游已覆盖的差异。审查后更新 hcu.lock.json，禁止自动刷新预期值。
+先运行 python third_party/vllm/build.py --check-source 校验实际补丁与完整 Git tree。
+在干净目录分别检查默认双包构建和 `--with-vllm`。用本地镜像覆盖离线取源，
+另测真实远端取源。CI 先跑 `tests/adapter/test_ci_vllm_third_party.py`，
+再检查目标架构和随包 Rust 版本。在隔离环境核实导入路径、设备上的
+`torch.ops._C.rms_norm` 数值和 Rust 服务请求。分开报告编译覆盖与真机覆盖。
+凭据由本地 Git 或 CI 注入，禁止将令牌写入 URL、补丁、日志和产物。
+CI 认证仅限取源步骤。向构建进程显式传递必要变量，勿复制整个作业环境。
+从工具链目录定位 HIP 头文件，缺失或多个版本时停止并核对安装。
+修改构建变量清单后，以无发布凭据的本地镜像重跑完整联编，核对 DTK 的
+HyHAL 库和头文件可见性。CPU 门禁无法覆盖实际的 `_C` 链接步骤。
+安装前清除指向旧包的 `PYTHONPATH`，在新虚拟环境用
+`python -m pip install --dry-run --no-index dist/*.whl` 核对当次产物的运行依赖。
+镜像已有包保持原样，只在虚拟环境补缺包。已有版本不兼容时单列冲突，
+在已匹配的隔离环境验证，不自动升级。区分服务和测试依赖，
+例如 `meteorjson` 属于服务，`tblib` 用于上游测试。不要无条件替换 DTK 的 PyTorch 或 Triton。
 
 ### 提交前必查：启动方式与上游一致
 
@@ -96,6 +119,12 @@ gfx938 的可扩展 KV 回归要覆盖 TP1 和 TP2。使用带线性注意力的
 先保持默认显存参数和分块上限，实发超过一个预填充分块的请求，再做显式预算对照。
 记录图预热后的 Torch 上限、KV 容量、HTTP 状态、结束原因及答案。
 仅健康检查通过或 `/v1/models` 返回完整上下文长度不能证明预填充可用。
+显存预算按通信初始化后各 rank 的可用物理显存判断。驱动版本仅用于记录，
+禁止按驱动版本、固定 DTK 路径、模型名或 TP 数量选择预算。gfx938 可扩展 KV
+自动预算最多使用空闲显存的 95%，外部 IPC 权重只扣一次。已有更低预算时保留。
+总开关关闭、显式显存比例或 KV 字节数均保留 Core 预算。分配器按实时状态和
+用户配置判断。覆盖 TP1、TP2+EP、TP4、不同显存容量和非线性注意力模型，
+用 `--max-model-len -1`、默认图和 MTP3 核对提交 KV 后的长请求和缓存容量。
 
 常规组保留上游 Prefix Cache 默认值。用独占服务执行
 `python -m tools.vllm_prefix_probe --model "$MODEL"`，对同一引擎依次发冷请求、
@@ -147,6 +176,18 @@ FULL、PIECEWISE 和实际补齐档位，按回执逐长度核对预填充次数
 配置档位或后续 logprobs 重放推断短请求的执行形状。两条同长请求只报合计。
 若机器有交还时限，按历史启动及清理耗时安排最后一组，预留退出时间。
 交还前复查本次任务的进程树和卡占用，不因 SSH 观察超时重启作业或中断他人任务。
+L2 每次启动真实服务前都要复查本次使用的物理卡，包括 eager 后的默认图和切换前端时。
+正常结束只向本次服务主进程发 SIGTERM。CI 使用官方 VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS，
+未指定时给 90 秒清理 worker 和 EngineCore，外层最多等 150 秒。保持官方请求排空配置。
+记录退出码、耗时和内部强杀。主进程返回 0 仍要检查 worker、EngineCore、Rust 前端
+和剩余进程组。Core 0.36 的 Process manager 管理引擎进程，Subprocess manager
+单独管理 Rust 前端。两种强制清理日志都要判失败，不能以父进程返回码代替。
+发生升级信号、超时或非零退出时判失败。取消和超时只回收本次进程组。复核显存独立执行。
+排查时用同模型对照 Rust 和 Python，分别记录前端、worker、EngineCore、主进程和显存。
+禁止用固定 sleep、提前强杀、跳过析构或只检查显存空闲来代替退出检查。
+复查不能替代调度器的独占分配。只对有效的忙卡读数间隔一秒复查，最多重试 15 次。
+读数无效或查询失败立即报错。持续占用时保留失败记录，等空闲后重跑同一组对照。
+启动后若发生显存争用，先核对进程归属，再判断是否为模型容量问题。
 在 L2 清单指定 `expected_weight_format=bf16` 时，稠密模型与 KV 测试共用
 `dense_bf16_weight_count` 读取分片头。保留真实投影和未量化证据。
 MoE 必须有专家权重，不得因缺少专家而删除格式声明或退回稠密检查。
@@ -910,8 +951,14 @@ Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再
 6. 运行 L2 前同时核对 CLI 路径、脚本实际使用的 Python 和 wheel 来源。复制虚拟环境会留下旧解释器路径。将不匹配的结果单独记录并重跑。
 7. 默认并发下验证温度采样。用 `verify_sampling` 覆盖 8、7、6、1、8 条提示，
 保留默认调度器、原生 top-k/top-p 和真实图模式。用服务日志核实实际宽度。
-在 DTK 26.10 的 gfx936、gfx938 上核对可扩展 KV 的分配器选择，保留用户
-对 `expandable_segments` 的显式设置。手动压到四路并发的结果只能用于定位。
+在 gfx936、gfx938 上分别用默认配置和 `VLLM_HCU_USE_CUSTOM_OPS=0` 核对
+可扩展 KV 的分配器选择。保留已启用的原生分配器是官方算子也需要的兼容措施。
+只有可扩展 KV 已启用、实时状态明确为 False 且用户未指定
+`expandable_segments` 时，才在 Worker 内保留此状态。不要要求服务命令设置
+分配器变量。显式配置优先，无法读取状态时保持原配置。总控关闭时仍须禁用
+可选算子和自动预算调整。运行 `tests/adapter/test_vllm_kv_cache.py` 后，
+核对首个长预填充、缓存扩展、变批采样、实际图调度和退出。单列前缀精度，
+不能把无显存错误当成输出一致。手动压到四路并发的结果只能用于定位。
 
 ### 复核 L1 和 L1.5
 

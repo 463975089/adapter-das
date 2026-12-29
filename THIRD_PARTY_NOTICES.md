@@ -6,6 +6,16 @@
 
 ## 1. 外部开源项目
 
+### vLLM 海光 HCU 联编补丁（Apache-2.0）
+
+- 官方基线为 [vllm-project/vllm v0.36.0](https://github.com/vllm-project/vllm/tree/770a0d5eab903ce8c34f7fd24334cb190dabae94)，
+  版权归 vLLM 项目贡献者所有，见[许可证](https://github.com/vllm-project/vllm/blob/770a0d5eab903ce8c34f7fd24334cb190dabae94/LICENSE)。
+- 移植来源为 OpenDAS/vllm 的 v0.36.0 分支提交 `81aafaab7aba123375a6f265da6d44631377726d`。
+  本地仅保存 [HCU 补丁](third_party/vllm/hcu.patch)，保留原声明，未引入完整源码、缓存或二进制。
+- 补丁涉及 CMake、DTK 绑定、rocPRIM 兼容、依赖声明、打包和 HIP 运行库查找。
+  省略旧安装文档、独立检查脚本及未使用的汇编宏。基线和补丁摘要见
+  [锁文件](third_party/vllm/hcu.lock.json)。
+
 ### SGLang Router（Apache-2.0，构建补丁）
 
 - 来源：SGLang Router官方Python sdist `sglang_router-0.3.2.tar.gz`，许可声明见该包pyproject.toml。
