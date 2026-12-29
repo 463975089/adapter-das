@@ -112,6 +112,31 @@ def test_unordered_reviews_and_truncation(tmp_path):
     assert "messages" not in report["results"][0]
 
 
+@pytest.mark.parametrize("task_count", [32, 64])
+def test_extracted_code_passes_do_not_imply_complete_answers(tmp_path, task_count):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, fault="low_score", complete=True, task_count=task_count)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    choices = [row["model_output"]["choices"][0] for row in rows]
+    choices[0]["stop_reason"] = "max_tokens"  # Already failed its code test.
+    choices[1]["stop_reason"] = "max_tokens"  # First code block passed.
+    choices[2]["message"]["content"] = []
+    choices[-1].update(stop_reason="max_tokens", message={"content": ""})
+    path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
+
+    report = inspect_run(tmp_path, "/models/model", task_count=task_count)
+    assert report["passed"] == task_count - 1
+    assert report["complete_passed"] == task_count - 4
+    assert report["incomplete_passes"] == [
+        "HumanEval/1", "HumanEval/2", f"HumanEval/{task_count - 1}",
+    ]
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model",
+                             "--task-count", str(task_count), "--minimum-passed", "0"])
+    assert not suite.passed(args, report)
+
+
 def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch, capsys):
     from tools.vllm_evalscope import main
 
@@ -200,6 +225,7 @@ def test_task_count_must_be_selected_before_reading_results(tmp_path):
     args = suite.parse_args(cli + ["--task-count", "64", "--minimum-passed", "64"])
     report = suite.validate(args)
     assert report["total"] == 64 and report["passed"] == 63
+    assert report["complete_passed"] == 63 and report["incomplete_passes"] == []
     assert report["results"][-1]["task_id"] == "HumanEval/63"
     assert not suite.passed(args, report)
     args.minimum_passed = 63

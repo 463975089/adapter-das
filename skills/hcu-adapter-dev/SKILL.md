@@ -739,6 +739,9 @@ Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、�
 不能把它放入 `chat_template_kwargs`。即使只对照部分生成参数，也要按实际记录
 的预算检查每题的思考用量。按题分别检查思考内容、计量、正文、
 停止原因和执行正确性。限制思考后仍要验证输出格式，不以预算合规替代精度。
+分开记录 EvalScope 原始 `passed` 与正常结束且正文非空的 `complete_passed`。
+逐题复核 `incomplete_passes`，保留判对但输出不完整的原始记录。截断或空正文
+仍会使整轮验收失败，不用这两种计数的差值推断截断总数。
 
 数值回归先跑默认 `ci/vllm_extended.sh vllm-numerics`，保留退出码和原始
 `summary.json`。CPU FP32 参照每次只使用对应引擎已经生成的前缀。定位时比较

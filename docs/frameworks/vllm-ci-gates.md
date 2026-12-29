@@ -653,7 +653,9 @@ EvalScope 按引擎核对服务身份、空闲状态、请求总量和解码输�
 下例按满分要求复核一次开启思考的长输出对照。先把 `RUN` 和 `MODEL` 设为本轮
 EvalScope 的输出目录和模型名。只在这轮请求的 `extra_body` 里设置
 `thinking_token_budget`，与 `chat_template_kwargs` 同级。思考和正文共用总输出上限。
-即使可以从截断内容中提取正确代码，验收仍会失败。
+报告的 `passed` 保留 EvalScope 原始判题数。`complete_passed` 只计正常结束、
+正文非空且代码判对的回答。`incomplete_passes` 列出判对但截断或缺少正文的题号，
+同一题只列一次。即使从截断内容中提取出正确代码，验收仍会失败。
 
 ```bash
 python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \

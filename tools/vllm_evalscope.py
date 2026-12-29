@@ -335,8 +335,14 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
              if not _has_final_answer(preds[task]["model_output"]["choices"][0])]
     repeated = [task for task in truncated
                 if _repeated_tail(preds[task]["model_output"]["choices"][0])]
+    # A scorer may execute a complete code block before the response is cut off.
+    # Keep pass@1 intact even if that response also lacks final text.
+    incomplete = set(truncated).union(empty)
+    incomplete_passes = [x["task_id"] for x in items if x["passed"] and x["task_id"] in incomplete]
     result = dict(model=model, passed=passed, total=len(items), truncated=truncated,
-                  empty_answers=empty, repeated_tail=repeated, results=items)
+                  complete_passed=passed - len(incomplete_passes),
+                  incomplete_passes=incomplete_passes, empty_answers=empty,
+                  repeated_tail=repeated, results=items)
     if expected_generation is not None:
         result["generation"] = _generation(root, expected_generation)
         # The expected settings can be a subset. Enforce the recorded request
