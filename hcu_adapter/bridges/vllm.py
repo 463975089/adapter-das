@@ -424,9 +424,19 @@ def _configure_v41_graph_default(config):
 
 def _configure_036_defaults(config):
     """Apply only measured HCU limits, before Core resolves its worker."""
-    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
-        from hcu_adapter.infra import hcu_env
+    import sys
 
+    from hcu_adapter.infra import hcu_env
+
+    # Core 0.36 distinguishes request draining from native worker cleanup.
+    # HIP finalizers can outlive its 15 s grace even with an empty request queue.
+    # Set the documented process budget before spawn, only for the serve CLI.
+    if (sys.argv[1:2] == ["serve"]
+            and getattr(config, "shutdown_timeout", None) == 0
+            and hcu_env.vllm_custom_ops_allowed()):
+        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "90")
+
+    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
         scheduler = config.scheduler_config
         if (scheduler.async_scheduling is False
                 and scheduler.scheduler_cls is None

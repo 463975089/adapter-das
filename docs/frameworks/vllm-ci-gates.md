@@ -471,6 +471,20 @@ batched 专家。每种工作区精度检查三种组合、每组连续三轮变
 
 ## L2
 
+### HCU 0.36 服务关停
+
+默认请求策略下，HCU 的 `vllm serve` 给 worker 和 EngineCore 最多 90 秒完成清理。
+清理完成后立即返回。沿用官方 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`，
+用户显式值优先。关闭 `VLLM_HCU_USE_CUSTOM_OPS` 或指定正数 `--shutdown-timeout`
+时，Adapter 不设置这个默认值。后者控制在途请求的排空时间。
+
+CI 控制器有自己的 90 秒清理上限。验证服务本身的默认值时，直接运行 Python 和 Rust
+前端，先确认没有预设 worker 超时。完成请求后给服务主进程发送 SIGTERM，
+分别核对引擎、worker、前端、进程组和显存。主进程返回 0 仍需检查内部强杀日志。
+复核旧行为时可单独指定 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=15`。
+
+### 默认模型
+
 `tests/manifests/vllm_l2_models.json` 的三个默认模型复用现有本地目录，均为 TP1：
 
 | ID | 相对于 model-root 的目录 |

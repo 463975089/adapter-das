@@ -298,6 +298,10 @@ G5 要求同一服务和原始两条短请求的窗口分别有 FULL 与 PIECEWI
 L2 每次启动真实服务前都要复查本次使用的物理卡，包括 eager 后的默认图和切换前端时。
 正常结束只向本次服务主进程发 SIGTERM。CI 使用官方 VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS，
 未指定时给 90 秒清理 worker 和 EngineCore，外层最多等 150 秒。保持官方请求排空配置。
+验证 HCU 0.36 的 `vllm serve` 默认值时，另开不注入 CI 变量的 Python 与 Rust 服务。
+核对默认请求策略下的 90 秒清理上限、显式覆盖、总控关闭与正数 `--shutdown-timeout`。
+以引擎回收日志和实际耗时分别取证。区分请求排空、Python GC 和 HIP 动态库析构。
+升级时复核 Core 的 `get_engine_process_shutdown_timeout` 和官方默认值，再决定是否保留覆盖。
 记录退出码、耗时和内部强杀。主进程返回 0 仍要检查 worker、EngineCore、Rust 前端
 和剩余进程组。Core 0.36 的 Process manager 管理引擎进程，Subprocess manager
 单独管理 Rust 前端。两种强制清理日志都要判失败，不能以父进程返回码代替。
