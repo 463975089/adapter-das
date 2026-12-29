@@ -471,6 +471,20 @@ batched 专家。每种工作区精度检查三种组合、每组连续三轮变
 
 ## L2
 
+### HCU 0.36 服务关停
+
+默认请求策略下，HCU 的 `vllm serve` 给 worker 和 EngineCore 最多 90 秒完成清理。
+清理完成后立即返回。沿用官方 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`，
+用户显式值优先。关闭 `VLLM_HCU_USE_CUSTOM_OPS` 或指定正数 `--shutdown-timeout`
+时，Adapter 不设置这个默认值。后者控制在途请求的排空时间。
+
+CI 控制器有自己的 90 秒清理上限。验证服务本身的默认值时，直接运行 Python 和 Rust
+前端，先确认没有预设 worker 超时。完成请求后给服务主进程发送 SIGTERM，
+分别核对引擎、worker、前端、进程组和显存。主进程返回 0 仍需检查内部强杀日志。
+复核旧行为时可单独指定 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=15`。
+
+### 默认模型
+
 `tests/manifests/vllm_l2_models.json` 的三个默认模型复用现有本地目录，均为 TP1：
 
 | ID | 相对于 model-root 的目录 |
@@ -717,6 +731,13 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 | `q38-27b-prefix` | 0、1 | 另测 64 token 边界和共享检查点 |
 | `q4-ple-w4a8`、`q4-ple-w8a8` | 0、1 | TP2、EP、MTP3、工具调用和前缀缓存 |
 | `q38-next-int8` | 0–3 | TP4、EP、MTP3、工具调用和前缀缓存 |
+| `q4-ple-w4a8-tp-aiter`、`q4-ple-w8a8-tp-aiter`、`q4-ple-fp8-tp-aiter` | 0、1 | 纯 TP2、MTP3、AITER 主干 40 层及草稿 1 层 |
+| `q38-next-int8-tp-aiter`、`q38-next-fp8-tp-aiter` | 0–3 | 纯 TP4、MTP3、AITER 主干 48 层及草稿 1 层 |
+
+清单中 `manual_l2: true` 的条目可从手动工作流选择。FP8 权重只在 gfx938 执行。
+纯 TP 专项要求安装与 vLLM 版本匹配的 Plugin。两次服务均须确认引擎选用
+`--moe-backend aiter`，同一 Worker 的两张层表须与清单一致。W4A8 主干允许
+配 INT8 草稿。层表仅证明后端选择，内部 ASM、MOE_C 或 Triton 需另查实际调用。
 
 单填 ID 时对照 Python 的 eager 和默认图。加 `:rust` 时在 Rust 前端做同一对照。
 例如 `q4-ple-w8a8:rust`。加 `:frontends` 时对比 Python 与 Rust 的服务功能，
@@ -735,6 +756,11 @@ python -m tools.vllm_model_suite q4-ple-w4a8 \
   --manifest tests/manifests/vllm_qwen_mtp_v036.json \
   --model-root /model --devices 0,1 --compare-graphs --graph-frontend rust \
   --probe-logprobs --out results/q4-w4a8-rust
+
+python -B -m tools.vllm_model_suite q4-ple-w4a8-tp-aiter \
+  --manifest tests/manifests/vllm_qwen_mtp_v036.json --model-root /model \
+  --devices 0,1 --weight-loading multithread --compare-graphs --probe-logprobs \
+  --graph-frontend python --startup-timeout 3600 --out results/q4-w4a8-tp-aiter
 ```
 
 `--graph-frontend` 仅用于 `--compare-graphs`。清单已指定前端时，两者必须一致。
@@ -798,6 +824,56 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 预期命中 2048 和 2112。物理页长由模型与引擎决定。变更分块上限会改变预填充形状，
 须另记一组结果。探针要求输入至少六个匹配单元，单元至少十个 token，以免预热生成
 填满下一单元。此限制只适用于探针。任一检查失败时保留失败状态。
+
+### DCP2 稠密 MLA 的长后缀与 MTP3
+
+在独占的单机 Python 服务上验证 BF16 计算和 KV、稠密 MLA、TP 与 EP 同规模、
+DCP2 和 MTP3。TP 可选 2、4、8，探针默认 8。DP、PP、PCP 均为 1，不接外部 KV。
+保留默认前缀缓存、分块预填充、访问日志和图策略。以下以八卡 R1 W4A8 为例。
+此处 V2 权重使用 V2_6 分词器。该分词器的默认模板不会传入工具定义，故显式使用
+vLLM 0.36 的 R1 模板。下面两条命令都在 Adapter 根目录执行，假设配套源码在同级
+`vllm` 目录。源码位置不同时只需修改 `--chat-template` 的文件路径。
+使用新日志文件，探测期间不要发送其他推理请求。
+
+```bash
+vllm serve /model/DeepSeek-R1-0528-W4A8-V2 \
+  --tokenizer /model/DeepSeek-R1-0528-W4A8-V2_6 \
+  -tp 8 --decode-context-parallel-size 2 --enable-expert-parallel \
+  --max-model-len 16384 --max-num-seqs 64 \
+  --attention-backend FLASHMLA --moe-backend aiter \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --reasoning-parser deepseek_r1 --enable-auto-tool-choice --tool-call-parser deepseek_v3 \
+  --chat-template ../vllm/examples/tool_chat_template_deepseekr1.jinja \
+  --model-loader-extra-config '{"enable_multithread_load":true}' \
+  --host 127.0.0.1 --cudagraph-metrics > dcp-server.log 2>&1
+```
+
+验证原生 Triton 对照时，单独重启服务，只将 `FLASHMLA` 改为 `TRITON_MLA`，
+两轮分别保存日志与结果。探针从同一 Worker 的主干和 MTP 层表核对实际后端，
+同时检查显式指定的服务参数。未指定时以层表为准。MLA 预填充使用的
+`FLASH_ATTN` 不能证明解码使用了 `FLASHMLA`。
+
+服务就绪后，在同一目录另开终端执行。使用自定义端口时给探针加相同的
+`--port`。设置服务别名时，`--model` 填第一个别名。
+
+```bash
+python -m tools.vllm_prefix_probe --model /model/DeepSeek-R1-0528-W4A8-V2 \
+  --dcp-long-suffix dcp-server.log --tp 8 --expected-moe-backend aiter \
+  > dcp-long-suffix.json
+```
+
+`--expected-moe-backend` 同时检查启动参数和引擎配置，不能证明每层算子都命中。
+无需指定 MoE 后端时省略此项。探针从实际缓存块长计算 DCP2 匹配单元。每个后缀
+依次测短提示、同盐追加、换盐冷请求和原盐重放，共 8 次。逐次核对设备命中、
+新计算的 token 数、零外部命中和零抢占。同一完整输入的三次输出须逐 token 一致。
+
+例如块长 64 时，预期两轮命中分别为 `[0,512,0,640]` 和 `[0,512,0,768]`。
+两条同盐追加各自的 `rounds[].requests[1].graph_window` 必须同时有一次
+PIECEWISE 长预填充和宽度 4 的 FULL 解码。按引擎预填充档位核对补齐长度，
+例如 209→216 和 343→352。核对三位置的 MTP 验证数、接受数和总接受量。
+保留原始服务日志，不能把其他请求的短预填充或图捕获记录计入窗口。
+这项检查通过 `/v1/completions` 验证缓存命中后的计算和解码。
+思考、工具调用、整模 G5 与 HumanEval 仍需分别执行。
 
 ### 双卡默认图模式与 eager 的逐 token 对照
 
@@ -983,8 +1059,9 @@ PID、DP 及各并行维度，排除中途重启、伪报 rank 和其他进程�
 ### TP4 BF16 归约诊断
 
 遇到 eager 和默认图输出不一致，先从日志确认实际通信后端和输入补齐长度。
-下例适用于确认走 PyNCCL 的四卡服务。停止该服务并确认四卡空闲后，
-在相同运行环境的 Adapter 源码根目录执行。两次分别使用默认归约和官方固定顺序归约。
+停止本次测试服务并确认四卡空闲后，在相同运行环境的 Adapter 源码根目录执行。
+前两条关闭自定义归约，分别隔离 PyNCCL 和官方固定顺序归约。第三条单独验证
+Adapter 的 AITER AllReduce。按模型调整隐藏维度。
 
 ```bash
 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
@@ -992,15 +1069,50 @@ python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
 
 VLLM_BATCH_INVARIANT=1 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
   -m tools.vllm_tp_reduction --hidden-size 2560 --rounds 8
+
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+  -m tools.vllm_tp_reduction --backend aiter --hidden-size 2560 --rounds 8
 ```
 
-该诊断使用合成 BF16 输入，关闭自定义 all-reduce 来隔离 PyNCCL。按模型调整隐藏维度。
+仅 AITER 专项指定 `HCU_AITER_AR=1`，不能同时开启 `VLLM_BATCH_INVARIANT=1`。
+普通 TP AllReduce 启用后默认只把不超过 8 MiB 的输入送给 AITER 判断，
+常规服务省略 `AITER_AR_MAX_SIZE_MB`。它是供应商配置，显式设置会改变其准入上限。
+保留原生拓扑、精度和布局检查。超出分发上限时继续沿用官方回退链。
+总控 `VLLM_HCU_USE_CUSTOM_OPS=0`、`HCU_DISABLE_OPS=aiter_ar` 或
+`VLLM_ROCM_USE_AITER_CUSTOM_AR=0` 均可否决启用。MoE 后端与 TP 归约独立。
+双卡封装探针仅检查准入和已准入输入的结果。超过上限时只记录拒绝。
+
+```bash
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_ar_probe --adapter
+```
+
+实际 TP 通信使用 `--check-boundary`。以下四组分别验证正常启用、Core 显式禁用、
+子开关禁用和总控禁用。每个 rank 在 8 MiB、上下各 16 字节分别记录一次 eager、
+三次预热、一次捕获的通信调用，并用变化的输入重放图。启用组前两档应选
+AITER，超过上限使用 PyNCCL。其余三组全部走 PyNCCL。所有组都要求 BF16 结果逐值一致。
+
+```bash
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend aiter --rounds 4
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend default --rounds 4
+HCU_AITER_AR=1 VLLM_ROCM_USE_AITER_CUSTOM_AR=0 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend veto --rounds 4
+HCU_AITER_AR=1 VLLM_HCU_USE_CUSTOM_OPS=0 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend veto --rounds 4
+```
+
+四卡 `tools.vllm_tp_reduction` 的判定如下。
 检查 `TP_REDUCTION` 行中的后端、四个 rank 的调用数、重放次数及比较元素数。
-两组均要求数值在误差界内、各 rank 输出一致、同尺寸重放一致、替换尾行不影响前五行。
+AITER 组要求 `backend=AITER_CUSTOM`，每个 rank 的 `pynccl_calls` 均为 0。
+总控或算子关闭、通信器不可用、未实际调用或回退均不能计为通过。
+三组均使用合成 BF16 输入，要求数值在误差界内、各 rank 输出一致、
+同尺寸重放一致、替换尾行不影响前五行。
 `shape_invariant` 单独报告 5 行和补齐到 8 行时前五行是否逐位相同。
-在常规归约中该项允许舍入差异，固定顺序归约要求逐位一致。
+PyNCCL 组允许跨尺寸舍入差异，固定顺序和 AITER 两组要求逐位一致。
 vLLM 0.36 禁止在带 GDN_ATTN 的投机解码或 ReplaySSM 服务上开启批次不变。
-请保留原始 G5 结论，独立报告算子对照和整模结果。
+算子形状不变不能替代整模 G5。保留默认组的逐 token 结论，切换后端时另跑整模对照。
 
 ### 本机复测
 

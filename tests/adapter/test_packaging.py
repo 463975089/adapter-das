@@ -184,6 +184,24 @@ def _pin_lib():
     return module
 
 
+def test_media_packages_follow_the_shared_aux_extra(adapter_wheel):
+    """Check media requirements and their shared Torch constraint in the wheel."""
+    requirements = [
+        Requirement(row) for row in _metadata(adapter_wheel).get_all("Requires-Dist")
+    ]
+    assert any(req.name == "torch" and not req.marker and req.specifier
+               for req in requirements)
+    for package in ("torchvision", "torchaudio", "torchcodec"):
+        media, = (req for req in requirements if req.name == package)
+        assert media.marker is not None
+        assert media.marker.evaluate({"extra": "hcu-runtime-aux"})
+        assert not media.marker.evaluate({"extra": ""})
+        assert not media.url and not media.specifier
+    assert any(req.name == "hcu-adapter" and "hcu-runtime-aux" in req.extras
+               and req.marker and req.marker.evaluate({"extra": "hcu-runtime"})
+               for req in requirements)
+
+
 def test_vllm_bridge_reads_adapter_wheel_without_kernel(adapter_wheel, tmp_path):
     """Exclude the checkout and any kernel installed in the runner image."""
     import packaging

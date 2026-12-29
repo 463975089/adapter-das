@@ -424,9 +424,19 @@ def _configure_v41_graph_default(config):
 
 def _configure_036_defaults(config):
     """Apply only measured HCU limits, before Core resolves its worker."""
-    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
-        from hcu_adapter.infra import hcu_env
+    import sys
 
+    from hcu_adapter.infra import hcu_env
+
+    # Core 0.36 distinguishes request draining from native worker cleanup.
+    # HIP finalizers can outlive its 15 s grace even with an empty request queue.
+    # Set the documented process budget before spawn, only for the serve CLI.
+    if (sys.argv[1:2] == ["serve"]
+            and getattr(config, "shutdown_timeout", None) == 0
+            and hcu_env.vllm_custom_ops_allowed()):
+        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "90")
+
+    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
         scheduler = config.scheduler_config
         if (scheduler.async_scheduling is False
                 and scheduler.scheduler_cls is None
@@ -807,6 +817,27 @@ def _log_post_install_bindings() -> None:
             LOG.warning("HCU adapter install-done: dump refresh failed: %s", error)
 
 
+def _register_serve_gc_cleanup() -> None:
+    """Return vLLM's frozen heap to CPython only at process finalization."""
+    import atexit
+    import gc
+    import sys
+
+    from hcu_adapter.infra import hcu_env
+
+    if sys.argv[1:2] != ["serve"] or not hcu_env.vllm_custom_ops_allowed():
+        return
+
+    def thaw_triton_heap() -> None:
+        # v0.36 freezes the API heap and refreezes a clean EngineCore on
+        # immediate shutdown. Frozen cycles keep Triton IR attributes alive
+        # through nanobind finalization. Leave serving-time GC untouched.
+        if "triton._C.libtriton" in sys.modules and gc.get_freeze_count():
+            gc.unfreeze()
+
+    atexit.register(thaw_triton_heap)
+
+
 def hcu_runtime_plugin() -> None:
     """Apply the required vLLM runtime guards once in each HCU process."""
     # A healthy fork must first activate/adopt its inherited mHC registration;
@@ -834,6 +865,7 @@ def hcu_runtime_plugin() -> None:
             import sys
             from . import vllm_batch_invariant, vllm_gemm
 
+            _register_serve_gc_cleanup()
             vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:

@@ -157,6 +157,7 @@ hcu-runtime-serve = [
 hcu-runtime-aux = [
     "torchvision",
     "torchaudio",
+    "torchcodec",
 ]
 # One-shot install name for hosts; composed from the subgroups so there is a
 # single package list (pip expands self-referential extras).

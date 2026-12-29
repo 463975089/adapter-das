@@ -6,6 +6,7 @@ import ast
 from contextlib import nullcontext
 import os
 import runpy
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 import pytest
@@ -234,22 +235,36 @@ def test_draft_keeps_packed_flashmla_backend(monkeypatch, explicit):
 
 
 @pytest.mark.parametrize("family", ["glm_moe_dsa", "deepseek_mtp"])
-def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family):
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family, quant):
     from hcu_adapter.bridges import vllm
     from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
     from hcu_adapter.infra import hcu_env
 
     text = NS(model_type=family, index_n_heads=32, index_head_dim=128, index_topk=2048)
     target = NS(hf_config=NS(model_type="glm_moe_dsa"))
-    model = NS(hf_config=text, hf_text_config=text, quantization="hcu_channel_w4a8")
+    model = NS(hf_config=text, hf_text_config=text, quantization=quant)
     parallel = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
     cfg = NS(model_config=model, parallel_config=parallel,
+             quant_config=NS(quant_format="int-quantized"),
+             attention_config=NS(backend=NS(name="FLASHMLA_SPARSE"), hisparse_config=None),
+             cache_config=NS(cache_dtype="fp8_ds_mla"),
              speculative_config=NS(target_model_config=target))
     monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx938"))
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
     assert indexer.matches(cfg)
     parallel.prefill_context_parallel_size = 8
     assert indexer.matches(cfg)
+    if quant == "compressed-tensors":
+        for obj, key, value in (
+            (cfg.quant_config, "quant_format", "float-quantized"),
+            (cfg.attention_config, "backend", "TRITON_MLA"),
+            (cfg.attention_config, "hisparse_config", object()),
+            (cfg.cache_config, "cache_dtype", "fp8_e4m3"),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(obj, key, value)
+                assert not indexer.matches(cfg)
     for obj, key, value in (
         (text, "index_topk", 1024), (text, "index_head_dim", 64),
         (text, "index_n_heads", 16), (model, "quantization", "fp8"),
@@ -262,6 +277,40 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
             assert not indexer.matches(cfg)
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
     assert not indexer.matches(cfg)
+
+
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_packed_glm_pcp_prepare_requires_core_k_insert(monkeypatch, quant):
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+
+    cfg = config()
+    cfg.model_config.quantization = quant
+    if quant == "compressed-tensors":
+        cfg.quant_config = NS(quant_format="int-quantized")
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.compilation_config = NS(splitting_ops=[], use_inductor_graph_partition=False)
+    layer = NS(compress_ratio=1, topk_tokens=2048, head_dim=128, use_fp4_cache=False,
+               quant_block_size=128, scale_fmt="ue8m0", candidate_blocks=None,
+               candidate_block_size=0, candidate_write=False, dcp_world_size=1,
+               use_pcp=True, skip_k_cache_insert=True)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", NS(current_platform=NS(dispatch_key="CUDA")))
+    core = NS(rocm_aiter_sparse_attn_indexer=lambda *, use_pcp, pcp_shard_decode_requests: None)
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.ops", NS(rocm_aiter_mla_sparse=core))
+    registrations = []
+    monkeypatch.setattr(indexer, "_register", registrations.append)
+
+    # V32 gathers K before Core inserts it. A fused rank-local write is invalid in PCP.
+    with pytest.raises(ValueError, match="Core K insertion"):
+        indexer.prepare(layer, cfg)
+    layer.skip_k_cache_insert = False
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "rocm_aiter_sparse_attn_indexer", lambda *, use_pcp: None)
+        with pytest.raises(ValueError, match="parallel indexer ABI"):
+            indexer.prepare(layer, cfg)
+    assert not registrations and not cfg.compilation_config.splitting_ops
+    indexer.prepare(layer, cfg)
+    assert registrations == ["CUDA"]
+    assert cfg.compilation_config.splitting_ops == ["vllm::" + glm_flashmla.OP_NAME]
 
 
 @pytest.mark.parametrize("shard", [False, True])

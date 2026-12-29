@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 import urllib.request
 
 from tools import vllm_model_suite as suite
@@ -37,6 +36,7 @@ def environment(devices):
     for key in ("HCU_ADAPTER_HOST", "VLLM_PLUGINS", "HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS",
                 "HCU_ADAPTER_VLLM_REQUIRED_CAPABILITIES"):
         env.pop(key, None)
+    suite.isolate_service_path(env)
     env["HF_HUB_OFFLINE"] = "1"
     return env
 
@@ -56,7 +56,7 @@ if not all(ids) or len(set(ids)) != 2:
 print(json.dumps([[torch.cuda.get_device_properties(i).gcnArchName.split(':')[0],
                    get_socket_path(uid, sys.argv[1])] for i, uid in enumerate(ids)]))
 """
-    result = subprocess.run([sys.executable, "-c", code, directory], env=env, check=True,
+    result = subprocess.run([sys.executable, "-P", "-c", code, directory], env=env, check=True,
                             stdout=subprocess.PIPE, text=True, timeout=120)
     ranks = json.loads(result.stdout.splitlines()[-1])
     arches, paths = zip(*ranks, strict=True)
@@ -111,7 +111,7 @@ def health(port):
 
 
 @contextmanager
-def owned(command, env, out, record):
+def owned_daemon(command, env, out, record):
     record["command"] = command
     with out.open("x") as log:
         proc = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -126,6 +126,19 @@ def owned(command, env, out, record):
             record["exit_code"] = proc.returncode
         if proc.returncode not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
             raise RuntimeError(f"{out.name}: shutdown failed ({proc.returncode})")
+
+
+@contextmanager
+def owned_client(command, env, out, record):
+    record["command"] = command
+    server = suite.OwnedServer(command, out, env, inherit_env=False)
+    try:
+        with server:
+            record["pid"] = server.process.pid
+            yield server
+    finally:
+        if server.process is not None:
+            record.update(exit_code=server.process.returncode, shutdown=server.shutdown)
 
 
 def run(args, directory, report):
@@ -144,7 +157,7 @@ def run(args, directory, report):
     command = ["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", directory,
                "--weight-cache-health-host", HOST, "--weight-cache-health-port", str(port)]
     started = time.monotonic()
-    with owned(command, env, daemon_log, report["daemon"]) as daemon:
+    with owned_daemon(command, env, daemon_log, report["daemon"]) as daemon:
         while True:
             if daemon.poll() is not None or time.monotonic() - started >= args.timeout:
                 raise RuntimeError("daemon exited or timed out before READY")
@@ -175,8 +188,8 @@ def run(args, directory, report):
                        "--load-format", "ipc_cache", "--model-loader-extra-config",
                        json.dumps({"socket_dir": directory, "fallback": False})]
             started = time.monotonic()
-            with owned(command, env, log, client) as server:
-                suite.wait_ready(SimpleNamespace(process=server), base, name, args.timeout)
+            with owned_client(command, env, log, client) as server:
+                suite.wait_ready(server, base, name, args.timeout)
                 client["ready_s"] = round(time.monotonic() - started, 3)
                 check_daemon()
                 health(client_port)

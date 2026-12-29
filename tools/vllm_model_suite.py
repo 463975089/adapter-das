@@ -6,6 +6,7 @@ import argparse
 import ast
 from bisect import bisect_left
 from collections import Counter
+from contextlib import ExitStack
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
 import tokenize
 import urllib.error
@@ -31,6 +33,7 @@ from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
 from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
+from tools.vllm_runtime_versions import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -260,49 +263,80 @@ _CI_WORKER_SECONDS = 90
 _CI_SERVER_SECONDS = 150
 
 
-def _shutdown_escalation(path):
-    # Core tracks EngineCore and the Rust frontend with separate managers.
-    # Either can kill a child while the launcher still returns zero.
+def _shutdown_diagnostics(path):
+    # A child can be killed or report retained native objects even if the
+    # launcher exits with zero. Keep the two outcomes independent.
+    escalation = None
+    leaked = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
-            if "[shutdown] Subprocess manager: force killing remaining processes" in line:
-                return "frontend"
-            if "[shutdown] Process manager: force killing remaining process" in line:
-                return "engine"
-            if "[shutdown] Executor: workers still running after" in line:
-                return "worker"
-    return None
+            if not escalation:
+                if "[shutdown] Subprocess manager: force killing remaining processes" in line:
+                    escalation = "frontend"
+                elif "[shutdown] Process manager: force killing remaining process" in line:
+                    escalation = "engine"
+                elif "[shutdown] Executor: workers still running after" in line:
+                    escalation = "worker"
+            if "nanobind: leaked" in line and re.fullmatch(
+                r"(?:\([^)]*pid=\d+\)\s*)?nanobind: leaked [1-9]\d* (?:instances?|types?|functions?)!",
+                line.strip(),
+            ):
+                leaked = True
+    return escalation, leaked
+
+
+def isolate_service_path(env: dict[str, str]) -> None:
+    """Keep external library paths without putting this checkout ahead of wheels."""
+    paths = env.pop("PYTHONPATH", "").split(os.pathsep)
+    external = [p for p in paths if p and Path(p).resolve() != ROOT]
+    if external:
+        env["PYTHONPATH"] = os.pathsep.join(external)
+
+
+MODULE_SERVE = (sys.executable, "-P", "-m", "vllm.entrypoints.cli.main", "serve")
 
 
 class OwnedServer:
     """Never discover/terminate processes by name or port."""
-    def __init__(self, command, log_path, env):
-        self.command, self.log_path, self.env = command, Path(log_path), {**os.environ, **env}
+    def __init__(self, command, log_path, env, *, inherit_env=True):
+        self.command, self.log_path = command, Path(log_path)
+        self.env = {**os.environ, **env} if inherit_env else dict(env)
+        self._serving = tuple(command[:2]) == ("vllm", "serve") or tuple(command[:5]) == MODULE_SERVE
         self.shutdown = {}
-        if list(command[:2]) == ["vllm", "serve"]:
+        self._observe = False
+        if self._serving:
             self.env.setdefault(_WORKER_TIMEOUT, str(_CI_WORKER_SECONDS))
             # The parent pytest/CI job can carry isolation settings. Exercise
             # installed entry points exactly as a clean CLI invocation would.
             self.env.pop("HCU_ADAPTER_HOST", None)
             self.env.pop("VLLM_PLUGINS", None)
+            isolate_service_path(self.env)
             if "--worker-extension-cls" in command:
                 idx = command.index("--worker-extension-cls") + 1
-                if list(command[idx:idx + 1]) == ["tools.vllm_graph_worker.GraphDispatchWorker"]:
-                    # A standalone CLI subprocess does not inherit python -m's sys.path.
-                    root = str(Path(__file__).resolve().parents[1])
-                    paths = self.env.get("PYTHONPATH", "").split(os.pathsep)
-                    self.env["PYTHONPATH"] = os.pathsep.join([root, *(p for p in paths if p and p != root)])
+                self._observe = list(command[idx:idx + 1]) == ["tools.vllm_graph_worker.GraphDispatchWorker"]
         self.process = None
         self.log = None
+        self._resources = ExitStack()
 
     def __enter__(self):
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log = self.log_path.open("w", encoding="utf-8")
         try:
+            self.log = self._resources.enter_context(self.log_path.open("w", encoding="utf-8"))
+            if self._observe:
+                # Expose only the observer. Adding ROOT here shadows the installed
+                # adapter and sitecustomize on every spawned worker.
+                directory = self._resources.enter_context(tempfile.TemporaryDirectory(
+                    prefix="graph-worker-", dir=self.log_path.parent.resolve()))
+                package = Path(directory) / "tools"
+                package.mkdir()
+                (package / "__init__.py").touch()
+                shutil.copyfile(ROOT / "tools/vllm_graph_worker.py", package / "vllm_graph_worker.py")
+                paths = [directory, self.env.get("PYTHONPATH")]
+                self.env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
             self.process = subprocess.Popen(self.command, env=self.env, stdout=self.log,
                                             stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
         except BaseException:
-            self.log.close()
+            self._resources.close()
             raise
         return self
 
@@ -335,20 +369,19 @@ class OwnedServer:
         finally:
             evidence.update(returncode=process.returncode,
                             elapsed_seconds=round(time.monotonic() - started, 3))
-        evidence["escalation"] = _shutdown_escalation(self.log_path)
-        if process.returncode != 0 or evidence["escalation"]:
+        evidence["escalation"], evidence["nanobind_leak"] = _shutdown_diagnostics(self.log_path)
+        if process.returncode != 0 or evidence["escalation"] or evidence["nanobind_leak"]:
             raise SuiteError(f"server shutdown failed: {evidence}")
 
     def __exit__(self, exc_type, *_):
         try:
             if self.process is not None:
-                if exc_type is None and list(self.command[:2]) == ["vllm", "serve"]:
+                if exc_type is None and self._serving:
                     self._stop_service()
                 else:
                     terminate_owned_group(self.process)
         finally:
-            if self.log:
-                self.log.close()
+            self._resources.close()
 
 
 def http_json(base, path, payload=None, timeout=120):
@@ -527,7 +560,8 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
-def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
+def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False,
+                        worker_pids=None):
     """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
         r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
@@ -540,19 +574,29 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
         r"(mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
     )
     workers = {}
+    identities = {f"{name} pid={pid}" for name, pid in (worker_pids or {}).items()}
     tagged = False
     packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
     for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
         if not worker and (mtp or dense):
-            if packed and layer.search(paths):
-                raise SuiteError(f"{kind} attention requires a worker identity for packed KV")
+            if (packed or dense_mla) and layer.search(paths):
+                raise SuiteError(f"{kind} attention requires a worker identity for MLA")
             continue  # The existing per-worker contracts require a process identity.
         for match in layer.finditer(paths):
-            # Packed GLM names both models under model.layers; only the
-            # draft has mtp_block. Dense MTP uses a language_model prefix.
-            role = "draft" if match[2] or (mtp and not packed and not match[1]) else "target"
-            if expected and backend != expected:
+            # Both packed GLM and dense DeepSeek MLA put the target under
+            # model.layers and the draft under mtp_block. Hybrid MTP uses
+            # language_model to distinguish the target instead.
+            hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
+            role = "draft" if match[2] or hybrid_draft else "target"
+            if dense_mla:
+                if worker not in identities:
+                    raise SuiteError("DCP attention requires a worker from this engine's TP+EP groups")
+                if backend not in ("FLASHMLA", "TRITON_MLA") or dtype not in ("", "bfloat16"):
+                    raise SuiteError("DCP requires dense BF16 MLA on target and draft")
+                if expected is None:
+                    expected = backend  # Auto selection must agree across every subsequent row.
+            if (dense_mla or expected) and backend != expected:
                 raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
             require_tag = packed and (role == "target" or mtp)
             if (dtype or require_tag) and kv != "auto" and dtype != kv:
@@ -573,7 +617,70 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
     return next(iter(workers.values()))
 
 
-def runtime_evidence(case, log, model_config):
+_AITER_EXPERTS = {
+    "CTTPAiterW4A8Method": "",
+    "HcuAiterInt8Experts": " [w=int8, a=int8]",
+    "CTChannelFp8Experts": " [w=float8_e4m3fn, a=float8_e4m3fn]",
+}
+
+
+def _aiter_inventory(log, configs, case, served_path):
+    """Core logs one global inventory per model. It proves layer selection, not kernel calls."""
+    expected = case["aiter_experts"]
+    if len(configs) != 1:
+        raise SuiteError("AITER experts require a single MTP3 engine")
+    config = configs[0]
+    engine = re.search(r"Initializing a V1 LLM engine \(v([^()]+)\) with config: ", config)
+    if not engine:
+        raise SuiteError("AITER engine version missing")
+    try:
+        check_versions({"vllm": engine[1]}, require_plugin=False)
+    except ValueError as exc:
+        raise SuiteError("AITER engine version mismatch") from exc
+    if not re.search(r"speculative_config=SpeculativeConfig\(method='mtp', [^)]*\bnum_spec_tokens=3\)", config):
+        raise SuiteError("AITER experts require MTP3")
+    if served_path is not None and f"with config: model={str(served_path)!r}, speculative_config=" not in config:
+        raise SuiteError("AITER engine checkpoint differs from launch")
+    for axis in ("tensor", "pipeline", "data", "decode_context"):
+        size = case["tp"] if axis == "tensor" else 1
+        if re.findall(rf"\b{axis}_parallel_size=(\d+)(?=,|$)", config) != [str(size)]:
+            raise SuiteError(f"AITER engine has incorrect {axis} parallel size")
+    worker_name = "Worker_TP0" if case["tp"] > 1 else "EngineCore"
+    owner = role = None
+    selected = {}
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
+        header = re.search(r"Backends selected for (\w+) \((.+)\):$", line)
+        if not header and not re.search(r"\bmoe\s*\|", line):
+            continue
+        worker = re.match(rf"^\(({worker_name} pid=[1-9]\d*)\)", line)
+        if not worker or (owner is not None and owner != worker[1]):
+            raise SuiteError("AITER experts require the same worker for both models")
+        owner = worker[1]
+        if header:
+            if role is not None or f"model={header[2]!r}, speculative_config=" not in configs[0]:
+                raise SuiteError("AITER experts have missing rows or mismatched model paths")
+            role = "draft" if header[1].endswith("MTP") else "target"
+            continue
+        if role is None or role in selected:
+            raise SuiteError("AITER experts have unexpected or repeated MoE rows")
+        current = re.search(r"\bmoe\s*\|\s*([1-9]\d*)\s*\|\s*(\w+)([^|]*)\|\s*(.*?)\s*$", line)
+        count = expected["layers"] if role == "target" else 1
+        indices = "0" if count == 1 else f"0-{count-1}"
+        prefix = "language_model." if role == "target" else ""
+        modules = f"{prefix}model.layers.[{indices}].mlp.experts.routed_experts"
+        if (not current or int(current[1]) != count or current[2] != expected[role]
+                or current[3].rstrip() != _AITER_EXPERTS[expected[role]] or current[4] != modules):
+            raise SuiteError(f"AITER experts mismatch for {role}")
+        selected[role] = current[2]
+        if role == "target":
+            selected["layers"] = int(current[1])
+        role = None
+    if role is not None or selected != expected:
+        raise SuiteError("missing AITER target or draft experts")
+    return selected
+
+
+def runtime_evidence(case, log, model_config, *, served_path=None):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
     expected = case.get("expected_dtype")
@@ -589,6 +696,17 @@ def runtime_evidence(case, log, model_config):
     if case.get("eager"):
         compiler = paired
     configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    moe = case.get("moe_backend", "auto")
+    if moe != "auto":
+        for line in configs:
+            kernel = line.partition("kernel_config=KernelConfig(")[2]
+            if re.findall(r"(?:^|,\s*)moe_backend='(\w+)'(?=,|\))", kernel) != [moe]:
+                raise SuiteError(f"engine did not confirm MoE backend {moe}")
+        if not configs:
+            raise SuiteError("missing MoE engine configuration")
+        evidence["moe_backend"] = moe
+    if "aiter_experts" in case:
+        evidence["aiter_experts"] = _aiter_inventory(log, configs, case, served_path)
     if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
         if not configs:
             raise SuiteError("missing engine configuration evidence")
@@ -1281,11 +1399,15 @@ def _prefix_reference(run, gate):
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs",
+             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
                          *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
+    if gates.get("aiter-experts") == "PASS":
+        left = first.get("runtime", {}).get("aiter_experts")
+        if not left or left != second.get("runtime", {}).get("aiter_experts"):
+            gates["aiter-experts"] = "FAIL"
     if "prefix-boundaries" in gates:
         # Two receipts from before the length sweep do not prove coverage.
         gates.setdefault("prefix-suffixes", "FAIL")
@@ -1298,8 +1420,10 @@ def _paired_gates(first, second):
 
 
 def _placement(run):
-    return {key: run[key] for key in ("devices", "architectures", "requested_kv_cache_dtype",
-                                      "kv_cache_dtype") if key in run}
+    fields = ("devices", "architectures", "requested_kv_cache_dtype", "kv_cache_dtype")
+    if "aiter-experts" in run.get("gates", {}):
+        fields += ("tp", "enable_expert_parallel", "fp8_weights")
+    return {key: run[key] for key in fields if key in run}
 
 
 def _probe_differences(eager, default):
@@ -1665,11 +1789,13 @@ def has_fp8_weights(path, *, expected=None):
 
 def _device_arches(env):
     # Match the serving process's device remapping and check every rank.
+    child = {**os.environ, **env}
+    isolate_service_path(child)
     probe = subprocess.run(
-        [sys.executable, "-c",
+        [sys.executable, "-P", "-c",
          "import json, torch; print(json.dumps([torch.cuda.get_device_properties(i)"
          ".gcnArchName.split(':')[0] for i in range(torch.cuda.device_count())]))"],
-        env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
+        env=child, capture_output=True, text=True, timeout=120,
     )
     if probe.returncode or not probe.stdout.strip():
         raise SuiteError(f"cannot verify HCU placement: {probe.stderr[-500:]}")
@@ -1713,6 +1839,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
     output.mkdir(parents=True, exist_ok=True)
     result = {"id": case["id"], "gates": dict.fromkeys(GATES, "FAIL"), "verdict": "FAIL",
               "framework": "vllm", "layer": "L2", "accuracy_scope": "smoke-anchors-only"}
+    if "aiter_experts" in case:
+        result["gates"]["aiter-experts"] = "FAIL"
     try:
         root = Path(model_root).resolve()
         path = (root / case["path"]).resolve()
@@ -1734,6 +1862,9 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             result.update(architectures=arches, requested_kv_cache_dtype=case["kv_cache_dtype"])
             case = resolve_fp8_kv(case, arches, workers)
             result["kv_cache_dtype"] = case["kv_cache_dtype"]
+        elif "aiter_experts" in case:
+            arches = _device_arches(env)
+            result["architectures"] = arches
         command = _command_builder(case, path, port, name)
         if list(command[:2]) == ["vllm", "serve"]:
             result["executable"] = serve_entrypoint()
@@ -1744,6 +1875,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         if list(command[:2]) == ["vllm", "serve"]:
             expected = case.get("expected_weight_format")
             result["fp8_weights"] = check_placement(path, env, workers, expected=expected, arches=arches)
+            if case.get("aiter_experts", {}).get("target") == "CTChannelFp8Experts" and not result["fp8_weights"]:
+                raise SuiteError("AITER FP8 case requires FP8 checkpoint weights")
             if expected:
                 result["weight_format"] = expected
             # A long eager or frontend run can outlive the initial CI reservation check.
@@ -1770,9 +1903,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                       or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
                                                    "kernel_config", "performance_mode")))
             model_config = json.loads((path/"config.json").read_text(encoding="utf-8")) if verify else {}
-            runtime = runtime_evidence(case, startup_log, model_config)
+            runtime = runtime_evidence(case, startup_log, model_config, served_path=path)
             if runtime:
                 result["runtime"] = runtime
+            if "aiter_experts" in runtime:
+                result["gates"]["aiter-experts"] = "PASS"
             if case.get("max_model_len") == -1:
                 result["context_length"] = auto_fit_evidence(
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
@@ -1995,6 +2130,16 @@ def load_models(path):
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")
+        if "aiter_experts" in model:
+            spec = model["aiter_experts"]
+            if (not isinstance(spec, dict) or set(spec) != {"target", "layers", "draft"}
+                    or type(spec["layers"]) is not int or spec["layers"] < 1
+                    or any(not isinstance(spec[k], str) or spec[k] not in _AITER_EXPERTS
+                           for k in ("target", "draft"))
+                    or model.get("moe_backend") != "aiter" or model.get("mtp") != 3
+                    or model.get("enable_expert_parallel") or any(
+                        model.get(axis, 1) != 1 for axis in ("pp", "pcp", "dcp"))):
+                raise SuiteError(f"invalid aiter_experts or incompatible TP/MTP3 settings: {mid}")
         if model.get("verify_dense_attention") and (
             "mtp" in model or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
         ):
@@ -2148,6 +2293,8 @@ def main(argv=None):
             summary["packages"]["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
         except importlib.metadata.PackageNotFoundError:
             pass  # Adapter-only runs are supported.
+        if any("aiter_experts" in c for c in cases if c["id"] in ids):
+            check_versions(summary["packages"], require_plugin=True)
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
             if args.no_async_scheduling:

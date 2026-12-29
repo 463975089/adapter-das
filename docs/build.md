@@ -125,7 +125,9 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
   （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
   （tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
-  （torchvision/torchaudio）。
+  （torchvision、torchaudio、torchcodec）。使用对应 DTK 归档安装整个子组，
+  让 pip 按 Adapter 的 Torch 版本约束选择匹配的多媒体包。只安装基础包
+  `hcu-adapter` 时不会引入这三个包。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是

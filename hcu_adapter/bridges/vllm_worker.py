@@ -141,17 +141,10 @@ class Worker(OfficialWorker):
         try:
             hook("abort")
         finally:
-            # Core already resets the target on receive errors, but not on
-            # errors before finish or while finalizing layerwise reload.
+            # Core ends failed receives/finishes itself. For earlier hook
+            # errors, return its KV loan and restore the target and draft head.
             if self._weight_update_active:
-                self._weight_update_active = False
-                self.weight_transfer_engine.reset_weight_update_target()
-                if self._weight_update_is_draft:
-                    from vllm.model_executor.layers.quantization.online.lm_head import (
-                        restore_quantized_lm_heads,
-                    )
-                    if (draft := self.get_draft_model()) is not None:
-                        restore_quantized_lm_heads(draft, refresh=False)
+                self._end_weight_update(refresh=False)
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         try:

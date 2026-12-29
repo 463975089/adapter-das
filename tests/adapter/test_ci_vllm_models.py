@@ -256,6 +256,28 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertEqual(server.shutdown["worker_timeout"], "47")
                     self.assertEqual(server.shutdown["escalation"], role)
 
+    def test_zero_parent_cannot_mask_nanobind_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for message, role in [
+                ("nanobind: leaked 4 instances!", None),
+                ("(EngineCore pid=123) nanobind: leaked 1 type!", None),
+                ("nanobind: leaked 565 functions!\n"
+                 "[shutdown] Process manager: force killing remaining process EngineCore", "engine"),
+            ]:
+                with self.subTest(message=message):
+                    log.write_text(message)
+                    server = suite.OwnedServer(["vllm", "serve", "test"], log, {})
+                    server.process = MagicMock(pid=98765, returncode=0)
+                    server.process.poll.return_value = None
+                    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                        with self.assertRaisesRegex(suite.SuiteError, "nanobind_leak"):
+                            server.__exit__(None, None, None)
+                    self.assertEqual(server.shutdown["escalation"], role)
+                    self.assertTrue(server.shutdown["nanobind_leak"])
+            log.write_text("prompt='nanobind: leaked 4 instances!'\nnanobind: leaked 0 instances!")
+            self.assertEqual(suite._shutdown_diagnostics(log), (None, False))
+
     def test_shutdown_failure_reaps_owned_group(self):
         for reason in ("premature_exit", "controller_timeout", "remaining_group"):
             if reason == "remaining_group" and os.name != "posix":
@@ -522,6 +544,110 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.subTest(text=text), self.assertRaisesRegex(suite.SuiteError, "attention"):
                 suite.runtime_evidence(case, config + text, {})
 
+    def test_requested_moe_backend_must_match_engine_not_draft_or_cli(self):
+        case = dict(moe_backend="aiter")
+        line = ("Initializing a V1 LLM engine (v0.36.0) with config: "
+                "speculative_config=SpeculativeConfig(moe_backend='aiter'), "
+                "kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(), "
+                "moe_backend='aiter', step5_attention_backend='native')\n")
+        self.assertEqual(suite.runtime_evidence(case, line, {}), case)
+        for bad in ("--moe-backend aiter", line.partition("kernel_config=")[0],
+                    line.replace(", moe_backend='aiter'", ", moe_backend='triton'"),
+                    line + line.replace("aiter", "auto")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "MoE"):
+                suite.runtime_evidence(case, bad, {})
+
+    def test_aiter_experts_require_complete_target_and_draft_worker_inventories(self):
+        wk = "(Worker_TP0 pid=17) INFO 12-29 18:46:37 [utils.py:486] "
+        config = ("Initializing a V1 LLM engine (v0.36.0) with config: model='/m', "
+                  "speculative_config=SpeculativeConfig(method='mtp', model='/m', num_spec_tokens=3), "
+                  "tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1, "
+                  "decode_context_parallel_size=1, "
+                  "kernel_config=KernelConfig(moe_backend='aiter')\n")
+        header = "  layer | count | backend | modules\n"
+        target = (wk + "Backends selected for Qwen4ExpForConditionalGeneration (/m):\n" + wk + header +
+                  wk + "  moe | 40 | CTTPAiterW4A8Method | "
+                  "language_model.model.layers.[0-39].mlp.experts.routed_experts\n")
+        draft = (wk + "Backends selected for Qwen4ExpMTP (/m):\n" + wk + header +
+                 wk + "  moe | 1 | HcuAiterInt8Experts [w=int8, a=int8] | "
+                 "model.layers.[0].mlp.experts.routed_experts\n")
+        spec = dict(target="CTTPAiterW4A8Method", layers=40, draft="HcuAiterInt8Experts")
+        case = dict(tp=2, mtp=3, moe_backend="aiter", aiter_experts=spec)
+        valid = target + draft
+        expected = dict(moe_backend="aiter", aiter_experts=spec)
+        for old, new in (("v0.36.0", "v0.33.0"), ("method='mtp'", "method='ngram'"),
+                         ("num_spec_tokens=3", "num_spec_tokens=2"), ("tensor_parallel_size=2", "tensor_parallel_size=4"),
+                         ("pipeline_parallel_size=1", "pipeline_parallel_size=2"),
+                         ("data_parallel_size=1", "data_parallel_size=2"),
+                         ("decode_context_parallel_size=1", "decode_context_parallel_size=2"),
+                         ("Worker_TP0", "EngineCore"), ("Worker_TP0", "Worker_TP0_EP0")):
+            with self.subTest(field=old), self.assertRaisesRegex(suite.SuiteError, "AITER"):
+                suite.runtime_evidence(case, (config + valid).replace(old, new), {})
+        with self.assertRaisesRegex(suite.SuiteError, "AITER"):
+            suite.runtime_evidence(case, config + valid, {}, served_path="/different")
+        self.assertEqual(suite.runtime_evidence(case, config + valid, {}, served_path="/m"), expected)
+        placed = dict(gates={"aiter-experts": "PASS"}, tp=2, enable_expert_parallel=False,
+                      fp8_weights=True, devices=[0, 1], architectures=["gfx938"] * 2)
+        self.assertEqual(suite._placement(placed), {k: v for k, v in placed.items() if k != "gates"})
+        for text in (valid, draft + target, valid.replace("\n", "\r\n")):
+            self.assertEqual(suite.runtime_evidence(case, config + text, {}), expected)
+        for impl, tag in (("HcuAiterInt8Experts", "int8"), ("CTChannelFp8Experts", "float8_e4m3fn")):
+            descriptor = f"{impl} [w={tag}, a={tag}]"
+            text = valid.replace("CTTPAiterW4A8Method", descriptor).replace(
+                "HcuAiterInt8Experts [w=int8, a=int8]", descriptor)
+            text = text.replace("| 40 |", "| 48 |").replace("[0-39]", "[0-47]")
+            selection = dict(target=impl, layers=48, draft=impl)
+            observed = suite.runtime_evidence(dict(case, aiter_experts=selection), config + text, {})
+            self.assertEqual(observed["aiter_experts"], selection)
+        for bad in ("", target, draft, valid + draft, target + draft.replace("pid=17", "pid=18"),
+                    valid.replace("Worker_TP0", "APIServer"), valid.replace("40 |", "39 |"),
+                    valid.replace("0-39", "1-40"), valid.replace("w=int8", "w=int4"),
+                    valid.replace("HcuAiterInt8Experts", "TritonExperts"),
+                    valid.replace("CTTPAiterW4A8Method", "UnquantizedFusedMoEMethod"),
+                    valid.replace("Qwen4ExpMTP", "Qwen4ExpForConditionalGeneration"),
+                    valid.replace("(/m)", "(/other)"), valid.replace("(/m):", "(/m) before loading failed:")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "AITER"):
+                suite.runtime_evidence(case, config + bad, {})
+
+    def test_aiter_experts_manifest_and_installed_plugin_before_launch(self):
+        from tools.vllm_runtime_versions import LINE_CARD, PLUGIN
+
+        spec = dict(target="CTTPAiterW4A8Method", layers=40, draft="HcuAiterInt8Experts")
+        case = dict(id="tp", path="checkpoint", tp=2, mtp=3, moe_backend="aiter", aiter_experts=spec)
+        version = json.loads(LINE_CARD.read_bytes())["targets"]["vllm"]["version"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"manifest.json"
+            for change in (dict(moe_backend="auto"), dict(mtp=2), dict(enable_expert_parallel=True),
+                           dict(pp=2), dict(pcp=2), dict(dcp=2), dict(aiter_experts=None),
+                           dict(aiter_experts=dict(spec, layers=True)),
+                           dict(aiter_experts=dict(spec, draft="TritonExperts")),
+                           dict(aiter_experts=dict(spec, target=""))):
+                path.write_text(json.dumps({"schema_version": 1, "models": [dict(case, **change)]}))
+                with self.subTest(change=change), self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+            path.write_text(json.dumps({"schema_version": 1, "models": [case]}))
+            for plugin in (None, "0.0.1", version):
+                def installed(name):
+                    if name == PLUGIN and plugin is None:
+                        raise suite.importlib.metadata.PackageNotFoundError(name)
+                    return plugin if name == PLUGIN else version
+
+                with self.subTest(plugin=plugin), \
+                        patch.object(suite.importlib.metadata, "version", side_effect=installed), \
+                        patch.object(suite, "run_case", return_value={"gates": {}, "verdict": "PASS"}) as launch:
+                    code = suite.main(["--manifest", str(path), "--out", tmp, "--devices", "0,1"])
+                    self.assertEqual(code, int(plugin != version))
+                    self.assertEqual(launch.call_count, int(plugin == version))
+
+    def test_aiter_experts_gate_requires_matching_evidence_in_each_arm(self):
+        spec = dict(target="CTTPAiterW4A8Method", layers=40, draft="HcuAiterInt8Experts")
+        gates = dict.fromkeys((*suite.GATES, "aiter-experts"), "PASS")
+        arm = dict(gates=gates, runtime=dict(moe_backend="aiter", aiter_experts=spec))
+        self.assertEqual(suite._paired_gates(arm, arm)["aiter-experts"], "PASS")
+        for other in (dict(arm, runtime={}), dict(arm, gates=dict.fromkeys(suite.GATES, "PASS")),
+                      dict(arm, runtime=dict(aiter_experts=dict(spec, layers=39)))):
+            self.assertEqual(suite._paired_gates(arm, other)["aiter-experts"], "FAIL")
+
     def test_mtp_attention_requires_target_and_draft_rows(self):
         case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
         prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
@@ -732,20 +858,55 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_pp_mtp_standalone_rust_worker_can_import_probe(self):
         observer = ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
-        root = str(Path(suite.__file__).resolve().parents[1])
-        for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
-            command = ["vllm", "serve", "checkpoint", *extension]
-            for original in ("", "vendor", os.pathsep.join([root, "vendor"])):
-                server = suite.OwnedServer(command, "unused", {"PYTHONPATH": original})
-                paths = server.env["PYTHONPATH"].split(os.pathsep)
+        with tempfile.TemporaryDirectory() as tmp:
+            vendor = Path(tmp) / "vendor"
+            vendor.mkdir()
+            (vendor / "hcu_adapter.py").write_text("installed = True")
+            inherited = os.pathsep.join(["", str(suite.ROOT / "tools" / ".."), str(vendor)])
+            for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
+                command = ["vllm", "serve", "checkpoint", *extension]
+                server = suite.OwnedServer(command, Path(tmp) / "log", {"PYTHONPATH": inherited})
+                with patch.object(suite.subprocess, "Popen") as launch:
+                    server.__enter__()
+                try:
+                    child = launch.call_args.kwargs["env"]
+                    paths = child["PYTHONPATH"].split(os.pathsep)
+                    if extension == observer:
+                        probe = Path(paths[0])
+                        self.assertEqual(paths[1:], [str(vendor)])
+                        subprocess.run(
+                            [sys.executable, "-BS", "-c",
+                             "from tools.vllm_graph_worker import GraphDispatchWorker; "
+                             "from hcu_adapter import installed; assert installed"],
+                            cwd=tmp, env=child, check=True,
+                        )
+                    else:
+                        self.assertEqual(paths, [str(vendor)])
+                finally:
+                    with patch.object(server, "_stop_service"):
+                        server.__exit__(None, None, None)
                 if extension == observer:
-                    self.assertEqual(paths[0], root)
-                    self.assertEqual(paths.count(root), 1)
-                    self.assertNotIn("", paths)
-                    if original:
-                        self.assertIn("vendor", paths)
-                else:
-                    self.assertEqual(server.env["PYTHONPATH"], original)
+                    self.assertFalse(probe.exists())
+
+    def test_placement_uses_the_same_import_paths_as_serve(self):
+        original = os.pathsep.join(["", str(suite.ROOT), "vendor-sdk"])
+        with patch.dict(os.environ, {"PYTHONPATH": original}), patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, '["gfx936"]')
+            self.assertEqual(suite._device_arches({"HIP_VISIBLE_DEVICES": "3"}), ["gfx936"])
+            self.assertEqual(run.call_args.args[0][:3], [sys.executable, "-P", "-c"])
+            self.assertEqual(run.call_args.kwargs["env"]["PYTHONPATH"], "vendor-sdk")
+            self.assertEqual(run.call_args.kwargs["env"]["HIP_VISIBLE_DEVICES"], "3")
+            self.assertEqual(os.environ["PYTHONPATH"], original)
+
+    def test_rust_observer_cleanup_on_spawn_failure(self):
+        cmd = ["vllm", "serve", "checkpoint", "--worker-extension-cls",
+               "tools.vllm_graph_worker.GraphDispatchWorker"]
+        with tempfile.TemporaryDirectory() as tmp:
+            server = suite.OwnedServer(cmd, Path(tmp) / "log", {"PYTHONPATH": ""})
+            with patch.object(suite.subprocess, "Popen", side_effect=OSError), self.assertRaises(OSError):
+                server.__enter__()
+            self.assertTrue(server.log.closed)
+            self.assertEqual(list(Path(tmp).iterdir()), [server.log_path])
 
     def test_pp_mtp_graph_observer_only_on_measured_rust_run(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))
@@ -997,7 +1158,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual("--trust-remote-code" in cmd, q4)
             if q4:
                 self.assertTrue(case["explicit_only"])
-            self.assertEqual("--enable-expert-parallel" in cmd, "27B" not in case["path"])
+            aiter = case["id"].endswith("-tp-aiter")
+            self.assertEqual("--enable-expert-parallel" in cmd, "27B" not in case["path"] and not aiter)
+            self.assertEqual("--moe-backend" in cmd, aiter)
+            if aiter:
+                self.assertTrue(case["explicit_only"])
+                self.assertEqual(cmd[cmd.index("--moe-backend") + 1], "aiter")
+                self.assertEqual(case["aiter_experts"]["layers"], 40 if q4 else 48)
             self.assertEqual(case["mtp"], 3)
             self.assertNotIn("--attention-backend", cmd)
 

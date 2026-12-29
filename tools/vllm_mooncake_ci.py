@@ -30,6 +30,12 @@ def free_ports(count):
 
 @contextmanager
 def service(log, command, env):
+    if tuple(command[:5]) == suite.MODULE_SERVE:
+        # The phase already removed inherited store settings. Keep them out
+        # and give each engine the same teardown checks as standalone serve.
+        with suite.OwnedServer(command, log, env, inherit_env=False) as server:
+            yield server.process
+        return
     with log.open("x") as output:
         proc = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT,
                                 start_new_session=True)
@@ -96,8 +102,9 @@ def phase(args, mode):
     env["NO_PROXY"] = HOST
     with ExitStack() as stack:
         def start(name, command, **extra):
-            return stack.enter_context(service(directory / f"{name}.log", command,
-                                               dict(env, **extra)))
+            child = dict(env, **extra)
+            suite.isolate_service_path(child)
+            return stack.enter_context(service(directory / f"{name}.log", command, child))
 
         if mode == "store":
             master = start("master", ["mooncake_master", f"--rpc_address={HOST}",
@@ -124,7 +131,9 @@ def phase(args, mode):
                 kv = dict(kv_connector="MooncakeConnector",
                           kv_role=("kv_producer", "kv_consumer")[idx],
                           kv_connector_extra_config=dict(device_name=args.device))
-            command = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", args.model,
+            # -P keeps python -m from prepending the checkout while preserving
+            # the controller's interpreter, working directory and relative paths.
+            command = [*suite.MODULE_SERVE, args.model,
                        "--host", HOST, "--port", str(port), "--max-model-len", "4096",
                        "--max-num-seqs", "8", "--kv-cache-memory-bytes", "2147483648",
                        "--kv-transfer-config", json.dumps(kv)]

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TP4 reduction contracts without importing torch, vLLM or a device runtime."""
+"""TP reduction contracts without importing torch, vLLM or a device runtime."""
 import contextlib
 import io
 import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,120 @@ def evidence(fixed=False):
 
 
 class TpReductionTests(unittest.TestCase):
+    def test_boundary_veto_requires_both_adapter_and_core_evidence(self):
+        state = SimpleNamespace(installed=True, selected=False)
+        probe._require_veto(state, True)
+        for field, value in (("installed", False), ("selected", True), ("selected", None)):
+            with patch.object(state, field, value), self.assertRaisesRegex(RuntimeError, "veto"):
+                probe._require_veto(state, True)
+        with self.assertRaisesRegex(RuntimeError, "veto"):
+            probe._require_veto(state, False)
+
+    def test_boundary_observes_real_fallback_and_refuses_a_second_backend(self):
+        aiter = SimpleNamespace(custom_all_reduce=lambda x: x)
+        pynccl = SimpleNamespace(all_reduce=lambda x: x)
+        tp = SimpleNamespace(device_communicator=SimpleNamespace(
+            aiter_ar_comm=aiter, pynccl_comm=pynccl,
+        ))
+        with probe._trace(tp, pynccl, "all_reduce", aiter=False, forbid_aiter=True) as (reduce, counts):
+            tp.all_reduce = lambda x: pynccl.all_reduce(x)
+            self.assertEqual(reduce(7), 7)
+            self.assertEqual(counts, {"calls": 1, "aiter_calls": 0})
+            tp.all_reduce = lambda x: x
+            with self.assertRaisesRegex(RuntimeError, "dispatch"):
+                reduce(7)
+            tp.all_reduce = lambda x: pynccl.all_reduce(aiter.custom_all_reduce(x))
+            with self.assertRaisesRegex(RuntimeError, "AITER"):
+                reduce(7)
+        self.assertEqual(aiter.custom_all_reduce(7), 7)
+        pynccl.all_reduce = lambda x: None
+        tp.all_reduce = lambda x: pynccl.all_reduce(x) or x
+        with probe._trace(tp, pynccl, "all_reduce", aiter=False, forbid_aiter=True) as (reduce, _):
+            with self.assertRaisesRegex(RuntimeError, "dispatch"):
+                reduce(7)
+
+    def test_boundary_checks_every_rank_size_route_and_result(self):
+        limit = 8 * 1024**2
+        for backend in ("aiter", "default", "veto"):
+            def row(size):
+                use_aiter = backend == "aiter" and size <= limit
+                return dict(bytes=size, aiter_calls=5 if use_aiter else 0,
+                            pynccl_calls=0 if use_aiter else 5, replays=3,
+                            elements=4 * (size // 2), unequal=0)
+
+            ranks = [dict(rank=i, rows=[row(limit + offset) for offset in (-16, 0, 16)])
+                     for i in range(2)]
+
+            def summary():
+                return probe.summarize_boundary(ranks, 2, 3, limit, backend)
+
+            self.assertTrue(summary()["passed"])
+            with patch.dict(ranks[1], rank=0), self.assertRaises(ValueError):
+                summary()
+            with patch.dict(ranks[1], rows=ranks[1]["rows"][:-1]), self.assertRaises(ValueError):
+                summary()
+            for change in (dict(bytes=limit), dict(pynccl_calls=0), dict(aiter_calls=1),
+                           dict(replays=2), dict(elements=1), dict(unequal=False)):
+                with self.subTest(backend=backend, change=change), patch.dict(ranks[1]["rows"][2], change):
+                    with self.assertRaises(ValueError):
+                        summary()
+            with patch.dict(ranks[0]["rows"][0], unequal=1):
+                self.assertFalse(summary()["passed"])
+            wrong = "default" if backend == "aiter" else "aiter"
+            with self.assertRaises(ValueError):
+                probe.summarize_boundary(ranks, 2, 3, limit, wrong)
+
+    def test_aiter_requires_selected_available_adapter_and_core_admission(self):
+        state = SimpleNamespace(installed=True, available=True, selected=True)
+        probe._require_aiter(state, False)
+        for field in ("installed", "available", "selected"):
+            for value in (False, None):
+                with self.subTest(field=field, value=value), patch.object(state, field, value):
+                    with self.assertRaisesRegex(RuntimeError, "AITER"):
+                        probe._require_aiter(state, False)
+        with self.assertRaisesRegex(RuntimeError, "Core"):
+            probe._require_aiter(state, True)
+
+    def test_aiter_traces_real_dispatch_and_blocks_fallback(self):
+        # Exercise the observer without importing any device libraries.
+        owner = SimpleNamespace(custom_all_reduce=lambda x: x)
+        pynccl = SimpleNamespace(all_reduce=lambda x: x)
+        comm = SimpleNamespace(aiter_ar_comm=owner, pynccl_comm=pynccl)
+        tp = SimpleNamespace(device_communicator=comm)
+        tp.all_reduce = lambda x: owner.custom_all_reduce(x)
+        with probe._trace(tp, owner, "custom_all_reduce", aiter=True) as (reduce, evidence):
+            self.assertEqual(reduce(3), 3)
+            self.assertEqual(evidence, {"calls": 1, "pynccl_calls": 0})
+            tp.all_reduce = lambda x: x
+            with self.assertRaisesRegex(RuntimeError, "dispatch"):
+                reduce(3)
+            tp.all_reduce = lambda x: pynccl.all_reduce(owner.custom_all_reduce(x))
+            with self.assertRaisesRegex(RuntimeError, "PyNCCL"):
+                reduce(3)
+            self.assertEqual(evidence["pynccl_calls"], 1)
+        self.assertEqual(pynccl.all_reduce(3), 3)
+
+    def test_aiter_requires_all_ranks_and_shape_invariance(self):
+        ranks = evidence()
+        for rank in ranks:
+            rank.update(backend="AITER_CUSTOM", pynccl_calls=0)
+        result = probe.summarize(ranks, 8, False, 2560, aiter=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["backend"], "AITER_CUSTOM")
+        with self.assertRaisesRegex(ValueError, "VLLM_BATCH_INVARIANT"):
+            probe.summarize(ranks, 8, True, 2560, aiter=True)
+        for change in (dict(backend="PYNCCL"), dict(calls=0), dict(pynccl_calls=1),
+                       dict(pynccl_calls=None), dict(replays={"5": 9, "8": 17})):
+            with self.subTest(change=change), patch.dict(ranks[-1], change):
+                with self.assertRaises(ValueError):
+                    probe.summarize(ranks, 8, False, 2560, aiter=True)
+        ranks[0]["checks"]["eager_5_vs_8"].update(unequal=1, max_abs=0.0625)
+        result = probe.summarize(ranks, 8, False, 2560, aiter=True)
+        self.assertTrue(result["numerics_ok"])
+        self.assertFalse(result["shape_invariant"])
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["ranks"][0]["checks"]["eager_5_vs_8"]["max_abs"], 0.0625)
+
     def test_signed_sum_error_budget(self):
         # 1 + 2^-8 rounds to 1 in BF16. Adding -1 first can preserve 2^-8.
         epsilon = 2 ** -8
@@ -108,6 +223,12 @@ class TpReductionTests(unittest.TestCase):
         with patch.dict(os.environ, {"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "2"}):
             for args in (["--hidden-size", "0"], ["--hidden-size", "64", "--rounds", "1"],
                          ["--hidden-size", "64"]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    probe.main(args)
+                self.assertEqual(err.exception.code, 2)
+        with patch.dict(os.environ, {"WORLD_SIZE": "2", "LOCAL_WORLD_SIZE": "2"}):
+            for args in (["--check-boundary", "0"], ["--check-boundary", "--hidden-size", "4"],
+                         ["--backend", "veto", "--hidden-size", "4"], []):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
                     probe.main(args)
                 self.assertEqual(err.exception.code, 2)

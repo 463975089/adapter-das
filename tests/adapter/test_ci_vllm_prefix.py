@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+import io
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import vllm_model_suite as suite
+from tools import vllm_parallel_profile as profile
 from tools import vllm_prefix_probe as probe
 
 
@@ -243,3 +245,304 @@ class PrefixProbeTests(unittest.TestCase):
             self.assertEqual(other["prefix_cache"]["verdict"], "PASS")
             self.assertEqual(suite._paired_gates(arm(), other)["prefix-cache"], "FAIL")
         self.assertEqual(suite._paired_gates(arm(), arm(hits=(0, 32, 0)))["prefix-cache"], "PASS")
+
+
+class LongSuffixTests(unittest.TestCase):
+    @staticmethod
+    def startup(*, attention="TRITON_MLA", **overrides):
+        opts = dict(model="test", served_model_name=["r1"], tensor_parallel_size=2, enable_expert_parallel=True,
+                    decode_context_parallel_size=2, cudagraph_metrics=True, moe_backend="aiter",
+                    speculative_config=dict(method="mtp", num_speculative_tokens=3))
+        opts.update(overrides)
+        return (f"[startup.py:96] non-default args: {opts!r}\n"
+                "(MainProcess pid=11) INFO 12-27 12:00:00 [frontend_selection.py:266] "
+                "Frontend selection: frontend=python mode=forced\n"
+                "(EngineCore pid=12) INFO 12-27 12:00:01 [core.py:163] Initializing a V1 LLM engine "
+                "(v0.36.0+dtk) with config: model='test', speculative_config=SpeculativeConfig(method='mtp', "
+                "model='test', num_spec_tokens=3), dtype=torch.bfloat16, max_seq_len=16384, tensor_parallel_size=2, "
+                "pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=2, "
+                "dcp_comm_backend=ag_rs, kv_cache_dtype=auto, "
+                "enforce_eager=False, served_model_name=r1, enable_prefix_caching=True, enable_chunked_prefill=True, "
+                "compilation_config={'prefill_cudagraph_capture_token_sizes': [8, 216, 224, 352]}, "
+                "kernel_config=KernelConfig(moe_backend='aiter')\n"
+                "(Worker pid=13) INFO 12-27 12:00:01 [parallel_state.py:2511] rank 0 in world size 2 is assigned "
+                "as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n"
+                f"(Worker_TP0_DCP0_EP0 pid=13) INFO attention | 61 | {attention} | "
+                "model.layers.[0-60].self_attn.mla_attn\n"
+                f"(Worker_TP0_DCP0_EP0 pid=13) INFO attention | 1 | {attention} | "
+                "model.layers.[61].mtp_block.self_attn.mla_attn\n"
+                "(Worker_TP1_DCP1_EP1 pid=14) INFO model loaded\n"
+                "Graph capturing finished in 2 secs\nINFO:     Started server process [11]\n")
+
+    def replay(self, fault="", *, tp=2, backend=None, full=2, steps=2, accepted=None, startup=None,
+               extra_drafts=None):
+        log = Mock()
+        raw = self.startup(**(startup or {})).replace("DCP1_EP1", "DCP0_EP1" if fault == "worker" else "DCP1_EP1")
+        log.read_bytes.side_effect = lambda: raw.encode()
+        n = hits = queries = snapshots = 0
+        salts = []
+
+        def request(url, data=None):
+            nonlocal snapshots
+            if url.endswith("/tokenize"):
+                return json.dumps({"tokens": list(data["prompt"].encode())})
+            self.assertTrue(url.endswith("/metrics"))
+            snapshots += 1
+            # A foreign final scrape can preserve all prefix and request totals.
+            drafts = steps * n + int(fault == "final" and snapshots == 10)
+            if extra_drafts and n >= extra_drafts[0]:
+                drafts += extra_drafts[1]
+            positions = [drafts] * 3 if accepted is None else [count * n for count in accepted]
+            if fault == "positions" and n == 3:
+                # A bad cold replay followed by a compensating one. Totals are unchanged.
+                positions[0] -= 1
+                positions[2] += 1
+            counters = dict(prefix_cache_hits_total=hits, prefix_cache_queries_total=queries,
+                            request_generation_tokens_count=n, request_generation_tokens_sum=8 * n,
+                            request_prefill_kv_computed_tokens_count=n,
+                            request_prefill_kv_computed_tokens_sum=queries - hits + (fault == "computed" and n > 1),
+                            external_prefix_cache_hits_total=0, num_preemptions_total=0,
+                            num_requests_running=0, num_requests_waiting=0,
+                            spec_decode_num_drafts_total=drafts, spec_decode_num_draft_tokens_total=3 * drafts,
+                            spec_decode_num_accepted_tokens_total=sum(positions),
+                            spec_decode_num_verified_tokens_total=3 * drafts)
+            tags = 'engine="0",model_name="r1"'
+            lines = ['vllm:cache_config_info{block_size="64",engine="0",enable_prefix_caching="True"} 1',
+                     f'vllm:prompt_tokens_cached_by_source_total{{{tags},source="device"}} {hits}']
+            lines += [f"vllm:{key}{{{tags}}} {value}" for key, value in counters.items()]
+            lines += [f'vllm:spec_decode_num_{kind}_tokens_per_pos_total{{{tags},position="{pos}"}} {value}'
+                      for kind, counts in (("accepted", positions), ("verified", [drafts] * 3))
+                      for pos, value in enumerate(counts)]
+            return "\n".join(lines)
+
+        def generate(req, timeout):
+            nonlocal n, hits, queries, raw
+            body = json.loads(req.data)
+            self.assertIs(body["add_special_tokens"], False)
+            salts.append(body["cache_salt"])
+            prompt = body["prompt"]
+            hits += [0, 512, 0, 640, 0, 512, 0, 768][n]
+            queries += len(prompt)
+            raw += 'INFO:     127.0.0.1:50101 - "POST /v1/completions HTTP/1.1" 200 OK\n'
+            if n in (1, 5):
+                rows = ["- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
+                        "| 209 | 216 | 7 | PIECEWISE | 1 |" if n == 1 else "| 343 | 352 | 9 | PIECEWISE | 1 |",
+                        f"| 4 | 4 | 0 | FULL | {full} |"]
+                if n == 1 and fault == "none":
+                    rows[2:] = ["| 209 | 209 | 0 | NONE | 1 |", "| 1 | 1 | 0 | PIECEWISE | 1 |", rows[-1]]
+                if n == 1 and fault == "padding":
+                    rows[2] = "| 209 | 224 | 15 | PIECEWISE | 1 |"
+                if n == 5 and fault == "decode":
+                    rows[-1] = "| 1 | 1 | 0 | FULL | 2 |"
+                pid = 15 if fault == "pid" else 11
+                raw += "".join(f"(APIServer pid={pid}) INFO 12-27 12:00:10 [cuda_graph.py:122] {r}\n" for r in rows)
+            n += 1
+            reply = dict(model="r1", usage=dict(prompt_tokens=len(prompt)),
+                         choices=[dict(token_ids=[1] * 8, prompt_token_ids=prompt, finish_reason="length")])
+            return io.BytesIO(json.dumps(reply).encode())
+
+        with patch.object(probe, "request", request), patch.object(probe.urllib.request, "urlopen", generate), \
+                patch.object(suite.time, "sleep"):
+            result = probe.run("r1", 8000, dcp_long_suffix=log, tp=tp, expected_moe_backend=backend)
+        self.assertEqual(len(set(salts)), 4)
+        self.assertNotIn(salts[0], json.dumps(result))
+        return result, raw.encode()
+
+    def test_long_suffix_binds_both_warm_graph_windows(self):
+        result, raw = self.replay(backend="aiter")
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["traffic"]["requests"], 8)
+        for row, replay in zip(result["rounds"], (640, 768), strict=True):
+            self.assertEqual(row["prefix"]["hits"], [0, 512, 0, replay])
+            for index, req in enumerate(row["requests"]):
+                self.assertEqual(req["mtp"]["accepted_by_position"], [2, 2, 2])
+                self.assertEqual("graph_window" in req, index == 1)
+            window = row["requests"][1]["graph_window"]
+            self.assertEqual(suite.recheck_probe_window(raw, window), window)
+        for fault in ("none", "padding", "decode", "computed"):
+            with self.subTest(fault=fault):
+                self.assertEqual(self.replay(fault)[0]["verdict"], "FAIL")
+
+    def test_long_suffix_dense_mla_matches_target_and_draft(self):
+        for attention in ("FLASHMLA", "TRITON_MLA"):
+            with self.subTest(attention=attention):
+                result, _ = self.replay(startup=dict(attention=attention, attention_backend=attention))
+                self.assertEqual(result["verdict"], "PASS")
+                self.assertEqual(result["launch"]["attention"], attention)
+        raw = self.startup(attention="FLASHMLA", attention_backend="FLASHMLA")
+        auto = self.startup(attention="FLASHMLA")
+        self.assertEqual(probe._dcp_launch(auto, "r1", 8000, 2, "aiter")["attention"], "FLASHMLA")
+        for wrong in (
+            auto.replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+            self.startup(kv_cache_dtype="fp8_e5m2"),
+            raw.replace("kv_cache_dtype=auto", "kv_cache_dtype=fp8_e4m3"),
+            raw.replace("61 | FLASHMLA", "61 | TRITON_MLA"),
+            raw.replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+            raw.replace("FLASHMLA", "FLASHMLA_SPARSE"),
+            raw.replace("FLASHMLA", "FLASH_MLA"),
+            raw.replace("61 | FLASHMLA", "61 | FLASHMLA [kv_cache=fp8_e5m2]"),
+            raw.replace("model.layers.[0-60]", "model.layers.[0-60].mtp_block"),
+            raw.replace("mtp_block.", ""),
+            raw.replace("pid=13) INFO attention | 1", "pid=14) INFO attention | 1"),
+            raw.replace("'attention_backend': 'FLASHMLA'", "'attention_backend': 'TRITON_MLA'"),
+        ):
+            with self.subTest(raw=wrong), self.assertRaises(ValueError):
+                probe._dcp_launch(wrong, "r1", 8000, 2, "aiter")
+
+    def test_long_suffix_normalizes_only_the_cli_attention_backend(self):
+        for actual in ("FLASHMLA", "TRITON_MLA"):
+            for requested in ("auto", "AuTo", actual.lower(), actual.title()):
+                with self.subTest(requested=requested, actual=actual):
+                    log = self.startup(attention=actual, attention_backend=requested)
+                    launch = probe._dcp_launch(log, "r1", 8000, 2, "aiter")
+                    self.assertEqual(launch["attention"], actual)
+
+        auto = self.startup(attention="FLASHMLA", attention_backend="auto")
+        for wrong in (
+            self.startup(attention="FLASHMLA", attention_backend="flash_mla"),
+            self.startup(attention="FLASHMLA", attention_backend="triton_mla"),
+            self.startup(attention="flashmla", attention_backend="flashmla"),
+            self.startup(attention="FLASHMLA_SPARSE", attention_backend="auto"),
+            auto.replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+        ):
+            with self.subTest(log=wrong), self.assertRaises(ValueError):
+                probe._dcp_launch(wrong, "r1", 8000, 2, "aiter")
+
+    def test_long_suffix_checks_mtp_and_nested_attention_overrides(self):
+        def launch(draft=None, **options):
+            spec = dict(method="mtp", num_speculative_tokens=3)
+            spec.update(draft or {})
+            log = self.startup(attention="FLASHMLA", speculative_config=spec, **options)
+            return probe._dcp_launch(log, "r1", 8000, 2, "aiter")["attention"]
+
+        for backend, kv in ((None, None), ("AuTo", "auto"), ("flashmla", "bfloat16")):
+            with self.subTest(backend=backend, kv=kv):
+                draft = {"attention-backend": backend, "kv-cache-dtype": kv}
+                self.assertEqual(launch(draft, attention_config={"backend": "FlashMLA"}), "FLASHMLA")
+        # Core applies the group-specific setting after target and draft overrides.
+        self.assertEqual(launch({"attention_backend": "TRITON_MLA"}, attention_config={
+            "backend": "TRITON_MLA", "backend_per_kind": {"mla_attention": "flashmla"},
+        }), "FLASHMLA")
+
+        for wrong in (
+            dict(draft={"attention_backend": "triton_mla"}),
+            dict(draft={"attention-backend": "TRITON_MLA"}),
+            dict(draft={"kv_cache_dtype": "fp8_e5m2"}),
+            dict(draft={"kv-cache-dtype": "fp8_ds_mla"}),
+            dict(attention_config={"backend": "TRITON_MLA"}),
+            dict(attention_backend="auto", attention_config={"backend": "FLASHMLA"}),
+            dict(attention_config={"backend_per_kind": {"mla_attention": "TRITON_MLA"}}),
+            dict(attention_config={"backend_per_kind": {"mla_attention": "auto"}}),
+            dict(attention_config={"backend_per_kind": []}),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                launch(**wrong)
+
+    def test_core_attention_config_repr(self):
+        flash = "<AttentionBackendEnum.FLASHMLA: 'vllm.v1.attention.backends.mla.flashmla.FlashMLABackend'>"
+        triton = "<AttentionBackendEnum.TRITON_MLA: 'vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend'>"
+        # Full repr emitted by vLLM 0.36.0, including ordinary literal defaults.
+        config = (
+            f"AttentionConfig(backend={flash}, minimax_m3_msa_decode_backend='cutlass', backend_per_kind={{}}, "
+            "flash_attn_version=None, flash_attn_max_num_splits_for_cuda_graph=32, tokenspeed_mla_min_split_kv=1, "
+            "tq_max_kv_splits_for_cuda_graph=32, use_trtllm_attention=None, disable_flashinfer_q_quantization=False, "
+            "mla_prefill_backend=None, use_prefill_query_quantization=False, flashinfer_paged_backend='trtllm-gen', "
+            "trtllm_ragged_backend='trtllm-gen', indexer_kv_dtype='auto', indexer_decode_cp=False, "
+            "indexer_sparse_logits=None, indexer_logits_dtype='auto', sparse_mla_shard_q=True, "
+            "sparse_mla_shard_q_mode='default', sparse_mla_shard_q_min_tokens=1024, minimax_m3_indexer_cp=False, "
+            "hisparse_config=None, use_non_causal=False, sparse_mla_force_mqa=False, "
+            "sparse_mla_prefill_workspace_factor=None, flex_attn_block_m=None, flex_attn_block_n=None, "
+            "flex_attn_q_block_size=None, flex_attn_kv_block_size=None)"
+        )
+
+        def startup(value, **kwargs):
+            return self.startup(attention="FLASHMLA", attention_config=None, **kwargs).replace(
+                "'attention_config': None", "'attention_config': " + value)
+
+        for value in (
+            config,
+            config.replace(flash, "None").replace("{}", f"{{'mla_attention': {flash}}}"),
+            f"AttentionConfig(backend={triton}, backend_per_kind={{'mla_attention': {flash}}})",
+        ):
+            with self.subTest(value=value):
+                log = startup(value)
+                self.assertEqual(probe._dcp_launch(log, "r1", 8000, 2, "aiter")["attention"], "FLASHMLA")
+                self.assertEqual(profile._startup(log, fields={"model"}), {"model": "test"})
+        log = startup(config, note="示例 " + flash)
+        self.assertEqual(profile._startup(log)["note"], "示例 " + flash)
+        self.assertEqual(profile._startup(log)["attention_config"]["backend"], "FLASHMLA")
+        log = self.startup(attention_config=None).replace(
+            "'attention_config': None", "'attention_config': " + config.replace(
+                flash, "None").replace("{}", f"{{'mla_attention': {triton}}}"))
+        self.assertEqual(probe._dcp_launch(log, "r1", 8000, 2, "aiter")["attention"], "TRITON_MLA")
+        for log in (
+            startup(f"AttentionConfig(backend={triton})"),
+            startup(f"AttentionConfig(backend_per_kind={{'mla_attention': {triton}}})"),
+            startup(f"AttentionConfig(backend={flash})", attention_backend="FLASHMLA"),
+            startup(f"AttentionConfig(backend={flash})").replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+        ):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                probe._dcp_launch(log, "r1", 8000, 2, "aiter")
+
+        for value in (
+            f"AttentionConfig({flash})", "AttentionConfig(**{})", "OtherConfig(backend=None)",
+            "AttentionConfig(unknown=True)", "AttentionConfig(backend=lookup())",
+            "AttentionConfig(backend=None, sparse_mla_shard_q=lookup())",
+            f"AttentionConfig(backend={triton}, backend={flash})",
+            f"AttentionConfig(backend_per_kind={{'mla_attention': {triton}, 'mla_attention': {flash}}})",
+            f"AttentionConfig(backend={flash.replace('FLASHMLA', 'UNKNOWN')})",
+            f"AttentionConfig(backend={flash.replace('FlashMLABackend', 'FakeBackend')})",
+            f"AttentionConfig(backend={flash}), 'unrelated': {triton}",
+            f"AttentionConfig(backend={flash}), 'unrelated': AttentionConfig(backend=None)",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                profile._startup(startup(value))
+
+    def test_long_suffix_decode_budget(self):
+        # The prefill yields one token. The last verification can be trimmed,
+        # and a pending async dispatch need not yield a completed draft.
+        for opts in (dict(full=3), dict(full=4, startup={"async_scheduling_depth": 3}),
+                     dict(full=4, steps=3, accepted=[3, 1, 1]), dict(full=4, steps=3, accepted=[3, 2, 0]),
+                     dict(full=7, steps=7, accepted=[1, 1, 1]),
+                     dict(full=2, steps=2, accepted=[2, 2, 1], startup={"async_scheduling": False})):
+            with self.subTest(opts=opts):
+                self.assertEqual(self.replay(**opts)[0]["verdict"], "PASS")
+        for opts in (dict(full=900), dict(full=99, steps=99), dict(full=1, steps=1),
+                     dict(full=4), dict(full=3, startup={"async_scheduling": False}),
+                     dict(full=8, steps=7, accepted=[1, 0, 0]),
+                     dict(full=3, steps=3), dict(full=6, steps=6, accepted=[3, 0, 0])):
+            with self.subTest(opts=opts):
+                self.assertEqual(self.replay(**opts)[0]["verdict"], "FAIL")
+
+    def test_long_suffix_checks_mtp_outside_both_graph_windows(self):
+        # Each round has a primer, warm append, new salt and original-salt replay.
+        for request, extra in [(1, 97), *((n, 1) for n in (1, 3, 4, 5, 7, 8))]:
+            with self.subTest(request=request, extra=extra):
+                result, _ = self.replay(extra_drafts=(request, extra))
+                self.assertEqual(result["traffic"]["output_tokens"], 64)
+                self.assertEqual(result["mtp"]["accepted_tokens"], 48 + 3 * extra)
+                self.assertEqual(result["verdict"], "FAIL")
+                rows = [r for row in result["rounds"] for r in row["requests"]]
+                self.assertEqual([i for i, r in enumerate(rows, 1) if r["verdict"] == "FAIL"], [request])
+        with self.assertRaisesRegex(ValueError, "inconsistent draft counters"):
+            self.replay("positions")
+
+    def test_long_suffix_attention_requires_the_dcp_worker_identity(self):
+        worker = "Worker_TP0_DCP0_EP0 pid=13"
+        raw = self.startup() + f"({worker}) INFO model loaded\n"
+        second = raw.replace(f"({worker}) INFO attention", "(Worker_TP1_DCP1_EP1 pid=14) INFO attention")
+        self.assertEqual(probe._dcp_launch(second, "r1", 8000, 2, "aiter")["attention"], "TRITON_MLA")
+        for foreign in ("Worker pid=19", "Worker pid=13", "EngineCore pid=12"):
+            with self.subTest(foreign=foreign), self.assertRaises(ValueError):
+                probe._dcp_launch(raw.replace(f"({worker}) INFO attention", f"({foreign}) INFO attention"),
+                                  "r1", 8000, 2, "aiter")
+
+    def test_long_suffix_rejects_unrelated_evidence_and_mixed_modes(self):
+        for opts in (dict(fault="pid"), dict(fault="worker"), dict(fault="final"), dict(tp=8), dict(backend="triton"),
+                     dict(startup={"async_scheduling_depth": 1})):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                self.replay(**opts)
+        for opts in (dict(tp=2), dict(expected_moe_backend="aiter"), dict(dcp_long_suffix=Mock(), rank=1),
+                     dict(dcp_long_suffix=Mock(), sweep_match_unit=64)):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                probe.run("r1", 8000, **opts)

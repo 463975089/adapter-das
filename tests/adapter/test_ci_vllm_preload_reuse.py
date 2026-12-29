@@ -57,10 +57,24 @@ def test_refuse_unreserved_or_ambiguous_devices(devices, outer, monkeypatch):
         probe.environment(devices)
 
 
+@pytest.mark.parametrize("external", ["", os.pathsep.join(["vendor-sdk", "other-sdk"])])
+def test_preload_pythonpath_excludes_checkout(monkeypatch, external):
+    root = Path(probe.__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+    for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+                "GPU_DEVICE_ORDINAL", "HCU_GPU_IDS"):
+        monkeypatch.delenv(key, raising=False)
+    original = os.pathsep.join([str(root), external, ".", ""])
+    monkeypatch.setenv("PYTHONPATH", original)
+    assert probe.environment("2,3").get("PYTHONPATH") == (external or None)
+    assert os.environ["PYTHONPATH"] == original
+
+
 @pytest.mark.parametrize("fault", [
     None, "client-timeout", "daemon-exit", "wrong-rank", "socket-replaced", "no-ready",
     "wrong-answer", "unstable", "wrong-alias", "truncated", "reuse-pid", "wrong-count",
-    "disk", "socket-left", "unclean-exit",
+    "disk", "socket-left", "unclean-exit", "stop-timeout", "worker-kill", "nanobind",
+    "sigterm-exit",
 ])
 def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     model = tmp_path / "model"
@@ -75,6 +89,7 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     monkeypatch.setenv("HCU_GPU_IDS", "0,1,2,3")
     monkeypatch.setenv("VLLM_PLUGINS", "other")
     monkeypatch.setenv("HCU_ADAPTER_HOST", "none")
+    monkeypatch.setenv("HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS", "other")
     monkeypatch.setattr(probe.suite, "serve_entrypoint", lambda: "vllm")
     monkeypatch.setattr(probe.suite, "check_placement", lambda *a, **kw: False)
     monkeypatch.setattr(probe, "placement", lambda *_: (["gfx936"] * 2, list(map(str, paths))))
@@ -90,8 +105,11 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     def launch(command, *, env, stdout, stderr, start_new_session):
         assert env["HIP_VISIBLE_DEVICES"] == env["CUDA_VISIBLE_DEVICES"] == "2,3"
         assert "HCU_ADAPTER_HOST" not in env and "VLLM_PLUGINS" not in env
-        assert start_new_session and command[command.index("-tp") + 1] == "2"
+        assert "HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS" not in env
+        assert command[command.index("-tp") + 1] == "2"
         index = len(commands)
+        if not index or os.name == "posix":
+            assert start_new_session
         commands.append(command)
         proc = SimpleNamespace(pid=100 + index, returncode=None)
         proc.poll = lambda: proc.returncode
@@ -117,11 +135,26 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
             print("\x1b[1m" + mapped(1, pid + 1) + "\x1b[0m" + mapped(0, pid, count), file=stdout)
             if fault == "disk":
                 print("falling back to disk loading", file=stdout)
+            if index == 2 and fault == "worker-kill":
+                print("[shutdown] Executor: workers still running after 90 seconds", file=stdout)
+            if index == 2 and fault == "nanobind":
+                print("nanobind: leaked 1 instance!", file=stdout)
+
+            def wait(timeout):
+                assert proc.terminated
+                if index == 2 and fault == "stop-timeout":
+                    raise probe.subprocess.TimeoutExpired(command, timeout)
+                assert live.pop() is proc
+                proc.returncode = -probe.signal.SIGTERM if index == 2 and fault == "sigterm-exit" else 0
+                return proc.returncode
+
+            proc.terminate = lambda: setattr(proc, "terminated", True)
+            proc.wait = wait
         stdout.flush()
         live.append(proc)
         return proc
 
-    def shutdown(proc, grace):
+    def shutdown(proc, grace=None):
         assert live.pop() is proc
         proc.returncode = 1 if fault == "unclean-exit" else 0
         if proc.pid == 100 and fault != "socket-left":
@@ -145,8 +178,14 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
                 "choices": [{"finish_reason": "length" if fault == "truncated" else "stop",
                              "message": {"content": text}}]}
 
+    def check_group(pid, sig):
+        assert pid in (101, 102) and sig == 0
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", check_group, raising=False)
     monkeypatch.setattr(probe.subprocess, "Popen", launch)
     monkeypatch.setattr(probe, "terminate_owned_group", shutdown)
+    monkeypatch.setattr(probe.suite, "terminate_owned_group", shutdown)
     monkeypatch.setattr(probe.suite, "wait_ready", ready)
     monkeypatch.setattr(probe.suite, "chat", chat)
     rc = probe.main(["--devices", "2,3", "--model", str(model), "--out", str(out)])
@@ -155,8 +194,18 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     assert rc == int(fault is not None)
     if fault:
         assert result["verdict"] == "FAIL" and result["error"]
+        if fault in ("stop-timeout", "worker-kill", "nanobind", "sigterm-exit"):
+            client = result["clients"][1]
+            assert client["exit_code"] == (-probe.signal.SIGTERM if fault == "sigterm-exit" else 0)
+            assert client["shutdown"]["escalation"] == {
+                "stop-timeout": "controller_timeout", "worker-kill": "worker",
+            }.get(fault)
+            assert bool(client["shutdown"].get("nanobind_leak")) == (fault == "nanobind")
     else:
         assert len(commands) == 3 and result["verdict"] == "PASS"
         assert [c["answer"] for c in result["clients"]] == ["4", "4"]
         assert events.count(8010) >= 5 and events.count(8011) == events.count(8012) == 1
         assert all(set(c["ranks"]) == {"0", "1"} for c in result["clients"])
+        for index, client in enumerate(result["clients"], 1):
+            assert client["pid"] == 100 + index and client["command"] == commands[index]
+            assert client["shutdown"]["returncode"] == client["exit_code"] == 0
