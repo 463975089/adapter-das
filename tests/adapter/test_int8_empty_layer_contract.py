@@ -227,6 +227,9 @@ def test_empty_binding_is_local_and_preserves_batched_nonempty():
 def test_class_forward_wrapper_survives_int8_binding(
     monkeypatch, kind, owner, wrap_first, copy_metadata, startup_bridge,
 ):
+    # The test process itself may have installed the generic startup bridge.
+    if getattr(linear.apply_flattened, "_hcu_empty_linear", False):
+        monkeypatch.setattr(linear, "apply_flattened", linear.apply_flattened.__wrapped__)
     if startup_bridge:
         # Mirror 0.36 startup. Its existing empty-batch bridge handles wrapped
         # methods without binding a second copy of Core forward per instance.
@@ -251,27 +254,66 @@ def test_class_forward_wrapper_survives_int8_binding(
         obj, weight, scales = build(kind)
         if startup_bridge:
             assert "forward" not in vars(obj)
-        if wrap_first:
-            assert obj.forward.__func__ is instrumented
-        else:
+        if not wrap_first:
             patch.setattr(owner, "forward", instrumented)
+        assert owner.forward is instrumented
+        if startup_bridge:
+            assert obj.forward.__func__ is instrumented
         x = torch.ones((2, 3, K), dtype=torch.bfloat16)
         before = len(CALLS)
         out, _ = obj(x)
         assert calls == [obj]
         assert CALLS[before:] == ["quant", "gemm"]
         assert torch.equal(out, ((x.float() @ weight.float().t()) * scales.t()).to(x.dtype))
-        if startup_bridge:
-            out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
-            assert out.shape == (2, 0, N)
-            assert calls == [obj, obj]
-            assert CALLS[before:] == ["quant", "gemm"]
-
-    if startup_bridge or not wrap_first:
-        out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
+        key = "x" if kind == "replicated" else "input_"
+        out, _ = obj(**{key: torch.empty((2, 0, K), dtype=torch.bfloat16)})
         assert out.shape == (2, 0, N)
-        assert calls == ([obj, obj] if startup_bridge else [obj])
+        assert calls == [obj, obj]
         assert CALLS[before:] == ["quant", "gemm"]
+
+    out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
+    assert out.shape == (2, 0, N)
+    assert calls == [obj, obj]
+    assert CALLS[before:] == ["quant", "gemm"]
+
+
+def test_wrapped_column_renamed_keyword_without_startup_bridge(monkeypatch):
+    if getattr(linear.apply_flattened, "_hcu_empty_linear", False):
+        monkeypatch.setattr(linear, "apply_flattened", linear.apply_flattened.__wrapped__)
+    original = linear.ColumnParallelLinear.forward
+
+    def wrapped(self, x):
+        return original(self, x)
+
+    monkeypatch.setattr(linear.ColumnParallelLinear, "forward", wrapped)
+    obj, _, _ = build("column")
+    out, _ = obj(x=torch.empty((2, 0, K), dtype=torch.bfloat16))
+    assert out.shape == (2, 0, N)
+
+
+@pytest.mark.parametrize("return_bias", [False, True])
+def test_wrapped_replicated_empty_without_startup_bridge(monkeypatch, return_bias):
+    if getattr(linear.apply_flattened, "_hcu_empty_linear", False):
+        monkeypatch.setattr(linear, "apply_flattened", linear.apply_flattened.__wrapped__)
+    original = linear.ReplicatedLinear.forward
+    calls = []
+
+    def wrapped(self, x):
+        calls.append(self)
+        return original(self, x)
+
+    monkeypatch.setattr(linear.ReplicatedLinear, "forward", wrapped)
+    obj, _, _ = build("replicated", k=4, n=16, bias=True, skip_bias_add=True, return_bias=return_bias)
+    before = len(CALLS)
+    result = obj(torch.empty((2, 0, 4), dtype=torch.bfloat16))
+    if return_bias:
+        result, bias = result
+        assert bias is obj.bias
+    assert result.shape == (2, 0, 16)
+    assert calls == [obj] and len(CALLS) == before
+    with pytest.raises(ValueError, match="positive K"):
+        obj(torch.empty((2, 0, 0), dtype=torch.bfloat16))
+    assert calls == [obj, obj] and len(CALLS) == before
 
 
 @pytest.mark.parametrize('static', [False, True])

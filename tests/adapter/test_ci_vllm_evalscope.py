@@ -1363,7 +1363,7 @@ def test_mtp_scrapes_with_equal_totals_still_check_source_and_distribution(tmp_p
 
 
 @pytest.mark.parametrize("fault", [
-    None, "unmarked", "swapped", "other_graph", "other_api", "no_posts",
+    None, "unmarked", "swapped", "other_graph", "other_api", "no_posts", "unknown_worker",
 ])
 def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkeypatch, fault):
     from tools import vllm_evalscope as suite
@@ -1374,14 +1374,17 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
     for phase, path in enumerate((before, after)):
         path.write_text(samples.scrape(drafts=4 * phase, accepted=3 * phase)
                         + _finished(samples.model, 0, 32 * phase))
-    start, access, rows = _frontend_logs("python")
+    frontend = "rust" if fault == "unknown_worker" else "python"
+    start, access, rows = _frontend_logs(frontend)
     if fault == "other_graph":
         rows = rows.replace("APIServer pid=42", "APIServer pid=93")
+    if fault == "unknown_worker":
+        rows = rows.replace("pid=63", "pid=98")
     delta = access * (0 if fault == "no_posts" else 32) + rows
     if fault == "unmarked":
         end = start + delta
     else:
-        start, end = _marked_window(start, delta, before, after)
+        start, end = _marked_window(start, delta, before, after, frontend=frontend)
     if fault == "other_api":
         start, end = (text.replace("INFO:     127.", "(APIServer pid=99) INFO:     127.")
                       for text in (start, end))
@@ -1816,6 +1819,54 @@ def test_frontend_binding_checks_all_output_workers():
             stats = graph_evidence(before + graph, previous_log=before)
             with pytest.raises(ValueError, match="ambiguous graph worker"):
                 _check_frontend("rust", before, delta, window, stats)
+
+
+@pytest.mark.parametrize("counts,dispatch,strict,valid", [
+    ((32,), (0, 7), False, False),  # Another startup worker supplies PIECEWISE.
+    ((32,), (7, 7), False, False),  # Original PID, both rows relabelled.
+    ((16, 16), (0, 1), True, True),
+    ((16, 16), (0, 0), True, False),
+    ((16, 16), (0, 0), False, True),
+    ((16, 0, 16), (0, 2), False, True),
+    ((16, 0, 16), (0, 1), False, False),  # Engine 1 exists but handled no requests.
+    (None, (0, 1), True, True),  # Mooncake, one P engine and two active D engines.
+    (None, (0, 7), True, False),
+])
+def test_rust_dispatch_matches_active_decode_engines(tmp_path, monkeypatch, counts, dispatch, strict, valid):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    samples = SpeculativeWindowTests()
+    if counts is None:
+        _layerwise_case(tmp_path)
+        options = ["--mooncake-metrics", "p0", "p1", "d0", "d1", "--prefill-logs", "p.start", "p.end",
+                   "--expected-decode-engines", "2"]
+    else:
+        make_run(tmp_path, model=samples.model, complete=True)
+        for step in (0, 1):
+            Path(f"d{step}").write_text("".join(
+                samples.scrape(i, step * 4 if count else 0, step * 3 if count else 0)
+                + _finished(samples.model, i, step * count) for i, count in enumerate(counts)))
+        options = ["--speculative-metrics", "d0", "d1", "--expected-decode-engines", str(len(counts))]
+    if strict:
+        options.append("--require-active-decode-engines")
+    start, access, graph = _frontend_logs("rust")
+    full, piecewise = graph.splitlines(keepends=True)
+    if dispatch[0] != dispatch[1]:
+        start += "(Worker_TP0_EP0 pid=98) INFO 12-28 01:31:50 [model_runner.py:472] Model loading took 5s\n"
+        piecewise = piecewise.replace("pid=63", "pid=98")
+    rows = full.replace("dp=0", f"dp={dispatch[0]}") + piecewise.replace("dp=0", f"dp={dispatch[1]}")
+    start, end = _marked_window(start, access * 32 + rows, "d0", "d1", frontend="rust")
+    Path("d.start").write_text(start)
+    Path("d.end").write_text(end)
+    args = suite.parse_args([".", "--model", samples.model, "--draft-width", "3", *options,
+                             "--graph-logs", "d.start", "d.end", "--expected-graph-mode", "FULL_AND_PIECEWISE"])
+    report = suite.validate(args)
+    if valid:
+        assert suite.passed(args, report)
+    else:
+        with pytest.raises(ValueError, match="decode engine"):
+            suite.passed(args, report)
 
 
 def _prefill_access(frontend="python", *, bootstrap=True):

@@ -106,3 +106,29 @@ def test_deepgemm_paged_mqa_replay(monkeypatch, heads, stride):
         _check(captured, fresh)
     _check(eager, initial)
     assert (storage[:, 8448:] == 127).all()
+
+
+@torch.inference_mode()
+def test_paged_mqa_fallback_reports_provider_and_matches_reference(monkeypatch, caplog):
+    """16 heads are valid for the public interface but outside the DTK fast path."""
+    if not (torch.cuda.is_available() and torch.version.hip):
+        pytest.skip("requires HCU")
+    import logging
+    from hcu_adapter.kernels import vllm_paged_mqa_dtk as native
+
+    logger = logging.getLogger("vllm.hcu")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    caplog.set_level("INFO", logger="vllm.hcu")
+    monkeypatch.setattr(native, "_reported", set())
+    q = torch.empty((16, 1, 16, 128), device="cuda", dtype=torch.float8_e4m3fn)
+    cache = torch.empty((12, 64, 1, 132), device="cuda", dtype=torch.uint8)
+    weights = torch.empty((16, 16), device="cuda", dtype=torch.float32)
+    lengths = torch.empty((16, 1), device="cuda", dtype=torch.int32)
+    table = torch.empty((16, 8), device="cuda", dtype=torch.int32)
+    for step in (0, 1):
+        reference = _fill((q, cache, weights, lengths, table), step)
+        scores = native.fp32_paged_mqa_logits((q, None), cache, weights, lengths, table, None, 512)
+        _check(scores, reference)
+    dispatch = [msg for msg in caplog.messages if "HCU paged MQA" in msg]
+    assert len(dispatch) == 1 and "fallback" in dispatch[0] and "unsupported" in dispatch[0]

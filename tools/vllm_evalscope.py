@@ -114,7 +114,8 @@ def _check_access(frontend, before, delta, window, *, bootstrap_pid=None):
     return pid, before, delta
 
 
-def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=None):
+def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=None,
+                    decode_window=None, require_active_decode_engines=False):
     """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
     from tools.vllm_model_suite import _core_graph_rows
 
@@ -134,10 +135,18 @@ def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=No
         # One output rank per engine. Do not combine different workers' rows
         # just because both processes existed during startup.
         producers = {name for name, _, _ in workers}
+        dispatch = {dp for _, dp, _ in workers}
         if (not workers or len(workers) != delta.count("**CUDAGraph Stats:**")
                 or not producers <= known or len(producers) != len(set(workers))
-                or len(producers) != len({dp for _, dp, _ in workers})):
+                or len(producers) != len(dispatch)):
             raise ValueError("unknown or ambiguous graph worker")
+        if decode_window is not None:
+            # Match actual DP labels, not the engine count. Idle engines may
+            # leave gaps and active engines can contribute different modes.
+            active = {dp for dp, count in decode_window["requests_per_engine"].items() if count > 0}
+            if not dispatch <= active or (require_active_decode_engines and dispatch != active):
+                raise ValueError(f"graph workers {sorted(dispatch)} disagree with "
+                                 f"active decode engines {sorted(active)}")
     else:
         logger = (rf"^\(APIServer(?:_\d+)? pid={pid}\) INFO [\d:., -]+"
                   r"\[cuda_graph\.py:\d+\] [ \t]*")
@@ -685,6 +694,7 @@ def validate(args):
         result["parallel"] = dict(layout=args.mtp_layout, size=args.parallel_size,
                                   decode_engines=engines, expected_graph_mode=mode,
                                   core_pcp_restriction=override)
+    decode_window = None
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(
             metrics, draft_width=args.draft_width,
@@ -698,6 +708,8 @@ def validate(args):
         )
         if "request_window" not in result["mooncake"]:
             result["unverified_metrics"] = "Missing model and engine labels on Mooncake metrics"
+        else:
+            decode_window = result["mooncake"]["request_window"]["decode"]
         if args.prefill_logs:
             result["mooncake"]["prefill_chat_window"] = _prefill_chat_window(start, end, result["total"])
     elif args.speculative_metrics:
@@ -708,6 +720,7 @@ def validate(args):
             require_active_decode_engines=args.require_active_decode_engines,
             require_all_draft_positions=args.require_all_draft_positions,
         )
+        decode_window = result["speculative"]["request_window"]
     if args.layerwise_mtp:
         config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width)
         p = inspect_layerwise_endpoint(start, end, side="prefill", device=args.rdma_devices[0], **config)
@@ -733,7 +746,9 @@ def validate(args):
                 frontend = "rust" if window.get("access_source") == "rust" else "python"
             if frontend and window["verdict"] == "PASS":
                 try:
-                    _check_frontend(frontend, before, delta, window, result["graphs"])
+                    _check_frontend(frontend, before, delta, window, result["graphs"],
+                                    decode_window=decode_window,
+                                    require_active_decode_engines=args.require_active_decode_engines)
                 except ValueError as exc:
                     window.update(verdict="FAIL", error=str(exc))
                 else:

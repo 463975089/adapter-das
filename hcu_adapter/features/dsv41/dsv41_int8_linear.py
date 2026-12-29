@@ -11,9 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache, wraps
 from math import prod
-from types import MethodType
+from types import FunctionType, MethodType
 
-from hcu_adapter.infra.native_namespace import bind_native
 from hcu_adapter.rms_int8_scope import lookup
 
 import torch
@@ -29,7 +28,6 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
-    apply_flattened,
     register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -43,29 +41,37 @@ from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm
 )
 
 
-def _apply_int8_flattened(fn, x):
-    # Core 0.36 restores leading dimensions with view(*leading, -1).
-    # With zero rows, the local output width cannot be inferred from numel.
-    if isinstance(x, QuantizedActivation):
-        if len(x.orig_shape) > 2 and x.data.numel() == 0:
-            out = fn(x.flatten())
-            return out.view(*x.orig_shape[:-1], out.shape[-1])
-    elif isinstance(x, torch.Tensor) and x.ndim > 2 and x.numel() == 0:
-        # The owned CT method checks the finalized weight and local partition
-        # dimensions before returning an empty result in the original rank.
-        return fn(x)
-    return apply_flattened(fn, x)
-
-
 @lru_cache(maxsize=3)
 def _empty_safe_forward(forward):
-    native = bind_native(forward, {"apply_flattened": _apply_int8_flattened})
-
     @wraps(forward)
     def dispatch(self, *args, **kwargs):
-        # A later class-level wrapper must still see calls to finalized layers.
+        # A class wrapper can call the original Core forward from a closure.
+        # Give the live method a 2D empty batch so Core never has to infer
+        # the output width from zero elements, even behind such a wrapper.
         current = type(self).forward
-        return (native if current is forward else current)(self, *args, **kwargs)
+        key = "x" if isinstance(self, ReplicatedLinear) else "input_"
+        if not args and len(kwargs) == 1:
+            # A transparent wrapper may rename the only argument.
+            key = next(iter(kwargs))
+        x = args[0] if args else kwargs.get(key)
+        if isinstance(x, QuantizedActivation) and len(x.orig_shape) > 2 and x.data.numel() == 0:
+            shape = x.orig_shape
+            if not shape[-1] or (x.data.ndim > 2 and not x.data.shape[-1]):
+                raise ValueError("CT INT8 input requires positive K")
+            flat = x.flatten()
+        elif isinstance(x, torch.Tensor) and x.ndim > 2 and x.numel() == 0 and x.is_contiguous():
+            shape = x.shape
+            flat = x.view(prod(shape[:-1]), shape[-1])
+        else:
+            return current(self, *args, **kwargs)
+        if args:
+            result = current(self, flat, *args[1:], **kwargs)
+        else:
+            result = current(self, **{**kwargs, key: flat})
+        # Core owns TP collectives and bias handling. Restore its final width.
+        out = result[0] if isinstance(result, tuple) else result
+        out = out.view(*shape[:-1], out.shape[-1])
+        return (out, result[1]) if isinstance(result, tuple) else out
 
     return dispatch
 
@@ -77,13 +83,13 @@ def _bind_empty_rows(layer):
         # Normal 0.36 startup already handles zero rows inside Core forward.
         # Keep class lookup live for instrumentation installed at any time.
         return
-    forward = getattr(getattr(layer, "forward", None), "__func__", None)
-    # Class attributes may already point at a wrapper. functools.wraps copies
-    # the name and module, but not the function's defining namespace.
-    if (getattr(forward, "__globals__", None) is not vars(linear)
-            or hasattr(forward, "__wrapped__")
-            or forward not in (ReplicatedLinear.forward, ColumnParallelLinear.forward,
-                               RowParallelLinear.forward)):
+    if "forward" in vars(layer):
+        return
+    owner = next((cls for cls in type(layer).__mro__ if "forward" in vars(cls)), None)
+    if owner not in (ReplicatedLinear, ColumnParallelLinear, RowParallelLinear):
+        return
+    forward = vars(owner)["forward"]
+    if not isinstance(forward, FunctionType):
         return
     layer.forward = MethodType(_empty_safe_forward(forward), layer)
 

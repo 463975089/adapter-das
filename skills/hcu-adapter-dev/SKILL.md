@@ -27,6 +27,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   对分页 MQA，从缓存写入方确认整页行优先键和页尾缩放，再复用
   `hcu_adapter.bridges.vllm_paged_mqa.get_paged_mqa_provider()`。
   不凭 shape 推测字节布局，分别验证空行、跨页、页跨度、无效列和输出所有权。
+  分开记录配置选择与实际执行。DeepGEMM 成功返回才计为命中，回退需给出原因与
+  接收调用的实现。Triton 接口仍可转交 Torch，不能仅凭接口名判定设备内核。
+  分别测试首次命中、首次回退、异常和图捕获，禁止在捕获期间补记执行结果。
 - 服务命令默认省略 `speculative-config` 中的 `moe_backend`，让 MTP 继承主干配置。
   主干指定了后端时，先核对草稿的实际权重与后端兼容性。只有需要独立选路时才写
   `"moe_backend":"auto"`，在验证记录中贴出同一权重的选择依据和对照结果。
@@ -106,11 +109,15 @@ EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server
 单个请求超时应保留其他编号、结束指标和可用日志边界，失败项只记编号和错误类型。
 禁止删掉失败项后重算通过率。GSM8K 的独立观测失败与 L2 结果分开报告。
 v0.36 已安装通用空批次修复时，INT8 保留类级方法查找，在包装生效和解除后都测试
-三维空批次。缺少通用修复时，局部修复只绑定 Core 原始 Linear 实现。覆盖类级 `forward` 在层构造前后
+三维空批次。缺少通用修复时，只在 Core 定义的 Linear 类上适配空输入，保留实际
+输出宽度、偏置返回约定与 TP 通信。覆盖类级 `forward` 在层构造前后
 被包装及恢复的情况，包含带或不带 `functools.wraps` 的包装、继承和重复加载。
 保留外部包装的调用路径，并以 `test_int8_empty_layer_contract.py` 验证。
 图统计必须逐行检查模式、正整数计数和填充关系。Rust 每条记录只含一个批次，
 同一 DP 的输出 rank 和进程须稳定。合法双图记录后混入一行坏数据也必须失败。
+联合验收逐一比对图调度的 DP 编号与同轮有成功请求的解码引擎，允许编号不连续。
+Mooncake 只取 D 端。启用 `--require-active-decode-engines` 时还要核对活跃引擎
+是否全部提供调度记录。引擎总数相同不能证明编号匹配。
 区分截断、空答和编号错误。缺少输出证据的旧记录须重测，不得用 HTTP 200 代替。
 单机 Python 服务做 HumanEval 32 时，用同一组追加式日志和投机指标验证并行配置。
 在 `python -m tools.vllm_evalscope` 后传入评测目录、模型和以下参数。TP、PCP、DP

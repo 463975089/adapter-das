@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Control plane checks for explicit DeepGEMM page64 scoring."""
+import logging
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -54,3 +57,67 @@ def test_dtk_api(monkeypatch, case):
     monkeypatch.setitem(sys.modules, "deepgemm", mod)
     expected = (plan, score) if case == "supported" else None
     assert native._provider.__wrapped__() == expected
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_executed_and_fallback_are_distinct_from_configuration(monkeypatch, caplog, supported):
+    import hcu_adapter.kernels as kernels
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "")
+    monkeypatch.setattr(registry, "_RECORDS", dict(registry._RECORDS))
+    monkeypatch.setattr(registry, "_BOUND", dict(registry._BOUND))
+    monkeypatch.setitem(api.hcu_config.load(), "ops", {api.OP: "deepgemm"})
+    monkeypatch.setattr(native, "_reported", set())
+    # Core configures its own non-propagating logger in an installed process.
+    logger = logging.getLogger("vllm.hcu")
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    caplog.set_level("INFO", logger="vllm.hcu")
+    _, score = api.get_paged_mqa_provider()
+    assert registry.get(api.OP)["implementation"] == "deepgemm"
+
+    query = NS(shape=(4, 1, 32, 128), is_cuda=True, device="cuda:0", contiguous=lambda: None)
+    value = NS(shape=(4, 64), device=query.device)
+    tensor = MagicMock()
+    tensor.reshape.return_value.contiguous.return_value.__gt__.return_value = True
+    phase = "eager"
+    cuda = NS(device=lambda device: nullcontext(),
+              get_device_properties=lambda device: NS(multi_processor_count=80),
+              is_current_stream_capturing=lambda: phase == "capture")
+    monkeypatch.setitem(sys.modules, "torch", NS(
+        cuda=cuda, where=lambda *args: tensor,
+        compiler=NS(is_compiling=lambda: phase == "compile")))
+    monkeypatch.setattr(kernels, "mla_attention_emu", NS(
+        _validate_fp32_paged_mqa=lambda *args: None), raising=False)
+    monkeypatch.setattr(kernels, "vllm_paged_mqa_triton", NS(
+        fp32_paged_mqa_logits=lambda *args, **kwargs: "fallback"), raising=False)
+    monkeypatch.setitem(sys.modules, "hcu_adapter.kernels._paged_mqa_mask_triton",
+                        NS(owned_logits_mask=lambda result, lengths: result))
+    launch = MagicMock(return_value=value)
+    monkeypatch.setattr(native, "_supported", lambda *args: admitted)
+    monkeypatch.setattr(native, "_provider", lambda: provider)
+
+    def run():
+        return score((query, None), tensor, tensor, tensor, tensor, None, 64)
+
+    def records():
+        return [msg for msg in caplog.messages if "HCU paged MQA" in msg]
+
+    admitted, provider = True, (lambda *args: None, launch)
+    launch.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        run()
+    launch.side_effect = None
+    for phase in ("compile", "capture", "suppressed", "eager", "eager"):
+        logger.setLevel(logging.WARNING if phase == "suppressed" else logging.INFO)
+        admitted, provider = supported, None
+        assert run() == "fallback"
+        admitted, provider = True, (lambda *args: None, launch)
+        assert run() is value
+        if phase != "eager":
+            assert not records()
+    fallback, execution = records()
+    assert "triton" in fallback and ("ABI" if supported else "unsupported") in fallback
+    assert "executed deepgemm.fp8_fp4_paged_mqa_logits" in execution
+    assert registry.get(api.OP)["implementation"] == "deepgemm"
