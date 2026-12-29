@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contracts for per-instance V3.2 attention selection, without HCU imports."""
+from __future__ import annotations
+
+import ast
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+
+from hcu_adapter.features.dsa import v32_flashmla
+
+
+def _engine(family, draft=False):
+    target = NS(hf_text_config=NS(model_type=family))
+    text = NS(model_type="deepseek_mtp" if draft else family,
+              kv_lora_rank=512, qk_rope_head_dim=64)
+    return NS(model_config=NS(hf_text_config=text),
+              attention_config=NS(backend=NS(name="FLASHMLA_SPARSE"), hisparse_config=None),
+              cache_config=NS(cache_dtype="fp8_ds_mla"),
+              parallel_config=NS(decode_context_parallel_size=1),
+              speculative_config=NS(target_model_config=target))
+
+
+@pytest.mark.parametrize("family", ["glm_moe_dsa", "deepseek_v32"])
+@pytest.mark.parametrize("draft", [False, True])
+def test_explicit_v32_main_and_draft_use_same_contract(monkeypatch, family, draft):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+
+    checked = []
+    monkeypatch.setattr(bridge, "require_available", lambda: checked.append(True))
+    cfg = _engine(family, draft)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert v32_flashmla._selected(cfg)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not v32_flashmla._selected(cfg)
+    assert checked == [True]
+
+
+@pytest.mark.parametrize("family", ["glm_loop_text", "glm_loop_mtp", "deepseek_v41",
+                                    "hy_v4", "deepseek_v3"])
+@pytest.mark.parametrize("draft", [False, True])
+def test_other_owners_keep_their_cache_protocol(family, draft):
+    assert not v32_flashmla._selected(_engine(family, draft))
+
+
+@pytest.mark.parametrize("backend, dtype", [(None, "fp8_ds_mla"), ("FLASHMLA_SPARSE", "auto"),
+                                           ("FLASHMLA_SPARSE", "fp8_e5m2"),
+                                           ("ROCM_AITER_MLA_SPARSE", "fp8_ds_mla")])
+def test_no_implicit_kv_conversion_or_backend_override(backend, dtype):
+    cfg = _engine("glm_moe_dsa")
+    cfg.attention_config.backend = backend
+    cfg.cache_config.cache_dtype = dtype
+    assert not v32_flashmla._selected(cfg)
+    assert cfg.attention_config.backend == backend and cfg.cache_config.cache_dtype == dtype
+
+
+@pytest.mark.parametrize("invalid", ["dcp", "hisparse", "nope", "rank"])
+def test_incompatible_cache_layout_fails_before_constructor(monkeypatch, invalid):
+    cfg = _engine("deepseek_v32")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    if invalid == "dcp":
+        cfg.parallel_config.decode_context_parallel_size = 2
+    elif invalid == "hisparse":
+        cfg.attention_config.hisparse_config = object()
+    elif invalid == "nope":
+        cfg.model_config.hf_text_config.qk_rope_head_dim = 0
+    else:
+        cfg.model_config.hf_text_config.kv_lora_rank = 256
+    with pytest.raises(ValueError, match="D576"):
+        v32_flashmla._selected(cfg)
+
+
+class ROCMAiterMLASparseBackend:
+    @staticmethod
+    def get_name():
+        return "ROCM_AITER_MLA_SPARSE"
+
+
+class _CoreAttention:
+    def __init__(self, cfg, config, prefix, topk, *, attn_backend, index_group_builder):
+        self.args = (config, prefix, topk, index_group_builder)
+        self.attn_backend = attn_backend or cfg.selected_backend
+        self.kv_cache_dtype = cfg.dtype
+        self._fp8_query = cfg.fp8_query
+        self.indexer = None
+
+
+def _config(selected=True, *, dtype="fp8_ds_mla", fp8_query=False):
+    return NS(selected=selected, dtype=dtype, fp8_query=fp8_query,
+              selected_backend=NS(get_name=lambda: "FLASHMLA_SPARSE"))
+
+
+@pytest.fixture
+def module(monkeypatch):
+    class DeepseekV32MLAAttention(_CoreAttention):
+        def __init__(self, vllm_config, config, prefix, topk_indices_buffer=None,
+                     index_group_builder=None):
+            super().__init__(vllm_config, config, prefix, topk_indices_buffer,
+                             attn_backend=ROCMAiterMLASparseBackend,
+                             index_group_builder=index_group_builder)
+            self._fp8_kv = self.kv_cache_dtype.startswith("fp8")
+            self._fp8_kv_needs_view = getattr(
+                vllm_config, "needs_view", self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla")
+
+    monkeypatch.setattr(v32_flashmla, "_selected", lambda cfg: cfg.selected)
+    return NS(DeepseekV32MLAAttention=DeepseekV32MLAAttention,
+              ROCMAiterMLASparseBackend=ROCMAiterMLASparseBackend)
+
+
+def test_mixed_instances_keep_private_selection_and_query_format(module):
+    layer = module.DeepseekV32MLAAttention
+    original = layer.__init__
+    v32_flashmla.install(module)
+    installed = layer.__init__
+    v32_flashmla.install(module)
+    assert layer.__init__ is installed
+
+    config, topk, builder = object(), object(), object()
+    ordinary = layer(_config(False, dtype="fp8_e5m2"), config, "ordinary")
+    target = layer(_config(), config, "target", topk, builder)
+    draft = layer(vllm_config=_config(fp8_query=True), config=config, prefix="draft",
+                  topk_indices_buffer=topk, index_group_builder=builder)
+    other = layer(_config(False), config, "other")
+    assert target.args == (config, "target", topk, builder)
+    assert draft.args == (config, "draft", topk, builder)
+    for instance in (target, draft):
+        assert instance.attn_backend.get_name() == "FLASHMLA_SPARSE"
+        assert instance.kv_cache_dtype == "fp8_ds_mla"
+        assert instance._fp8_kv_needs_view is False
+    assert target._fp8_kv is False and draft._fp8_kv is True
+    assert ordinary.attn_backend is other.attn_backend is ROCMAiterMLASparseBackend
+    assert ordinary._fp8_kv and ordinary._fp8_kv_needs_view
+    assert other._fp8_kv and not other._fp8_kv_needs_view
+    assert original.__globals__["ROCMAiterMLASparseBackend"] is module.ROCMAiterMLASparseBackend
+
+
+@pytest.mark.parametrize("mismatch", ["backend", "dtype", "view"])
+def test_selected_layer_rejects_core_mismatch(module, mismatch):
+    v32_flashmla.install(module)
+    cfg = _config()
+    if mismatch == "backend":
+        cfg.selected_backend = ROCMAiterMLASparseBackend
+    elif mismatch == "dtype":
+        # A BF16 cache also has no FP8 view, so the dtype check must be independent.
+        cfg.dtype = "bfloat16"
+    else:
+        cfg.needs_view = True
+    with pytest.raises(RuntimeError):
+        module.DeepseekV32MLAAttention(cfg, object(), "target")
+
+
+def test_target_core_constructor_and_query_contract(module):
+    root = os.environ.get("VLLM_TARGET_ROOT")
+    if not root:
+        pytest.skip("set VLLM_TARGET_ROOT to exercise the Core 0.36 source")
+    path = Path(root) / "vllm/models/deepseek_v32/amd/rocm.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    owner, = (n for n in tree.body if isinstance(n, ast.ClassDef)
+              and n.name == "DeepseekV32MLAAttention")
+    # Keep the actual class cell for zero-argument super() and exercise both
+    # consumers of the query format flag without importing Torch or AITER.
+    methods = {n.name: n for n in owner.body if isinstance(n, ast.FunctionDef)}
+    owner.body = [methods["__init__"], methods["_build_q_for_attn"]]
+    namespace = dict(DeepseekV32Attention=_CoreAttention,
+                     ROCMAiterMLASparseBackend=ROCMAiterMLASparseBackend,
+                     is_quantized_kv_cache=lambda dtype: dtype.startswith("fp8"))
+    exec(compile(ast.Module(body=[owner], type_ignores=[]), str(path), "exec"), namespace)
+    module.DeepseekV32MLAAttention = namespace[owner.name]
+    v32_flashmla.install(module)
+    fused_q, = (n for n in ast.walk(methods["_fused_attention"]) if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name) and n.func.id == "fused_q")
+    query, = (kw.value for kw in fused_q.keywords if kw.arg == "quantize_mqa")
+    expected = ast.parse("self._fp8_kv and not use_mha", mode="eval").body
+    assert ast.dump(query) == ast.dump(expected)
+    layer = module.DeepseekV32MLAAttention(_config(), object(), "target")
+    assert layer.attn_backend.get_name() == "FLASHMLA_SPARSE"
+    assert not layer._fp8_kv
+    assert layer._build_q_for_attn([1, 2], [3, 4], 1) == ([1], [3])

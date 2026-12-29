@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import hashlib
 import json
+import re
 import shlex
 import unittest
 from pathlib import Path
@@ -862,9 +864,11 @@ class SpeculativeWindowTests(unittest.TestCase):
 
         args = ["check", "run", "--model", self.model, "--speculative-metrics", "before", "after",
                 "--draft-width", "3"]
-        report = dict(passed=31, truncated=[], empty_answers=["HumanEval/14"])
+        report = dict(passed=31, truncated=[], empty_answers=["HumanEval/14"], results=[dict(output_tokens=3)] * 32)
+        scrapes = [self.scrape() + _finished(self.model, 0, 0),
+                   self.scrape(0, 8, 13) + _finished(self.model, 0, 32)]
         with patch("sys.argv", args), patch.object(suite, "inspect_run", return_value=report), \
-                patch.object(suite.Path, "read_text", side_effect=[self.scrape(), self.scrape(0, 8, 13)]), \
+                patch.object(suite.Path, "read_text", side_effect=scrapes), \
                 patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(SystemExit) as exc:
             suite.main()
         self.assertEqual(exc.exception.code, 1)
@@ -985,6 +989,8 @@ def _dspark_window(tmp_path, fault=None, model_name="ds,flash", *, all_active=Fa
             idx = 8 if fault == "wrong_id" and engine == 7 else engine
             labels = [f'model_name="{model}"', f'engine="{idx}"']
             tags = ",".join(reversed(labels) if after else labels)
+            completed = 32 if side == "p" else 4 if all_active else 16 if engine < 2 else 0
+            rows.append(_finished(model, idx, completed if after else 0).strip())
             busy = side == "p" and not after and fault == "busy_p"
             rows.append(f"vllm:num_requests_running{{{tags}}} {int(busy)}")
             if engine != 7 or fault != "missing_waiting":
@@ -1081,13 +1087,14 @@ def test_eval_chat_window(tmp_path, monkeypatch, capsys, request_line, count, ex
     make_run(tmp_path)
     before, after = tmp_path / "before", tmp_path / "after"
     old = "Graph capturing finished in 4 secs\n" + request_line * 2
-    before.write_text(old)
     if request_line == _RUST_CHAT:
-        header = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
-        graphs = header + "| 4 | 4 | 0 | FULL | 1 |\n" + header + "| 212 | 256 | 44 | PIECEWISE | 1 |\n"
+        old, _, graphs = _frontend_logs("rust")
     else:
         graphs = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
                   "| 4 | 4 | 0 | FULL | 20 |\n| 212 | 256 | 44 | PIECEWISE | 2 |\n")
+    before.write_text(old)
+    if extra:
+        extra = "INFO: 127.0.0.1:4123 - " + extra
     after.write_text(old + request_line * count + extra + '\n"GET /health HTTP/1.1" 200 OK\n' + graphs)
     monkeypatch.setattr("sys.argv", [
         "check", str(tmp_path), "--model", "/models/model", "--graph-logs", str(before), str(after),
@@ -1134,7 +1141,319 @@ def test_rust_chat_window_requires_one_source(count, extra, passed):
     assert result["verdict"] == ("PASS" if passed else "FAIL")
 
 
-def _frontend_logs(frontend):
+def _finished(model, engine, count, *, tokens=None):
+    labels = f'model_name="{model}",engine="{engine}"'
+    prefix = "vllm:request_generation_tokens_"
+    return (f'{prefix}count{{{labels}}} {count}.0\n'
+            f'{prefix}sum{{{labels}}} {3 * count if tokens is None else tokens}.0\n')
+
+
+def _marked_window(start, delta, before, after, *, frontend="python", round_id="a" * 32):
+    def marker(phase, path):
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        url = f"/v1/models?hcu_metric={phase}.{round_id}.{digest}"
+        if frontend == "rust":
+            return _RUST_CHAT.replace("POST", "GET").replace("/v1/chat/completions", url)
+        return f'INFO:     127.0.0.1:43122 - "GET {url} HTTP/1.1" 200 OK\n'
+
+    start += marker("before", before)
+    return start, start + delta + marker("after", after)
+
+
+def _layerwise_case(root, *, fault=None, full_only=True):
+    """Two real log shapes, including the producer rank-zero bootstrap server."""
+    from tools import vllm_mooncake_probe as probe
+
+    samples = SpeculativeWindowTests()
+    make_run(root, model=samples.model, complete=True)
+    paths = []
+    for tag in ("p", "d"):
+        producer = tag == "p"
+        count = 1 if producer else 2
+        role = "kv_producer" if producer else "kv_consumer"
+        rank = "PCP" if producer else "DP"
+        cfg = dict(kv_connector="MooncakeConnector", kv_role=role,
+                   kv_connector_extra_config=dict(device_name=tag, transfer_mode="layerwise"))
+        opts = dict(model=samples.model, cudagraph_metrics=True, enable_expert_parallel=True,
+                    prefill_context_parallel_size=2 if producer else 1, data_parallel_size=count,
+                    speculative_config=dict(method="mtp", num_speculative_tokens=3),
+                    all2all_backend="deepep_high_throughput" if producer else "deepep_low_latency",
+                    kv_transfer_config=cfg)
+        start, access, graph = _frontend_logs("python")
+        start = "".join(line for line in start.splitlines(keepends=True)
+                        if "Graph capturing finished" not in line)
+        start += f"[startup.py:96] non-default args: {opts!r}\n"
+        start += f"Using DeepEP{'HT' if producer else 'LL'}All2AllManager all2all manager.\n"
+        for i in range(2):
+            prefix = f"(Worker_{rank}{i}_EP{i} pid={30+i}) INFO [mooncake_connector.py:2419] "
+            capture = prefix.replace("mooncake_connector", "model_runner")
+            if fault == "foreign_capture" and i:
+                capture = capture.replace("pid=31", "pid=94")
+            if fault != "missing_capture" or i:
+                start += capture + "Graph capturing finished in 5 secs\n"
+            start += prefix + "Initializing Mooncake Transfer Engine worker id\n"
+            if fault == "mixed_protocol" and not producer and not i:
+                start += prefix + "The Mooncake Transfer Engine is using tcp as its protocol.\n"
+            if fault != "protocol" or producer or not i:
+                start += prefix + "The Mooncake Transfer Engine is using rdma as its protocol.\n"
+        if producer:
+            if fault not in ("override", "mixed_prefill"):
+                start += ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
+                          "Prefill context parallel (PCP) is enabled, which is incompatible with "
+                          "full CUDA graphs. Overriding cudagraph_mode to PIECEWISE.\n")
+            start += "INFO:     Started server process [30]\n"
+            if fault == "bootstrap":
+                start = start.replace("[30]", "[31]")
+            if fault == "worker":
+                start = start.replace("PCP1_EP1", "PCP0_EP0")
+            if fault != "mixed_prefill":
+                graph = graph.replace("FULL_AND_PIECEWISE", "PIECEWISE")
+                graph = "".join(row for row in graph.splitlines(keepends=True) if "| FULL |" not in row)
+        elif full_only:
+            graph = "".join(row for row in graph.splitlines(keepends=True) if "| PIECEWISE |" not in row)
+            graph = graph.replace("8 | 8", "4 | 4")
+            if fault == "bad_width":
+                graph = graph.replace("4 | 4", "3 | 3")
+            if fault in ("bad_row", "bad_color_row"):
+                graph += graph.splitlines()[-1].replace("4 | 4", "4 | 3") + "\n"
+                if fault == "bad_color_row":
+                    graph = graph.replace("] |", "] \x1b[37m|")
+            if fault == "fallback":
+                graph += graph.splitlines()[-1].replace("FULL", "NONE") + "\n"
+        delta = access * (31 if fault == "missing_" + tag else 32) + graph
+        if fault == "new_worker" and not producer:
+            delta += prefix.replace("pid=31", "pid=32") + "Initializing Mooncake Transfer Engine worker id\n"
+        if fault == "late_protocol" and producer:
+            delta += prefix + "The Mooncake Transfer Engine is using tcp as its protocol.\n"
+        for step in (0, 1):
+            metrics = ""
+            for i in range(count):
+                labels = f'model_name="{samples.model}",engine="{i}"'
+                transfer = dict.fromkeys(probe.TRANSFER_COUNTERS, 0)
+                metrics += _finished(samples.model, i, 5 + step * (32 // count))
+                if producer:
+                    transfer.update({probe.TRANSFERS: 32 * step, probe.BYTES: 200 * step})
+                    metrics += samples.scrape(i, 0, 0)
+                else:
+                    transfer[probe.EXTERNAL] = 0 if i and fault == "idle" else step * 42
+                    values = (3, 2, 0 if fault == "position" else 1) if step else (0, 0, 0)
+                    metrics += samples.positions(i, 4 * step, values)
+                for key, value in transfer.items():
+                    metrics += f'vllm:{key}{{{labels},source="external_kv_transfer"}} {value}\n'
+            metrics_path = root / (tag + str(step))
+            metrics_path.write_text(metrics)
+            paths.append(str(metrics_path))
+            (root / (tag + str(step) + ".port")).write_text(str(100 * step))
+        start, end = _marked_window(start, delta, *paths[-2:])
+        (root / (tag + ".start")).write_text(start)
+        (root / (tag + ".end")).write_text(end)
+    return [str(root), "--model", samples.model, "--layerwise-mtp", "p.start", "p.end",
+            "--graph-logs", "d.start", "d.end", "--rdma-devices", "p", "d",
+            "--parallel-size", "2", "--draft-width", "3", "--mooncake-metrics", *paths,
+            "--rdma-tx-counters", "p0.port", "p1.port", "--rdma-rx-counters", "d0.port", "d1.port"]
+
+
+@pytest.mark.parametrize("full_only", [False, True])
+def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, full_only=full_only))
+    report = suite.validate(args)
+    assert report["metric_round"] == "a" * 32
+    assert report["layerwise"]["prefill"]["graphs"]["dispatches"]["PIECEWISE"] == 2
+    assert report["layerwise"]["prefill"]["chat_window"]["successful_chat"] == 32
+    assert report["layerwise"]["role_dispatch"] == "PASS"
+    assert report["mooncake"]["speculative"]["accepted_by_position"] == [6, 4, 2]
+    assert report["mooncake"]["speculative"]["verified_by_position"] == [8, 8, 8]
+    if full_only:
+        assert report["graphs"]["verdict"] == "FAIL"
+        with pytest.raises(ValueError, match="no PIECEWISE"):
+            suite.passed(args, report)
+    else:
+        assert suite.passed(args, report)
+
+
+@pytest.mark.parametrize("fault", ["override", "protocol", "bootstrap", "worker", "missing_p",
+                                    "missing_d", "idle", "position", "bad_width", "bad_row",
+                                    "fallback", "different_role", "wrong_device", "mixed_protocol",
+                                    "late_protocol", "new_worker", "mixed_prefill", "bad_color_row",
+                                    "foreign_capture", "missing_capture"])
+def test_eval_layerwise_mtp_rejects_wrong_window(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    argv = _layerwise_case(tmp_path, fault=fault)
+    if fault == "different_role":
+        argv[argv.index("p.start")] = "d.start"
+    if fault == "wrong_device":
+        argv[argv.index("--rdma-devices") + 1] = "other"
+    args = suite.parse_args(argv)
+    try:
+        result = suite.validate(args)
+    except ValueError:
+        return
+    assert result.get("layerwise", {}).get("role_dispatch") != "PASS"
+    with pytest.raises(ValueError):
+        suite.passed(args, result)
+
+
+@pytest.mark.parametrize("file,old,new", [
+    ("p1", "37.0", "38.0"), ("d0", "5.0", "6.0"), ("d1", "63.0", "62.0"),
+    ("d1", "63.0", "63.5"), ("d1", "21.0", "0.0"),
+])
+def test_layerwise_rejects_mixed_metric_windows(tmp_path, monkeypatch, file, old, new):
+    from tools import vllm_evalscope as single
+
+    monkeypatch.chdir(tmp_path)
+    args = single.parse_args(_layerwise_case(tmp_path, full_only=False))
+    path = tmp_path / file
+    text = path.read_text()
+    assert f"}} {old}\n" in text
+    original = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.write_text(text.replace(f"}} {old}\n", f"}} {new}\n", 1))
+    # Preserve valid capture markers to exercise the counter checks themselves.
+    changed = hashlib.sha256(path.read_bytes()).hexdigest()
+    for log in (args.layerwise_mtp if file.startswith("p") else args.graph_logs):
+        log.write_text(log.read_text().replace(original, changed))
+    with pytest.raises(ValueError, match="request|output|counter"):
+        single.validate(args)
+
+
+@pytest.mark.parametrize("fault", ["p", "d", "round"])
+def test_layerwise_binds_both_metric_pairs_to_one_round(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, full_only=False))
+    if fault == "round":
+        # Both endpoints have valid receipts, but from different evaluations.
+        for path in args.layerwise_mtp:
+            path.write_text(path.read_text().replace("a" * 32, "b" * 32))
+    else:
+        # Swap an entire pair. Both scrapes still agree on the new origin,
+        # and request counts, token totals and draft distributions are unchanged.
+        for path in (Path(fault + "0"), Path(fault + "1")):
+            path.write_bytes(b"process_start_time_seconds 42.0\n" + path.read_bytes())
+    with pytest.raises(ValueError, match="metric rounds differ" if fault == "round" else None):
+        suite.validate(args)
+
+
+@pytest.mark.parametrize("fault", [None, "created", "buckets", "missing"])
+def test_mtp_scrapes_with_equal_totals_still_check_source_and_distribution(tmp_path, fault):
+    from tools import vllm_evalscope as single
+
+    samples = SpeculativeWindowTests()
+    labels = f'model_name="{samples.model}",engine="0"'
+    make_run(tmp_path, model=samples.model, complete=True)
+    for i, name in enumerate(("before", "after")):
+        stamp = 100 + int(bool(i) and fault == "created")
+        text = samples.positions(0, 4 * i, (3 * i, 2 * i, i)) + _finished(samples.model, 0, 32 * i)
+        text += f'vllm:request_generation_tokens_created{{{labels}}} {stamp}.0\n'
+        if not (i and fault == "missing"):
+            # A pair of outputs with lengths 2 and 4 has the same total as 3 and 3.
+            text += f'vllm:request_generation_tokens_bucket{{{labels},le="2.0"}} {int(i and fault == "buckets")}\n'
+        text += f'vllm:request_generation_tokens_bucket{{{labels},le="+Inf"}} {32 * i}\n'
+        (tmp_path / name).write_text(text)
+    args = single.parse_args([str(tmp_path), "--model", samples.model, "--draft-width", "3",
+                              "--speculative-metrics", str(tmp_path / "before"), str(tmp_path / "after")])
+    if fault:
+        with pytest.raises(ValueError, match="origin|bucket"):
+            single.validate(args)
+    else:
+        assert single.passed(args, single.validate(args))
+
+
+@pytest.mark.parametrize("fault", [
+    None, "unmarked", "swapped", "other_graph", "other_api", "no_posts", "unknown_worker",
+])
+def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    samples = SpeculativeWindowTests()
+    make_run(tmp_path, model=samples.model, complete=True)
+    before, after = tmp_path / "before", tmp_path / "after"
+    for phase, path in enumerate((before, after)):
+        path.write_text(samples.scrape(drafts=4 * phase, accepted=3 * phase)
+                        + _finished(samples.model, 0, 32 * phase))
+    frontend = "rust" if fault == "unknown_worker" else "python"
+    start, access, rows = _frontend_logs(frontend)
+    if fault == "other_graph":
+        rows = rows.replace("APIServer pid=42", "APIServer pid=93")
+    if fault == "unknown_worker":
+        rows = rows.replace("pid=63", "pid=98")
+    delta = access * (0 if fault == "no_posts" else 32) + rows
+    if fault == "unmarked":
+        end = start + delta
+    else:
+        start, end = _marked_window(start, delta, before, after, frontend=frontend)
+    if fault == "other_api":
+        start, end = (text.replace("INFO:     127.", "(APIServer pid=99) INFO:     127.")
+                      for text in (start, end))
+    logs = tmp_path / "start", tmp_path / "end"
+    for path, text in zip(logs, (start, end)):
+        path.write_text(text)
+    args = suite.parse_args([str(tmp_path), "--model", samples.model, "--draft-width", "3",
+                             "--speculative-metrics", str(before), str(after),
+                             "--graph-logs", *map(str, logs), "--expected-graph-mode", "FULL_AND_PIECEWISE"])
+    if fault == "swapped":
+        for path in (before, after):
+            path.write_bytes(b"process_start_time_seconds 42.0\n" + path.read_bytes())
+    if fault:
+        with pytest.raises(ValueError):
+            suite.passed(args, suite.validate(args))
+        return
+
+    # Replacing the source file immediately after its first read must not
+    # change the bytes used for calculation after verifying the markers.
+    read = Path.read_bytes
+
+    def replace_on_read(path):
+        data = read(path)
+        if path in (before, after):
+            path.write_bytes(b"")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_on_read)
+    report = suite.validate(args)
+    assert report["metric_round"] == "a" * 32
+    assert suite.passed(args, report)
+
+
+@pytest.mark.parametrize("side,exit_code", [("prefill", 0), ("decode", 1)])
+def test_layerwise_local_logs_keep_strict_graph_result(tmp_path, monkeypatch, capsys, side, exit_code):
+    from tools.vllm_parallel_profile import main
+
+    monkeypatch.chdir(tmp_path)
+    _layerwise_case(tmp_path)
+    tag = side[0]
+    startup = ["--server-log", tag + ".end", "--model", SpeculativeWindowTests.model,
+               "--side", side, "--rdma-device", tag, "--size", "2", "--width", "3"]
+    assert main(startup) == 0
+    assert json.loads(capsys.readouterr().out)["startup"] == "PASS"
+    assert main([*startup, "--before-log", tag + ".start"]) == exit_code
+    data = capsys.readouterr().out
+    assert "127.0.0.1" not in data and SpeculativeWindowTests.model not in data
+    report = json.loads(data)
+    assert report["role_dispatch"] == "PASS"
+    assert report["graphs"]["verdict"] == ("FAIL" if exit_code else "PASS")
+
+
+@pytest.mark.parametrize("flag,n", [("--draft-width", 1), ("--parallel-size", 1), ("--graph-logs", 2),
+                                   ("--rdma-devices", 2), ("--rdma-rx-counters", 2),
+                                   ("--rdma-tx-counters", 2), ("--mooncake-metrics", 4)])
+def test_layerwise_mtp_requires_paired_evidence(tmp_path, flag, n):
+    from tools.vllm_evalscope import parse_args
+
+    argv = _layerwise_case(tmp_path)
+    index = argv.index(flag)
+    del argv[index:index + 1 + n]
+    with pytest.raises(SystemExit) as error:
+        parse_args(argv)
+    assert error.value.code == 2
+
+
+def _frontend_logs(frontend, *, dp=1, topology=True):
     parent = "(MainProcess pid=42) INFO 12-28 01:30:13 "
     worker = "(Worker_TP0_EP0 pid=63) INFO 12-28 01:31:50 "
     selection = parent + f"[frontend_selection.py:266] Frontend selection: frontend={frontend} mode=forced\n"
@@ -1145,6 +1464,19 @@ def _frontend_logs(frontend):
         header = (worker + "[vllm_graph_worker.py:46] HCU worker dispatch dp=0 rank=0 "
                   "- Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
         graph = header + "| 8 | 8 | 0 | FULL | 1 |\n" + header + "| 10 | 16 | 6 | PIECEWISE | 1 |\n"
+        if topology:
+            args = dict(tensor_parallel_size=2, enable_expert_parallel=True, data_parallel_size=dp)
+            engine = "EngineCore_DP0" if dp > 1 else "EngineCore"
+            startup = (f"[startup.py:96] non-default args: {args!r}\n"
+                       f"({engine} pid=60) INFO 12-28 01:30:48 [core.py:162] Initializing a V1 LLM engine "
+                       f"(v0.36.0) with config: model='m', tensor_parallel_size=2, pipeline_parallel_size=1, "
+                       f"data_parallel_size={dp}, decode_context_parallel_size=1, dcp_comm_backend=ag_rs\n"
+                       + startup)
+            if dp > 1:
+                startup = startup.replace("Worker_TP0", "Worker_DP0_TP0")
+                graph = graph.replace("Worker_TP0", "Worker_DP0_TP0")
+                for index in range(1, dp):
+                    startup += f"(Worker_DP{index}_TP0_EP{2*index} pid={97+index}) INFO loading model\n"
         return startup, _RUST_CHAT, graph
     startup = selection + capture + "INFO:     Started server process [42]\n"
     access = 'INFO:     127.0.0.1:59204 - "POST /v1/chat/completions HTTP/1.1" 200 OK\n'
@@ -1153,6 +1485,211 @@ def _frontend_logs(frontend):
         "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
         "| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
     return startup, access, graph
+
+
+def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
+    pp, dcp = (2, 1) if layout == "pp" else (1, 2)
+    options = dict(model=model, tensor_parallel_size=tp, enable_expert_parallel=True, cudagraph_metrics=True)
+    options.update(spec or dict(speculative_config=dict(method="mtp", num_speculative_tokens=3)))
+    if aliases is not None:
+        options["served_model_name"] = aliases
+    served = aliases[0] if isinstance(aliases, list) and aliases else aliases or model
+    options["pipeline_parallel_size" if layout == "pp" else "decode_context_parallel_size"] = 2
+    log = (f"[startup.py:96] non-default args: {options!r}\n"
+           "(EngineCore pid=60) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+           f"(v0.36.0) with config: model={model!r}, speculative_config=SpeculativeConfig(method='mtp', "
+           f"model={model!r}, num_spec_tokens=3), tensor_parallel_size={tp}, pipeline_parallel_size={pp}, "
+           f"data_parallel_size=1, decode_context_parallel_size={dcp}, dcp_comm_backend=ag_rs, "
+           f"enforce_eager=False, served_model_name={served}, enable_prefix_caching=True\n"
+           "(Worker pid=63) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+           f"rank 0 in world size {tp * pp} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+           "TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n")
+    names = (["PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1"] if layout == "pp" else
+             ["TP0_DCP0_EP0", "TP1_DCP1_EP1", "TP2_DCP0_EP2", "TP3_DCP1_EP3"][:tp])
+    return log + "".join(f"(Worker_{name} pid={i}) INFO Loading model\n" for i, name in enumerate(names, 63))
+
+
+@pytest.mark.parametrize("layout,old,new", [
+    ("pp", "'pipeline_parallel_size': 2", "'pipeline_parallel_size': 3"),
+    ("pp", "'tensor_parallel_size': 2", "'tensor_parallel_size': 4"),
+    ("pp", "'enable_expert_parallel': True", "'enable_expert_parallel': False"),
+    ("pp", "'cudagraph_metrics': True", "'cudagraph_metrics': True, 'kv_transfer_config': {'x': 1}"),
+    ("pp", "num_spec_tokens=3", "num_spec_tokens=1"),
+    ("pp", "world size 4", "world size 8"),
+    ("pp", "Worker pid=63", "Worker pid=64"),
+    ("pp", "PP1_TP1_EP1", "PP1_TP1_EP3"),
+    ("pp", "pid=66", "pid=65"),
+    ("pp", "Worker_PP1_TP0_EP0", "Worker"),
+    ("pp", "pipeline_parallel_size=2", "pipeline_parallel_size=1"),
+    ("pp", "enforce_eager=False", "enforce_eager=True"),
+    ("pp", "enforce_eager=False, ", ""),
+    ("pp", "enforce_eager=False", "enforce_eager=False, enforce_eager=True"),
+    ("pp", "served_model_name=m", "served_model_name=another"),
+    ("pp", "config: model='m'", "config: model='other'"),
+    ("dcp", "'model': 'm'", "'model': 'm', 'model_tag': 'another'"),
+    ("dcp", "'method': 'mtp'", "'method': 'mtp', 'num-speculative-tokens': 3"),
+    ("dcp", "'speculative_config':", "'spec_method': 'mtp', 'speculative_config':"),
+    ("pp", "'speculative_config':", "'spec_tokens': 4, 'speculative_config':"),
+    ("pp", "'speculative_config':", "'spec_model': 'another', 'speculative_config':"),
+    ("dcp", "'speculative_config': {", "'spec_model': 'm', 'speculative_config': {'model': 'm', "),
+    ("dcp", "'decode_context_parallel_size': 2", "'decode_context_parallel_size': 1"),
+    ("dcp", "decode_context_parallel_size=2", "decode_context_parallel_size=1"),
+    ("dcp", "dcp_comm_backend=ag_rs", "dcp_comm_backend=unknown"),
+    ("dcp", "TP1_DCP1_EP1", "TP1_DCP0_EP1"),
+    ("dcp", "world size 2", "world size 4"),
+    ("dcp", "'cudagraph_metrics': True", "'cudagraph_metrics': True, 'dcp_comm_backend': 'a2a'"),
+])
+def test_tp_ep_layout_binds_core_groups(layout, old, new):
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", layout)
+    assert old in log
+    bad = log.replace(old, new)
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(bad, bad, "m", layout, 2, 2, 3)
+
+
+@pytest.mark.parametrize("aliases", ["ci-m", ["ci-m", "secondary"], "", [], None])
+@pytest.mark.parametrize("spec", [
+    dict(spec_method="mtp", spec_tokens=3),
+    dict(spec_method="mtp", spec_tokens=3, spec_model="/model/m"),
+    dict(spec_method="mtp", speculative_config={"num-speculative-tokens": 3}),
+    dict(spec_tokens=3, speculative_config={"method": "mtp"}),
+])
+def test_tp_ep_layout_accepts_official_shorthand_and_binds_first_name(aliases, spec):
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("/model/m", "pp", aliases=aliases, spec=spec)
+    served = "ci-m" if aliases else "/model/m"
+    result = check_tp_ep_layout(log, log, served, "pp", 2, 2, 3)
+    assert result["served_model_name"] == served
+    assert result["model_path"] == "/model/m"
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(log, log, "secondary", "pp", 2, 2, 3)
+
+
+def test_dcp_reuses_tp_ranks_and_rejects_changed_workers():
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", "dcp", tp=4).replace("dcp_comm_backend=ag_rs", "dcp_comm_backend=a2a")
+    more = "(Worker_TP2_DCP0_EP2 pid=65) INFO decode\n"
+    result = check_tp_ep_layout(log, log + more, "m", "dcp", 2, 4, 3)
+    assert result["world_size"] == 4 and result["dcp_comm_backend"] == "a2a"
+    for change in (more.replace("pid=65", "pid=92"), more.replace("DCP0", "DCP1"),
+                   "(EngineCore pid=96) INFO restart\n", "Using DeepEPHTAll2AllManager all2all manager.\n"):
+        with pytest.raises(ValueError):
+            check_tp_ep_layout(log, log + change, "m", "dcp", 2, 4, 3)
+
+
+@pytest.mark.parametrize("layout,fault", [
+    ("tp", None), ("dp", None), ("pcp", None), ("pcp", "no_warning"),
+    ("pcp", "late_warning"), ("pcp", "other_pid"), ("pcp", "no_manager"),
+    ("dp", "missing_engine"), ("tp", "restart"), ("tp", "missing_chat"), ("tp", "unmarked"),
+    ("ifb", None), ("ifb", "missing_engine"), ("ifb", "no_manager"),
+    ("pp", None), ("dcp", None), ("pp", "missing_engine"), ("dcp", "extra_engine"),
+    ("pp", "wrong_alias_metrics"),
+])
+def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
+    from tools import vllm_evalscope as single
+
+    monkeypatch.chdir(tmp_path)
+    samples = SpeculativeWindowTests()
+    if layout == "pp":
+        samples.model = "ci-m"
+    make_run(tmp_path, model=samples.model, complete=True)
+    start, access, graph = _frontend_logs("python")
+    options = dict(model=samples.model, cudagraph_metrics=True,
+                   speculative_config=dict(method="mtp", num_speculative_tokens=3))
+    if layout == "tp":
+        options.update(tensor_parallel_size=8)
+    elif layout == "ifb":
+        options.update(data_parallel_size=8, enable_expert_parallel=True)
+        if fault != "no_manager":
+            start += "Using AgRsAll2AllManager all2all manager.\n"
+    elif layout in ("pcp", "dp"):
+        pcp = layout == "pcp"
+        options.update(enable_expert_parallel=True, prefill_context_parallel_size=8 if pcp else 1,
+                       data_parallel_size=1 if pcp else 8,
+                       all2all_backend="deepep_high_throughput" if pcp else "deepep_low_latency")
+        if fault != "no_manager":
+            start += f"Using DeepEP{'HT' if pcp else 'LL'}All2AllManager all2all manager.\n"
+    entry = f"[startup.py:96] non-default args: {options!r}\n"
+    composite = layout in ("pp", "dcp")
+    if composite:
+        name = "PP0_TP0_EP0" if layout == "pp" else "TP0_DCP0_EP0"
+        start = start.replace("Worker_TP0_EP0", f"Worker_{name}")
+        entry = (_tp_ep_startup("/model/m", layout, aliases=[samples.model, "secondary"],
+                                spec=dict(spec_method="mtp", spec_tokens=3))
+                 if layout == "pp" else _tp_ep_startup(samples.model, layout))
+    start += entry
+    if layout == "pcp":
+        warning = ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
+                   "Prefill context parallel (PCP) is enabled, which is incompatible with "
+                   "full CUDA graphs. Overriding cudagraph_mode to PIECEWISE.\n")
+        graph = "".join(line for line in graph.splitlines(keepends=True) if "| FULL |" not in line)
+        graph = graph.replace("FULL_AND_PIECEWISE", "PIECEWISE")
+        if fault == "late_warning":
+            graph = warning + graph
+        elif fault != "no_warning":
+            start += warning.replace("pid=42", "pid=94") if fault == "other_pid" else warning
+    delta = access * (31 if fault == "missing_chat" else 32) + graph + (entry if fault == "restart" else "")
+    engines = 8 if layout in ("dp", "ifb") else 1
+    ranks = range(engines - int(fault == "missing_engine") + int(fault == "extra_engine"))
+    Path("before").write_text("".join(samples.positions(i, 1, (0, 0, 0)) + _finished(samples.model, i, 0)
+                                      for i in ranks))
+    Path("after").write_text("".join(samples.positions(i, 5) + _finished(samples.model, i, 32 // engines)
+                                     for i in ranks))
+    if fault == "wrong_alias_metrics":
+        for path in (Path("before"), Path("after")):
+            path.write_text(path.read_text().replace("ci-m", "/model/m"))
+    if fault == "unmarked":
+        end = start + delta
+    else:
+        start, end = _marked_window(start, delta, "before", "after")
+    Path("start").write_text(start)
+    Path("end").write_text(end)
+    args = single.parse_args([".", "--model", samples.model, "--mtp-layout", layout,
+                              "--parallel-size", "2" if composite else "8", "--draft-width", "3",
+                              *(["--tensor-parallel-size", "2"] if composite else []),
+                              "--graph-logs", "start", "end",
+                              "--speculative-metrics", "before", "after"])
+    if fault:
+        with pytest.raises(ValueError):
+            single.passed(args, single.validate(args))
+        return
+    result = single.validate(args)
+    assert single.passed(args, result)
+    assert result["metric_round"] == "a" * 32
+    assert result["parallel"]["decode_engines"] == result["speculative"]["engines_checked"] == engines
+    if composite:
+        assert result["parallel"]["tensor_parallel_size"] == 2
+        world = 4 if layout == "pp" else 2
+        assert result["parallel"]["world_size"] == len(result["parallel"]["worker_pids"]) == world
+        assert result["parallel"]["engine_pid"] == 60
+        if layout == "dcp":
+            assert result["parallel"]["dcp_comm_backend"] == "ag_rs"
+    assert result["parallel"]["expected_graph_mode"] == (
+        "PIECEWISE" if layout == "pcp" else "FULL_AND_PIECEWISE")
+    assert result["chat_window"]["frontend"] == "python"
+
+
+@pytest.mark.parametrize("options", [
+    ["--parallel-size", "8"], ["--mtp-layout", "tp"],
+    ["--mtp-layout", "tp", "--parallel-size", "8", "--expected-graph-mode", "PIECEWISE"],
+    ["--mtp-layout", "tp", "--parallel-size", "8", "--expected-frontend", "rust"],
+    ["--mtp-layout", "pp", "--parallel-size", "2"],
+    ["--mtp-layout", "pp", "--parallel-size", "2", "--tensor-parallel-size", "1"],
+    ["--mtp-layout", "dcp", "--parallel-size", "2", "--tensor-parallel-size", "3"],
+    ["--mtp-layout", "tp", "--parallel-size", "2", "--tensor-parallel-size", "2"],
+    ["--tensor-parallel-size", "2"],
+])
+def test_eval_rejects_invalid_mtp_profile(options):
+    from tools.vllm_evalscope import parse_args
+
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["run", "--model", "m", "--graph-logs", "a", "b",
+                    "--speculative-metrics", "s", "t", "--draft-width", "3", *options])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("frontend", ["python", "rust"])
@@ -1172,12 +1709,15 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
     startup, access, rows = _frontend_logs(frontend)
     if missing in ("FULL", "PIECEWISE"):
         rows = "".join(line for line in rows.splitlines(keepends=True) if f"| {missing} |" not in line)
-    Path("graph.before").write_text(startup)
-    Path("graph.after").write_text(startup + access * 32 + rows)
-    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7))
+    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7)
+                                      + _finished(samples.model, 0, 1))
     accepted = (7, 6, 5, 4, 3, 2, 0 if missing == "last_acceptance" else 1)
-    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted))
-    report = dict(total=32, passed=32, truncated=[], empty_answers=[])
+    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted)
+                                     + _finished(samples.model, 0, 33))
+    start, end = _marked_window(startup, access * 32 + rows, "metrics.before", "metrics.after", frontend=frontend)
+    Path("graph.before").write_text(start)
+    Path("graph.after").write_text(end)
+    report = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=report))
     monkeypatch.setattr("sys.argv", ["check", ".", "--model", samples.model, *flags])
     if missing == "last_acceptance":
@@ -1232,8 +1772,9 @@ def test_evalscope_matrix_cli_duplicate_slot(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("fault", [
-    None, "missing", "duplicate", "reused_log", "frontend", "FULL", "PIECEWISE",
+    None, "missing", "duplicate", "reused_log", "reused_metrics", "frontend", "FULL", "PIECEWISE",
     "last_acceptance", "low_score", "thinking", "reasoning", "generation",
+    "swapped_metrics", "previous_run", "wrong_startup_alias",
 ])
 def test_hy41_dfly_matrix(tmp_path, fault):
     from tools.vllm_evalscope_matrix import check_matrix
@@ -1245,7 +1786,7 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         # A bad final window must fail even if the first three are valid.
         defect = fault if slot == "w8-rust" else None
         samples = SpeculativeWindowTests()
-        samples.model = "hy41-" + weight
+        samples.model = f"hy41-{weight}-{frontend}-{run}"
         root = eval_root / run
         make_run(root, defect if defect in ("low_score", "thinking", "reasoning") else None,
                  model=samples.model, complete=True)
@@ -1260,19 +1801,42 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         directory = log_root / run
         directory.mkdir(parents=True)
         # Reusing both snapshots keeps their prefix and frontend valid.
-        log_id = runs["w4-rust"] if defect == "reused_log" else run
-        startup = f"run={log_id}\n" + startup
-        (directory / "evalgraph.before").write_text(startup)
-        (directory / "evalgraph.after").write_text(startup + access * 32 + rows)
-        (directory / "eval.before").write_text(samples.positions(drafts=index, accepted=(0,) * 7))
+        alias = samples.model if defect != "wrong_startup_alias" else "another-run"
+        if "non-default args:" in startup:
+            startup = startup.replace("non-default args: {", f"non-default args: {{'served_model_name': ['{alias}'], ")
+        else:
+            startup = f"[startup.py:12] non-default args: {{'served_model_name': ['{alias}']}}\n" + startup
+        (directory / "eval.before").write_text(samples.positions(drafts=index, accepted=(0,) * 7)
+                                               + _finished(samples.model, 0, 0))
         accepted = (7, 6, 5, 4, 3, 2, 0 if defect == "last_acceptance" else 1)
-        (directory / "eval.after").write_text(samples.positions(drafts=index + 7, accepted=accepted))
+        (directory / "eval.after").write_text(samples.positions(drafts=index + 7, accepted=accepted)
+                                              + _finished(samples.model, 0, 32))
+        start, end = _marked_window(startup, access * 32 + rows, directory / "eval.before",
+                                    directory / "eval.after", frontend=frontend, round_id=f"{index:032x}")
+        for name, text in (("evalgraph.before", start), ("evalgraph.after", end)):
+            if defect == "reused_log":
+                text = (log_root / runs["w4-rust"] / name).read_text()
+            (directory / name).write_text(text)
+        if defect == "reused_metrics":
+            for name in ("eval.before", "eval.after"):
+                (directory / name).write_bytes((log_root / runs["w8-python"] / name).read_bytes())
+        if defect == "swapped_metrics":
+            for name in ("eval.before", "eval.after"):
+                peer = log_root / runs["w8-python"] / name
+                old = peer.read_bytes()
+                peer.write_bytes((directory / name).read_bytes())
+                (directory / name).write_bytes(old)
+        if defect == "previous_run":
+            for name in ("eval.before", "eval.after"):
+                path = directory / name
+                path.write_text(path.read_text().replace(run, "old-run"))
     if fault == "missing":
         del runs["w8-rust"]
     if fault == "duplicate":
         runs["w8-rust"] = runs["w8-python"]
     if fault:
-        errors = {"duplicate": "independent run directory", "reused_log": "reused graph window"}
+        errors = {"duplicate": "independent run directory", "reused_log": "reused graph window",
+                  "reused_metrics": "reused metric window"}
         with pytest.raises(ValueError, match=errors.get(fault)):
             check_matrix(HY41_MANIFEST, eval_root, log_root, runs)
         return
@@ -1280,7 +1844,7 @@ def test_hy41_dfly_matrix(tmp_path, fault):
     assert set(windows) == set(runs)
     for slot, report in windows.items():
         weight, frontend = slot.split("-")
-        assert report["model"] == "hy41-" + weight and report["passed"] == 32
+        assert report["model"] == f"hy41-{weight}-{frontend}-{runs[slot]}" and report["passed"] == 32
         assert report["generation"]["reasoning_effort"] == "high"
         assert all(row["reasoning_chars"] > 0 for row in report["results"])
         assert report["chat_window"]["frontend"] == frontend
@@ -1314,9 +1878,10 @@ def test_eval_frontend_binding(tmp_path, monkeypatch, capsys, frontend, fault):
         access = (access.replace("832898", "500") if frontend == "rust"
                   else "(APIServer pid=500) " + access)
     elif fault == "mixed_selection":
-        startup = other_startup.splitlines(keepends=True)[0] + startup
+        startup = next(line for line in other_startup.splitlines(keepends=True)
+                       if "Frontend selection:" in line) + startup
     elif fault == "missing_selection":
-        startup = startup.split("\n", 1)[1]
+        startup = "".join(line for line in startup.splitlines(keepends=True) if "Frontend selection:" not in line)
     elif fault == "tool_graph":
         graph = graph.replace("cuda_graph.py", "tool.py").replace("vllm_graph_worker.py", "tool.py")
     elif fault == "tool_row":
@@ -1366,56 +1931,389 @@ def test_frontend_binding_rejects_detached_worker_rows(foreign):
     # unlabelled table nor an extra row can prove a second dispatch mode.
     delta = access * 32 + graph.split("| 10 |", 1)[0] + "\n" + foreign
     window = _chat_window(delta, 32, check_source=True)
-    stats = graph_evidence(before + delta, previous_log=before)
-    assert stats["verdict"] == "PASS"
+    with pytest.raises(ValueError, match="invalid worker dispatch"):
+        graph_evidence(before + delta, previous_log=before)
+    # Independently require the frontend gate to reject detached records
+    # even if supplied with a valid summary from an intact window.
+    stats = graph_evidence(before + graph, previous_log=before)
     with pytest.raises(ValueError, match="worker"):
         _check_frontend("rust", before, delta, window, stats)
+
+
+@pytest.mark.parametrize("worker,rank,valid", [
+    ("Worker_PP1_TP0_EP0 pid=65", 2, True),
+    ("Worker_PP0_TP0_EP0 pid=63", 0, False),
+    ("Worker_PP0_TP0_EP0 pid=63", 2, False),
+    ("Worker_PP1_TP0_EP0 pid=65", 99, False),
+    ("Worker_PP1_TP1_EP1 pid=66", 2, False),
+    ("Worker_PP1_TP0_EP0 pid=63", 2, False),
+])
+def test_rust_eval_requires_pipeline_output_worker(tmp_path, monkeypatch, worker, rank, valid):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    samples = SpeculativeWindowTests()
+    make_run(tmp_path, model=samples.model, complete=True)
+    for i in (0, 1):
+        Path(f"d{i}").write_text(samples.scrape(0, i * 4, i * 3) + _finished(samples.model, 0, i * 32))
+    start, access, rows = _frontend_logs("rust", topology=False)
+    start = _tp_ep_startup(samples.model, "pp") + start.replace("Worker_TP0_EP0", "Worker_PP0_TP0_EP0")
+    rows = rows.replace("Worker_TP0_EP0 pid=63", worker).replace("rank=0", f"rank={rank}")
+    start, end = _marked_window(start, access * 32 + rows, "d0", "d1", frontend="rust")
+    Path("d.start").write_text(start)
+    Path("d.end").write_text(end)
+    args = suite.parse_args([".", "--model", samples.model, "--draft-width", "3",
+                             "--speculative-metrics", "d0", "d1", "--expected-decode-engines", "1",
+                             "--verify-chat-window", "--expected-frontend", "rust",
+                             "--graph-logs", "d.start", "d.end", "--expected-graph-mode", "FULL_AND_PIECEWISE"])
+    report = suite.validate(args)
+    if valid:
+        assert suite.passed(args, report)
+    else:
+        assert "graphs" not in report and "unverified_graphs" in report
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.passed(args, report)
+
+
+@pytest.mark.parametrize("check_chat", [False, True])
+@pytest.mark.parametrize("rank", [0, 9])
+def test_rust_worker_binding_without_frontend_hint(tmp_path, check_chat, rank):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, access, rows = _frontend_logs("rust")
+    before, after = tmp_path / "start", tmp_path / "end"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows.replace("rank=0", f"rank={rank}"))
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--graph-logs",
+                             str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--verify-chat-window"] if check_chat else []))
+    if rank:
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.passed(args, suite.validate(args))
+    else:
+        assert suite.passed(args, suite.validate(args))
+
+
+def test_rust_worker_topology_with_context_parallelism():
+    from tools.vllm_parallel_profile import worker_dispatches
+
+    start, _, rows = _frontend_logs("rust", dp=2)
+    start = (start.replace("non-default args: {", "non-default args: {'prefill_context_parallel_size': 2, "
+                           "'kernel_config': KernelConfig(moe_backend='auto'), ")
+             .replace("pipeline_parallel_size=1", "pipeline_parallel_size=2")
+             .replace("decode_context_parallel_size=1", "decode_context_parallel_size=2"))
+    worker = "Worker_DP1_PP1_PCP0_TP0_DCP0_EP4 pid=98"
+    start = start.replace("Worker_DP1_TP0_EP2 pid=98", worker)
+    rows = (rows.replace("Worker_DP0_TP0_EP0 pid=63", worker)
+            .replace("dp=0 rank=0", "dp=1 rank=4"))
+    assert worker_dispatches(start, rows) == {"1"}
+    for wrong in ("dp=0 rank=4", "dp=1 rank=2", "dp=01 rank=4"):
+        with pytest.raises(ValueError, match="graph worker"):
+            worker_dispatches(start, rows.replace("dp=1 rank=4", wrong))
+
+
+@pytest.mark.parametrize("check_chat", [False, True])
+@pytest.mark.parametrize("backend,source,valid", [
+    ("mp", "worker", True), ("mp", "engine", False), ("mp", "unknown", False),
+    ("mp", "multiple", False), ("mp", "warmup", False), ("uni", "engine", True),
+    ("uni", "worker", False), (None, "engine", True), ("external_launcher", "engine", False),
+])
+def test_single_rank_rust_executor_binding(tmp_path, check_chat, backend, source, valid):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, access, rows = _frontend_logs("rust")
+    options = {} if backend is None else {"distributed_executor_backend": backend}
+    start = (f"[startup.py:96] non-default args: {options!r}\n" + start.split("\n", 1)[1]
+             .replace("tensor_parallel_size=2", "tensor_parallel_size=1"))
+    engine, worker = "EngineCore pid=60", "Worker pid=63"
+    start = start.replace("Worker_TP0_EP0 pid=63", worker if backend == "mp" else engine)
+    rows = rows.replace("Worker_TP0_EP0 pid=63", engine if source == "engine" else worker)
+    if source == "unknown":
+        rows = rows.replace(worker, "Worker pid=64")
+    elif source == "multiple":
+        start += "(Worker pid=64) INFO 12-28 01:32:02 [model_runner.py:432] Loading model from scratch...\n"
+    elif source == "warmup":
+        start = start.replace(f"({worker}) ", "") + rows
+    before, after = tmp_path / "start", tmp_path / "end"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--graph-logs",
+                             str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--verify-chat-window", "--expected-frontend", "rust"] if check_chat else []))
+    if valid:
+        assert suite.passed(args, suite.validate(args))
+    elif check_chat:
+        report = suite.validate(args)
+        assert "graphs" not in report and "unverified_graphs" in report
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.passed(args, report)
+    else:
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.validate(args)
+
+
+def test_single_rank_rust_engine_process():
+    from tools.vllm_parallel_profile import worker_dispatches
+
+    start, _, rows = _frontend_logs("rust")
+    start = (start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 1")
+             .replace("tensor_parallel_size=2", "tensor_parallel_size=1")
+             .replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60"))
+    rows = rows.replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60")
+    assert worker_dispatches(start, rows) == {"0"}
+
+
+def test_dp_only_rust_dispatch_still_requires_worker_coordinates():
+    from tools.vllm_parallel_profile import worker_dispatches
+
+    start, _, rows = _frontend_logs("rust", dp=2)
+    start = (start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 1")
+             .replace("tensor_parallel_size=2", "tensor_parallel_size=1")
+             .replace("Worker_DP0_TP0_EP0", "Worker_DP0_EP0")
+             .replace("Worker_DP1_TP0_EP2", "Worker_DP1_EP1"))
+    rows = rows.replace("Worker_DP0_TP0_EP0", "Worker_DP0_EP0")
+    assert worker_dispatches(start, rows) == {"0"}
+    for source in ("Worker pid=63", "EngineCore_DP0 pid=60"):
+        with pytest.raises(ValueError, match="graph worker"):
+            worker_dispatches(start.replace("Worker_DP0_EP0 pid=63", source),
+                              rows.replace("Worker_DP0_EP0 pid=63", source))
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "conflict", "duplicate", "new_pid", "swapped_role", "relaunch", "duplicate_axis",
+])
+def test_rust_worker_rejects_conflicting_topology(fault):
+    from tools.vllm_parallel_profile import worker_dispatches
+
+    start, _, rows = _frontend_logs("rust")
+    if fault == "missing":
+        start = start.replace("Initializing a V1 LLM engine", "Unknown")
+    elif fault == "conflict":
+        start = start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 3")
+    elif fault == "duplicate":
+        start += "(Worker_TP0_EP0 pid=64) INFO loading model\n"
+    elif fault == "new_pid":
+        rows += "(Worker_TP0_EP0 pid=64) INFO loading model\n"
+    elif fault == "swapped_role":
+        rows += "(Worker_TP1_EP1 pid=63) INFO loading model\n"
+    elif fault == "relaunch":
+        rows += start
+    elif fault == "duplicate_axis":
+        start = start.replace("non-default args: {", "non-default args: {'tensor_parallel_size': 2, ")
+    with pytest.raises(ValueError, match="graph worker|startup arguments"):
+        worker_dispatches(start, rows)
 
 
 def test_frontend_binding_checks_all_output_workers():
     from tools.vllm_evalscope import _chat_window, _check_frontend
     from tools.vllm_model_suite import graph_evidence
 
-    before, access, graph = _frontend_logs("rust")
-    before += "(Worker_TP0_EP0 pid=98) INFO 12-28 01:31:50 [model_runner.py:472] Model loading took 5s\n"
-    second = graph.replace("pid=63", "pid=98")
+    before, access, graph = _frontend_logs("rust", dp=2)
+    second = graph.replace("Worker_DP0_TP0_EP0 pid=63", "Worker_DP1_TP0_EP2 pid=98")
     window = _chat_window(access * 32, 32, check_source=True)
     for dp in (0, 1):
         delta = access * 32 + graph + second.replace("dp=0", f"dp={dp}")
-        stats = graph_evidence(before + delta, previous_log=before)
         if dp:
+            stats = graph_evidence(before + delta, previous_log=before)
             _check_frontend("rust", before, delta, window, stats)
         else:
+            with pytest.raises(ValueError, match="invalid worker dispatch source"):
+                graph_evidence(before + delta, previous_log=before)
+            stats = graph_evidence(before + graph, previous_log=before)
             with pytest.raises(ValueError, match="ambiguous graph worker"):
                 _check_frontend("rust", before, delta, window, stats)
 
 
-def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("counts,dispatch,strict,valid", [
+    ((32,), (0, 7), False, False),  # Another startup worker supplies PIECEWISE.
+    ((32,), (7, 7), False, False),  # Original PID, both rows relabelled.
+    ((16, 16), (0, 1), True, True),
+    ((16, 16), (0, 0), True, False),
+    ((16, 16), (0, 0), False, True),
+    ((16, 0, 16), (0, 2), False, True),
+    ((16, 0, 16), (0, 1), False, False),  # Engine 1 exists but handled no requests.
+    (None, (0, 1), True, True),  # Mooncake, one P engine and two active D engines.
+    (None, (0, 7), True, False),
+])
+def test_rust_dispatch_matches_active_decode_engines(tmp_path, monkeypatch, counts, dispatch, strict, valid):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    samples = SpeculativeWindowTests()
+    if counts is None:
+        _layerwise_case(tmp_path)
+        options = ["--mooncake-metrics", "p0", "p1", "d0", "d1", "--prefill-logs", "p.start", "p.end",
+                   "--expected-decode-engines", "2"]
+    else:
+        make_run(tmp_path, model=samples.model, complete=True)
+        for step in (0, 1):
+            Path(f"d{step}").write_text("".join(
+                samples.scrape(i, step * 4 if count else 0, step * 3 if count else 0)
+                + _finished(samples.model, i, step * count) for i, count in enumerate(counts)))
+        options = ["--speculative-metrics", "d0", "d1", "--expected-decode-engines", str(len(counts))]
+    if strict:
+        options.append("--require-active-decode-engines")
+    start, access, graph = _frontend_logs("rust", dp=len(counts) if counts else 2)
+    full, piecewise = graph.splitlines(keepends=True)
+    if dispatch[0] != dispatch[1]:
+        idx = dispatch[1]
+        other = f"Worker_DP{idx}_TP0_EP{idx*2} pid={97+idx}"
+        if idx == 7:
+            start += f"({other}) INFO loading model\n"
+        piecewise = re.sub(r"Worker_(DP0_)?TP0_EP0 pid=63", other, piecewise)
+    rows = full.replace("dp=0", f"dp={dispatch[0]}") + piecewise.replace("dp=0", f"dp={dispatch[1]}")
+    start, end = _marked_window(start, access * 32 + rows, "d0", "d1", frontend="rust")
+    Path("d.start").write_text(start)
+    Path("d.end").write_text(end)
+    args = suite.parse_args([".", "--model", samples.model, "--draft-width", "3", *options,
+                             "--graph-logs", "d.start", "d.end", "--expected-graph-mode", "FULL_AND_PIECEWISE"])
+    report = suite.validate(args)
+    if valid:
+        assert suite.passed(args, report)
+    else:
+        with pytest.raises(ValueError, match="decode engine"):
+            suite.passed(args, report)
+
+
+def _prefill_access(frontend="python", *, bootstrap=True):
+    startup, access, _ = _frontend_logs(frontend)
+    startup = "".join(line for line in startup.splitlines(keepends=True)
+                      if "Graph capturing finished" not in line)
+    startup += ("(Worker_PCP0_EP0 pid=30) INFO [mooncake_connector.py:2419] "
+                "Initializing Mooncake Transfer Engine worker id\n")
+    if bootstrap:
+        startup += "INFO:     Started server process [30]\n"
+    return startup, access
+
+
+@pytest.mark.parametrize("fault", [
+    None, "empty", "missing", "extra", "http_error", "wrong_path", "restart", "foreign_pid",
+    "wrong_bootstrap", "wrong_rank", "mixed_pid", "no_selection", "worker_restart",
+])
+def test_plain_mooncake_prefill_access_window(tmp_path, monkeypatch, fault):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    _layerwise_case(tmp_path, full_only=False)
+    args = suite.parse_args([".", "--model", SpeculativeWindowTests.model,
+                             "--mooncake-metrics", "p0", "p1", "d0", "d1",
+                             "--prefill-logs", "p.start", "p.end", "--graph-logs", "d.start", "d.end",
+                             "--expected-graph-mode", "FULL_AND_PIECEWISE", "--expected-decode-engines", "2"])
+    startup, access = _prefill_access()
+    delta = access * 32
+    if fault == "empty":
+        delta = ""
+    elif fault == "missing":
+        delta = access * 31
+    elif fault == "extra":
+        delta += access
+    elif fault == "http_error":
+        delta = delta.replace("200 OK", "500 Internal Server Error", 1)
+    elif fault == "wrong_path":
+        delta = delta.replace("/v1/chat/completions", "/v1/completions", 1)
+    elif fault == "restart":
+        delta += "INFO:     Started server process [99]\n"
+    elif fault == "worker_restart":
+        delta += ("(Worker_PCP0_EP0 pid=91) INFO [mooncake_connector.py:2419] "
+                  "Initializing Mooncake Transfer Engine worker 1\n")
+    elif fault == "foreign_pid":
+        startup = startup.replace("process [42]", "process [44]")
+    elif fault == "wrong_bootstrap":
+        startup = startup.replace("process [30]", "process [31]")
+    elif fault == "wrong_rank":
+        startup = startup.replace("PCP0_EP0", "PCP1_EP1")
+    elif fault == "mixed_pid":
+        delta = "(APIServer pid=99) " + delta
+    elif fault == "no_selection":
+        startup = startup.replace("Frontend selection:", "Unknown:")
+    marked = _marked_window(startup, delta, *args.mooncake_metrics[:2])
+    for path, text in zip(args.prefill_logs, marked):
+        path.write_text(text)
+    if fault:
+        with pytest.raises(ValueError):
+            suite.validate(args)
+    else:
+        report = suite.validate(args)
+        assert suite.passed(args, report)
+        assert report["mooncake"]["prefill_chat_window"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("frontend,bootstrap", [("python", True), ("python", False), ("rust", True)])
+def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, capsys, frontend, bootstrap):
     from tools import vllm_evalscope, vllm_mooncake_probe
 
     before, after = tmp_path / "before", tmp_path / "after"
     start, access, rows = _frontend_logs("python")
+    metrics = [tmp_path / name for name in ("p0", "p1", "d0", "d1")]
+    for path in metrics:
+        path.write_text(path.name)
+    start, end = _marked_window(start, access * 32 + rows, *metrics[-2:])
     before.write_text(start)
-    after.write_text(start + access * 32 + rows)
-    summary = dict(total=32, passed=32, truncated=[], empty_answers=[])
+    after.write_text(end)
+    prefill = tmp_path / "p.start", tmp_path / "p.end"
+    p_start, p_access = _prefill_access(frontend, bootstrap=bootstrap)
+    marked = _marked_window(p_start, p_access * 32, *metrics[:2], frontend=frontend)
+    for path, text in zip(prefill, marked):
+        path.write_text(text)
+    summary = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=summary))
-    monkeypatch.setattr(vllm_evalscope, "inspect_mooncake", Mock(return_value={}))
-    receipts = Mock(return_value={"requests": 32})
+    distribution = {str(i): 4 for i in range(8)}
+    window = {"decode": {"requests_per_engine": distribution}}
+    monkeypatch.setattr(vllm_evalscope, "inspect_mooncake", Mock(return_value={"request_window": window}))
+    receipts = Mock(return_value={"requests": 32, "requests_per_engine": distribution})
     monkeypatch.setattr(vllm_mooncake_probe, "dspark_receipt_window", receipts, raising=False)
     flags = ["check", ".", "--model", "served", "--verify-dspark-receipts",
              "--graph-logs", str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE",
-             "--mooncake-metrics", "p0", "p1", "d0", "d1", "--draft-width", "5",
+             "--prefill-logs", *map(str, prefill),
+             "--mooncake-metrics", *map(str, metrics), "--draft-width", "5",
              "--verify-chat-window", "--expected-decode-engines", "8"]
     monkeypatch.setattr("sys.argv", flags)
     vllm_evalscope.main()
-    assert json.loads(capsys.readouterr().out)["mooncake"]["dspark_receipts"] == {"requests": 32}
-    receipts.assert_called_once_with(start, start + access * 32 + rows,
+    result = json.loads(capsys.readouterr().out)["mooncake"]
+    assert result["prefill_chat_window"]["successful_chat"] == 32
+    assert result["prefill_chat_window"]["frontend"] == frontend
+    assert result["dspark_receipts"] == receipts.return_value
+    receipts.assert_called_once_with(start, end,
                                      expected_requests=32, expected_decode_engines=8)
+    reused = vllm_evalscope.parse_args(flags[1:])
+    reused.prefill_logs = reused.graph_logs
+    reused.mooncake_metrics = metrics[2:] * 2
+    with pytest.raises(ValueError, match="distinct endpoint"):
+        vllm_evalscope.validate(reused)
+    metrics[1].write_bytes(b"another producer")
+    with pytest.raises(ValueError, match="metric"):
+        vllm_evalscope.main()
+    metrics[1].write_text(metrics[1].name)
+    receipts.return_value = {"requests": 32, "requests_per_engine": {**distribution, "0": 3, "1": 5}}
+    with pytest.raises(ValueError, match="per-engine request"):
+        vllm_evalscope.main()
     for trim in (2, 3, 5):
         monkeypatch.setattr("sys.argv", flags[:-trim])
         with pytest.raises(SystemExit):
             vllm_evalscope.main()
         assert "--verify-dspark-receipts requires" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "metrics_only", "graph_only"])
+def test_prefill_log_requirements(tmp_path, capsys, fault):
+    from tools.vllm_evalscope import parse_args
+
+    if fault == "duplicate":
+        args = _layerwise_case(tmp_path) + ["--prefill-logs", "p0", "p1"]
+    else:
+        args = ["run", "--model", "m"]
+        if fault != "missing":
+            args.extend(["--prefill-logs", "p0", "p1"])
+        if fault != "metrics_only":
+            args.extend(["--graph-logs", "d0", "d1", "--expected-graph-mode", "FULL"])
+        if fault != "graph_only":
+            args.extend(["--mooncake-metrics", "m0", "m1", "m2", "m3"])
+    with pytest.raises(SystemExit) as exc:
+        parse_args(args)
+    assert exc.value.code == 2
+    assert "--prefill-logs" in capsys.readouterr().err.split("error:")[-1]
 
 
 def test_eval_graph_failure_preserves_isolated_shapes(tmp_path, monkeypatch, capsys):
@@ -1559,6 +2457,37 @@ def test_mooncake_expected_decode_engines_requires_positive_integer(value):
 
     with pytest.raises(ValueError, match="positive integer"):
         inspect_mooncake([], expected_decode_engines=value)
+
+
+@pytest.mark.parametrize("fault", [None, "unlabeled", "other", "epoch", "missing"])
+def test_eval_mooncake_requires_metric_source_even_without_engine_count(tmp_path, fault):
+    from tools import vllm_evalscope as single
+
+    model = "/models/model"
+    make_run(tmp_path, complete=True)
+    paths = _dspark_window(tmp_path, model_name="other" if fault == "other" else model)
+    if fault == "unlabeled":
+        paths = _mooncake_window(tmp_path, 256)
+    elif fault == "epoch":
+        for i, path in enumerate(paths):
+            path.write_text(f"process_start_time_seconds {100 + int(i == 3)}\n" + path.read_text())
+    elif fault == "missing":
+        paths[-1].write_text("".join(line for line in paths[-1].read_text().splitlines(True)
+                                     if not line.startswith("vllm:request_generation_tokens_")))
+    args = single.parse_args([str(tmp_path), "--model", model,
+                              "--mooncake-metrics", *map(str, paths), "--transfers-per-task", "8"])
+    if fault in ("other", "epoch", "missing"):
+        with pytest.raises(ValueError, match="model_name|origin changed|missing metric"):
+            single.validate(args)
+        return
+    result = single.validate(args)
+    assert single.passed(args, result) is (fault is None)
+    if not fault:
+        counts = result["mooncake"]["request_window"]["decode"]
+        assert counts["requests"] == 32 and counts["output_tokens"] == 96
+        assert counts["requests_per_engine"]["0"] == 16
+    else:
+        assert "unverified_metrics" in result
 
 
 def test_mooncake_explicit_two_transfers_preserves_accuracy_gate(tmp_path, monkeypatch, capsys):

@@ -27,6 +27,8 @@ VERIFIED_POS = "spec_decode_num_verified_tokens_per_pos_total"
 SPEC_COUNTERS = (DRAFTS, DRAFT_TOKENS, ACCEPTED)
 TRANSFER_COUNTERS = (BYTES, TRANSFERS, EXTERNAL, *ERRORS)
 _GAUGES = ("num_requests_running", "num_requests_waiting")
+_REQUESTS = ("request_generation_tokens_count", "request_generation_tokens_sum")
+_BUCKET = "request_generation_tokens_bucket"
 _LABEL = re.compile(r'\s*([A-Za-z_]\w*)\s*=\s*("(?:[^"\\]|\\.)*")\s*(?:,|$)')
 
 
@@ -121,6 +123,8 @@ class _Snapshot(dict):
     def __init__(self):
         super().__init__()
         self.engines = {}
+        # Optional in Rust and multiprocess exporters.
+        self.origins = {}
 
 
 def _labels(raw):
@@ -135,18 +139,27 @@ def _labels(raw):
     return labels
 
 
-def metrics(text, *, position_width=None):
+def metrics(text, *, position_width=None, request_window=False):
     values = _Snapshot()
     aggregate = False
     counters = (*TRANSFER_COUNTERS, *SPEC_COUNTERS, *_GAUGES)
+    if request_window:
+        counters += (*_REQUESTS, _BUCKET)
     if position_width is not None:
         counters += (VERIFIED, ACCEPTED_POS, VERIFIED_POS)
     for line in text.splitlines():
+        if line.startswith("process_start_time_seconds "):
+            stamp = float(line.partition(" ")[2])
+            if not math.isfinite(stamp) or stamp <= 0 or "process" in values.origins:
+                raise ValueError("invalid metric process start time")
+            values.origins["process"] = stamp
+            continue
         if not line.startswith("vllm:"):
             continue
         key, raw = line.rsplit(None, 1)
         name, sep, tags = key[5:].partition("{")
-        if name not in counters:
+        created = name == "request_generation_tokens_created"
+        if name not in counters and not created:
             continue
         if sep and not tags.endswith("}"):
             raise ValueError(f"invalid metric labels {name}")
@@ -161,6 +174,19 @@ def metrics(text, *, position_width=None):
         value = float(raw)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"invalid counter {name}")
+        if created:
+            identity = (labels.get("model_name"), engine)
+            if not value or identity in values.origins:
+                raise ValueError("invalid request histogram origin")
+            values.origins[identity] = value
+            continue
+        if name in (*_REQUESTS, _BUCKET) and not value.is_integer():
+            raise ValueError(f"non-integral counter {name}")
+        if name == _BUCKET:
+            bound = float(labels.get("le", "nan"))
+            if not bound >= 0:
+                raise ValueError("invalid request bucket")
+            name = f"{_BUCKET}:{bound}"
         if position_width is not None and name in (*SPEC_COUNTERS, VERIFIED, ACCEPTED_POS, VERIFIED_POS):
             if not value.is_integer():
                 raise ValueError(f"non-integral token counter {name}")
@@ -191,6 +217,8 @@ def check_engines(before, after, *, side="decode", expected_engines=None,
     """Check the managed engines, not the number of physical worker ranks."""
     start = getattr(before, "engines", {})
     end = getattr(after, "engines", {})
+    if getattr(before, "origins", {}) != getattr(after, "origins", {}):
+        raise ValueError(f"{side} metric origin changed during the request window")
     if start.keys() != end.keys():
         raise ValueError(f"{side} metric engine set changed")
     strict = require_idle or expected_engines is not None or expected_model is not None
@@ -244,6 +272,44 @@ def _engine_deltas(before, after, counters, side):
         yield delta
 
 
+def request_window(before, after, *, side, requests, output_lengths=None, require_active=False):
+    """Match completed requests and token usage, independent of draft or RDMA counters."""
+    # Respect the service's actual bucket boundaries (Python and Rust differ).
+    bounds = {k: float(k.partition(":")[2]) for k in before if k.startswith(_BUCKET + ":")}
+    if bounds.keys() != {k for k in after if k.startswith(_BUCKET + ":")}:
+        raise ValueError(f"{side} request histogram buckets changed")
+    buckets = sorted(bounds, key=bounds.get)
+    if buckets and bounds[buckets[-1]] != math.inf:
+        raise ValueError(f"{side} request histogram missing +Inf bucket")
+    total = tokens = 0
+    counts = {}
+    deltas = _engine_deltas(before, after, (*_REQUESTS, *buckets), side)
+    for identity, delta in zip(before.engines, deltas, strict=True):
+        _, engine = identity
+        # Opposing errors can cancel across engines, or across the two scrapes.
+        for phase, values in (("before", before.engines[identity]), ("after", after.engines[identity]),
+                              ("delta", delta)):
+            cumulative = [values[key] for key in buckets]
+            if cumulative and (cumulative != sorted(cumulative) or cumulative[-1] != values[_REQUESTS[0]]):
+                raise ValueError(f"invalid {side} engine {engine} request buckets at {phase}")
+        count, generated = (int(delta[name]) for name in _REQUESTS)
+        if ((require_active and not count) or (not count and generated)
+                or (output_lengths is not None and generated < count)):
+            raise ValueError(f"invalid {side} per-engine request activity")
+        total += count
+        tokens += generated
+        counts[engine] = count
+    if total != requests:
+        raise ValueError(f"{side} request count mismatch: observed {total}, expected {requests}")
+    if output_lengths is not None:
+        if len(output_lengths) != requests or tokens != sum(output_lengths):
+            raise ValueError(f"{side} output tokens differ from scored responses")
+        for key, bound in bounds.items():
+            if after[key] - before[key] != sum(length <= bound for length in output_lengths):
+                raise ValueError(f"{side} request bucket {bound} differs from scored responses")
+    return dict(requests=total, output_tokens=tokens, requests_per_engine=counts)
+
+
 def speculative_deltas(before, after, width):
     """Only attribute decode work observed between the two snapshots."""
     if width < 1:
@@ -287,7 +353,23 @@ def check_draft_baseline(text, *, model, draft_width, expected_decode_engines=1)
                                  "and take a new idle snapshot before evaluation")
 
 
-def draft_position_deltas(before, after, width):
+def check_mtp_receipt(stats, width):
+    """Recheck a fixed-width MTP activity receipt, including rarely accepted tails."""
+    drafts = stats["drafts"]
+    accepted = stats["accepted_by_position"]
+    verified = stats["verified_by_position"]
+    if (type(width) is not int or width < 1 or not isinstance(accepted, list)
+            or not isinstance(verified, list) or len(accepted) != width or len(verified) != width
+            or any(type(n) is not int for n in (
+                drafts, stats["draft_tokens"], stats["accepted_tokens"], *accepted, *verified))
+            or drafts < 1 or stats["draft_tokens"] != width * drafts
+            or not 0 < sum(accepted) == stats["accepted_tokens"]
+            or verified != [drafts] * width
+            or any(not 0 <= n <= prev for n, prev in zip(accepted, [drafts] + accepted))):
+        raise ValueError("invalid MTP position evidence")
+
+
+def draft_position_deltas(before, after, width, *, require_all_accepted=True):
     """Check a fixed-width draft window per engine before merging position totals."""
     positions = range(width)
     accepted = [0] * width
@@ -302,7 +384,7 @@ def draft_position_deltas(before, after, width):
                 raise ValueError(f"inconsistent draft counters at position {i}")
             accepted[i] += a[i]
             verified[i] += v[i]
-    if not all(accepted):
+    if require_all_accepted and not all(accepted):
         raise ValueError("not all draft positions were accepted in the window")
     return {"accepted_by_position": accepted, "verified_by_position": verified}
 

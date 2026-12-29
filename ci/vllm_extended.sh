@@ -65,7 +65,7 @@ case "$1" in
     unset VLLM_PLUGINS
     export HCU_ADAPTER_HOST=none
     python3 -m tools.vllm_model_suite --manifest tests/manifests/vllm_pp_mtp_v036.json \
-      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs "${model_args[@]}" \
+      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs --probe-logprobs "${model_args[@]}" \
       "q36-${1#vllm-pp-mtp-}-pp2-tp2-ep-mtp3"
     exit 0
     ;;

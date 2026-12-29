@@ -113,7 +113,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     def test_v036_matrix_rank_count_and_cli(self):
         manifest = suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json")
         cases = suite.load_models(manifest)
-        self.assertEqual([suite.worker_count(c) for c in cases], [1, 1, 2, 1, 2, 2, 2, 2, 2, 1, 1])
+        self.assertEqual([suite.worker_count(c) for c in cases if not c.get("explicit_only")],
+                         [1, 1, 2, 1, 2, 2, 2, 2, 2, 1, 1])
         by_id = {case["id"]: case for case in cases}
         for axis in ("pcp", "dcp"):
             name = f"{axis}2-ep-mtp3"
@@ -429,6 +430,98 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             cmd = suite.server_argv(case, "/model", 8000, "test")
             self.assertEqual(cmd[cmd.index("--attention-backend") + 1], "FLASH_ATTN")
 
+    def test_rust_attention_matrix_checks_worker_tables(self):
+        cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_hcu_v036.json"))
+        selected = {c["id"]: c for c in cases if c.get("verify_dense_attention")}
+        self.assertEqual(set(selected), {"rust-triton", "rust-flash", "rust-triton-graph", "rust-flash-graph"})
+        for mid, case in selected.items():
+            backend = "FLASH_ATTN" if "flash" in mid else "TRITON_ATTN"
+            self.assertTrue(case["rust"])
+            self.assertEqual(case["attention_backend"], backend)
+            self.assertEqual(bool(case.get("eager")), not mid.endswith("-graph"))
+            self.assertEqual(suite.worker_count(case), 1)
+            self.assertEqual(case["path"], selected["rust-triton"]["path"])
+            base = ("Frontend selection: frontend=rust mode=forced\nLaunching Rust frontend\n"
+                    "Initializing a V1 LLM engine dtype=torch.bfloat16,\n"
+                    f"(EngineCore pid=17) INFO attention | 4 | {backend} | visual.blocks.[0-3].attn.attn\n")
+            row = f"(EngineCore pid=17) INFO attention | 28 | {backend} | model.layers.[0-27].self_attn.attn\n"
+            self.assertEqual(suite.runtime_evidence(case, base + row, {})["dense_attention"], backend)
+            for bad in ("", row.replace(backend, "OTHER"), row + row.replace(backend, "OTHER")):
+                with self.assertRaisesRegex(suite.SuiteError, "dense attention"):
+                    suite.runtime_evidence(case, base + bad, {})
+
+    def test_explicit_attention_uses_language_rows_and_resolved_kv(self):
+        case = dict(attention_backend="FLASH_ATTN", kv_cache_dtype="fp8_e5m2")
+        base = ("Initializing a V1 LLM engine kv_cache_dtype=fp8_e5m2\n"
+                "--attention-backend FLASH_ATTN\n"
+                "(EngineCore pid=9) attention | 4 | FLASH_ATTN [kv_cache=fp8_e5m2] | visual.blocks.[0-3].attn\n"
+                "(EngineCore pid=9) attention | 3 | GDN_ATTN | language_model.model.layers.[2-4].linear_attn\n")
+        row = ("(EngineCore pid=9) attention | 5 | FLASH_ATTN [kv_cache=fp8_e5m2] | "
+               "visual.blocks.[0].attn, language_model.model.layers.[0-1, 5-6].self_attn.attn\n")
+        other = "  attention | 1 | FLASH_ATTN | model.layers.7.self_attn.attn\n"
+        suite.runtime_evidence(case, base + row + other, {})
+        for invalid in ("", other, row.replace("FLASH_ATTN", "TRITON_ATTN"),
+                        row + other.replace("FLASH_ATTN", "TRITON_ATTN"),
+                        row + row.replace("fp8_e5m2", "fp8_e4m3"),
+                        row.replace("5 |", "0 |"), row.replace("self_attn.attn", "self_attn.indexer")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(suite.SuiteError, "attention"):
+                suite.runtime_evidence(case, base + invalid, {})
+
+    def test_native_and_mla_inventory_can_be_partial_across_pipeline_stages(self):
+        for backend in ("TRITON_ATTN", "TRITON_MLA", "FLASHMLA", "FLASHMLA_SPARSE"):
+            with self.subTest(backend=backend):
+                case = dict(pp=2, attention_backend=backend)
+                leaf = "attn" if backend == "TRITON_ATTN" else "mla_attn.mla_attn"
+                log = ""
+                label = ""
+                if backend == "FLASHMLA_SPARSE":
+                    case["kv_cache_dtype"] = "fp8_ds_mla"
+                    log = "Initializing a V1 LLM engine kv_cache_dtype=fp8_ds_mla\n"
+                    label = " [kv_cache=fp8_ds_mla]"
+                row = (f"(Worker_PP0_TP0_EP0 pid=17) INFO attention | 16 | {backend}{label} | "
+                       f"model.layers.[0-15].self_attn.{leaf}\r\n")
+                draft = row.replace("PP0", "PP1").replace("].self_attn", "].mtp_block.self_attn")
+                suite.runtime_evidence(case, log + row, {})
+                suite.runtime_evidence(case, log + row + draft, {})
+                for invalid in (draft, row + draft.replace(backend, "WRONG"),
+                                row + row.replace("PP0", "PP1").replace(backend, "WRONG")):
+                    with self.assertRaisesRegex(suite.SuiteError, "attention"):
+                        suite.runtime_evidence(case, log + invalid, {})
+
+    def test_packed_mla_requires_kv_on_every_target_and_verified_draft(self):
+        case = dict(attention_backend="FLASHMLA_SPARSE", kv_cache_dtype="fp8_ds_mla")
+        config = "Initializing a V1 LLM engine kv_cache_dtype=fp8_ds_mla\n"
+        row = "(Worker_TP0_EP0 pid=17) INFO attention | "
+        backend = "FLASHMLA_SPARSE [kv_cache=fp8_ds_mla] | model.layers."
+        target = row + "78 | " + backend + "[0-77].self_attn\n"
+        draft = row + "1 | " + backend + "[78].mtp_block.self_attn\n"
+        untagged = target.replace(" [kv_cache=fp8_ds_mla]", "")
+        suite.runtime_evidence(case, config + target, {})
+        for text in (target + untagged, untagged + target, untagged + draft, draft):
+            with self.subTest(text=text), self.assertRaisesRegex(suite.SuiteError, "attention"):
+                suite.runtime_evidence(case, config + text, {})
+        case.update(id="packed", path="local", tp=2, mtp=3, verify_mtp_attention=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            for kv in ("auto", "fp8_ds_mla"):
+                manifest.write_text(json.dumps({"schema_version": 1, "models": [dict(case, kv_cache_dtype=kv)]}))
+                if kv == "auto":
+                    with self.assertRaisesRegex(suite.SuiteError, "verify_mtp_attention"):
+                        suite.load_models(manifest)
+                else:
+                    suite.load_models(manifest)
+        prefixed = target.replace("model.layers.", "language_model.model.layers.")
+        for text in (target + draft, draft + target, prefixed + draft):
+            self.assertEqual(suite.runtime_evidence(case, config + text, {})["mtp_attention"],
+                             {"target": "FLASHMLA_SPARSE", "draft": "FLASHMLA_SPARSE"})
+        for text in (target, draft, target + untagged + draft,
+                     target + draft + untagged.replace(row, "  attention | "),
+                     target + draft + draft.replace(" [kv_cache=fp8_ds_mla]", ""),
+                     target + draft.replace("pid=17", "pid=18"), target + draft.replace("mtp_block.", ""),
+                     target + draft.replace("fp8_ds_mla", "fp8_e4m3")):
+            with self.subTest(text=text), self.assertRaisesRegex(suite.SuiteError, "attention"):
+                suite.runtime_evidence(case, config + text, {})
+
     def test_mtp_attention_requires_target_and_draft_rows(self):
         case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
         prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
@@ -460,6 +553,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaisesRegex(suite.SuiteError, "observed TRITON_ATTN"):
                 suite.runtime_evidence(case, tagged.replace("FLASH_ATTN", "TRITON_ATTN", 1), {})
         self.assertNotIn("mtp_attention", suite.runtime_evidence({"mtp": 3}, visual, {}))
+
+    def test_dense_attention_requires_explicit_backend_and_no_mtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for change in ({}, dict(mtp=3, attention_backend="FLASH_ATTN"),
+                           dict(attention_backend="TRITON_MLA"), dict(verify_dense_attention="yes")):
+                model = dict(id="probe", path="local", tp=1, verify_dense_attention=True)
+                model.update(change)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(change=change), self.assertRaisesRegex(suite.SuiteError, "verify_dense_attention"):
+                    suite.load_models(path)
 
     def test_mtp_attention_needs_explicit_dense_backend_and_positive_width(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -648,12 +752,30 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for case in cases:
             for eager in (True, False):
                 cmd = suite.server_argv(dict(case, verify_graphs=True, eager=eager), "/model", 8000, "test")
+                self.assertEqual(cmd.count("--enable-auto-tool-choice"), 0 if case.get("rust") else 1)
+                self.assertEqual(cmd[-2:], ["--tool-call-parser", "qwen3_coder"])
                 self.assertEqual("--cudagraph-metrics" in cmd, not eager)
                 observe = not eager and case.get("rust", False)
                 self.assertEqual("--worker-extension-cls" in cmd, observe)
                 if observe:
                     self.assertEqual(cmd[cmd.index("--worker-extension-cls") + 1],
                                      "tools.vllm_graph_worker.GraphDispatchWorker")
+
+    def test_pp_mtp_legacy_auto_tool_choice_is_optional_only_for_rust(self):
+        args = ("/model", 8000, "test")
+        case = dict(tp=2, pp=2, rust=False, tool_probe={"parser": "qwen3_coder"})
+        cmd = suite.server_argv(case, *args)
+        self.assertEqual(cmd[-3:], ["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"])
+        current = cmd[:-3] + cmd[-2:]
+        self.assertFalse(suite.launch_matches(case, current, *args))
+        rust = dict(case, rust=True)
+        self.assertTrue(suite.launch_matches(rust, current, *args))
+        self.assertTrue(suite.launch_matches(rust, cmd, *args))
+        self.assertFalse(suite.launch_matches(rust, current + ["--enable-auto-tool-choice"], *args))
+        plain = dict(tp=2, pp=2, rust=True)
+        cmd = suite.server_argv(plain, *args)
+        self.assertNotIn("--tool-call-parser", cmd)
+        self.assertFalse(suite.launch_matches(plain, cmd + ["--enable-auto-tool-choice"], *args))
 
     def test_pp_mtp_defaults_cannot_replace_model_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -732,6 +854,66 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                         suite.has_fp8_weights(root, expected="bf16")
                     with self.assertRaises(suite.SuiteError):
                         kv._bf16_weights(root)
+
+    def test_w4a8_allows_int8_only_in_verified_mtp_experts(self):
+        def group(bits, fmt):
+            return dict(format=fmt, targets=["RoutedExperts" if bits == 4 else "Linear"],
+                        weights=dict(type="int", num_bits=bits, strategy="channel",
+                                     dynamic=False, symmetric=True),
+                        input_activations=dict(type="int", num_bits=8, strategy="token",
+                                               dynamic=True, symmetric=True))
+
+        groups = dict(main=group(4, "pack-quantized"), draft=group(8, "int-quantized"))
+        ct = dict(quant_method="compressed-tensors", quantization_status="compressed", config_groups=groups)
+        text = dict(num_hidden_layers=3, num_nextn_predict_layers=1, n_routed_experts=2,
+                    first_k_dense_replace=2, moe_layer_freq=1, quantization_config=ct)
+
+        def rows(layer, packed):
+            fields = ([("weight_packed", "I32"), ("weight_shape", "I32"), ("weight_scale", "BF16")]
+                      if packed else [("weight", "I8"), ("weight_scale", "F32")])
+            return [(f"{layer}.mlp.experts.{e}.{proj}_proj.{field}", dtype)
+                    for e in range(2) for proj in ("gate", "up", "down") for field, dtype in fields]
+
+        main = rows("model.layers.2", True)
+        draft = rows("model.layers.3", False)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(suite, "_device_arches") as probe:
+            root = Path(tmp)
+
+            def check(config, headers, fmt="w4a8"):
+                (root / "config.json").write_text(json.dumps(config))
+                with patch.object(suite, "_tensor_dtypes", return_value=iter(headers)) as read:
+                    self.assertFalse(suite.check_placement(root, {}, 8, expected=fmt))
+                    read.assert_called_once_with(root)
+
+            check(text, main + draft)
+            check(dict(text, num_nextn_predict_layers=2), main + draft + rows("model.layers.4", False))
+            with self.assertRaises(suite.SuiteError):
+                suite.expert_weight_format(text, {"packed:I32", "I8"})
+            with self.assertRaises(suite.SuiteError):
+                check(text, rows("model.layers.2", False) + rows("model.layers.3", True))
+            nested = dict(num_hidden_layers=3, mtp_num_hidden_layers=1, num_experts=2)
+            check(dict(text_config=nested, quantization_config=ct),
+                  rows("model.language_model.layers.2", True) + rows("mtp.layers.0", False))
+            for bad in (draft[:-1], draft[:-2], draft + draft[:1], draft + rows("model.layers.4", False),
+                        rows("model.layers.1", False), rows("other.layers.3", False),
+                        [(draft[0][0], "BF16")] + draft[1:], draft + [("other.weight", "F8_E4M3")],
+                        [(draft[1][0], "I32")] + draft[:1] + draft[2:],
+                        draft + rows("model.layers.3", True)):
+                with self.subTest(keys=len(bad)), self.assertRaises(suite.SuiteError):
+                    check(text, main + bad)
+            for config in (dict(text, num_nextn_predict_layers=0), dict(text, n_routed_experts=3),
+                           dict(text, num_hidden_layers=True), dict(text, first_k_dense_replace=1),
+                           dict(text, mtp_num_hidden_layers=2),
+                           dict(text, quantization_config=dict(ct, config_groups=dict(
+                               groups, draft=dict(groups["draft"], targets=[])))),
+                           dict(text, quantization_config=dict(ct, config_groups={"main": groups["main"]}))):
+                with self.subTest(config=config), self.assertRaises(suite.SuiteError):
+                    check(config, main + draft)
+            with self.assertRaises(suite.SuiteError):
+                check(text, main + draft, "w8a8")
+            with self.assertRaises(suite.SuiteError):
+                check(text, main[:-1] + draft)
+            probe.assert_not_called()
 
     def test_w8a8_requires_channel_int8_with_matching_scales_before_launch(self):
         weights = dict(type="int", num_bits=8, strategy="channel", dynamic=False, symmetric=True)
@@ -879,8 +1061,11 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     @staticmethod
     def _mtp_metrics(drafts=6, positions=(5, 3, 1), name="ci-test"):
         labels = f'engine="0",model_name="{name}"'
-        counts = {"drafts": drafts, "draft_tokens": drafts * 3, "accepted_tokens": sum(positions)}
+        counts = {"drafts": drafts, "draft_tokens": drafts * 3,
+                  "accepted_tokens": sum(positions), "verified_tokens": drafts * 3}
         rows = [f"vllm:spec_decode_num_{key}_total{{{labels}}} {n}" for key, n in counts.items()]
+        rows += [f'vllm:spec_decode_num_verified_tokens_per_pos_total{{{labels},position="{i}"}} {drafts}'
+                 for i in range(3)]
         rows += [f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{{labels},position="{i}"}} {n}'
                  for i, n in enumerate(positions)]
         rows += [f"vllm:num_requests_{key}{{{labels}}} 0" for key in ("running", "waiting")]
@@ -897,6 +1082,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         receipt = suite.mtp_evidence(case, log, before, after)
         self.assertEqual((receipt["drafts"], receipt["draft_tokens"], receipt["accepted_tokens"]), (4, 12, 6))
         self.assertEqual(receipt["accepted_by_position"], [3, 2, 1])
+        self.assertEqual(receipt["verified_by_position"], [4, 4, 4])
         self.assertEqual(receipt["pp_ranks"], [0, 1])
         config = log.splitlines()[0] + "\n"
         workers = "\n".join(f"(Worker_PP{pp}_TP{tp}_EP{tp} pid={100 + pp * 2 + tp}) INFO"
@@ -918,12 +1104,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for end, reason in (
             (self._mtp_metrics(2, (2, 1, 0)), "no speculative decoding"),
             (self._mtp_metrics(1, (1, 0, 0)), "counter reset"),
-            (metrics.replace("} 18", "} 17"), "draft width"),
+            (metrics.replace("} 18", "} 17", 1), "draft width"),
             (self._mtp_metrics(6, (2, 1, 0)), "missing acceptance"),
-            (self._mtp_metrics(6, (5, 0, 0)), "invalid MTP position"),
+            (self._mtp_metrics(6, (5, 0, 0)), "counter reset"),
+            # Each snapshot is a plausible prefix, but the window [1, 2, 0] is impossible.
+            (self._mtp_metrics(6, (3, 3, 0)), "inconsistent draft"),
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 suite.mtp_evidence(case, log, before, suite._mtp_snapshot(end, "ci-test", 3))
+
+    def test_short_mtp_probe_checks_verification_even_without_tail_acceptance(self):
+        log = ("Initializing a V1 LLM engine speculative_config=SpeculativeConfig(method='mtp', "
+               "num_spec_tokens=3), pipeline_parallel_size=1")
+        before = suite._mtp_snapshot(self._mtp_metrics(2, (2, 1, 0)), "ci-test", 3)
+        text = self._mtp_metrics(6, (5, 3, 0))
+        # The Rust frontend does not emit the counters in position order.
+        after = suite._mtp_snapshot("\n".join(reversed(text.splitlines())), "ci-test", 3)
+        report = suite.mtp_evidence({"mtp": 3}, log, before, after)
+        self.assertEqual(report["accepted_by_position"], [3, 2, 0])
+        self.assertEqual(report["verified_by_position"], [4, 4, 4])
+        rows = text.splitlines()
+        last = next(row for row in rows if 'verified_tokens_per_pos' in row and 'position="2"' in row)
+        for altered in ("", last.replace('position="2"', 'position="02"'),
+                        last.replace("} 6", "} 5"), last.replace("} 6", "} 6.5"),
+                        last + "\n" + last):
+            with self.subTest(row=altered), self.assertRaises(ValueError):
+                end = suite._mtp_snapshot(text.replace(last, altered), "ci-test", 3)
+                suite.mtp_evidence({"mtp": 3}, log, before, end)
 
     def test_mtp_snapshot_requires_one_idle_served_engine_and_all_positions(self):
         metrics = self._mtp_metrics()
@@ -1084,9 +1291,15 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual(cmd[cmd.index("--kv-cache-dtype") + 1], kv)
             line = ("Initializing a V1 LLM engine (v0.36.0) with config: "
                     f"dtype=torch.bfloat16, max_seq_len=4096, kv_cache_dtype={kv}, seed=0")
+            layer = (f"\n(Worker_TP0_EP0 pid=42) INFO [utils.py:486] attention | 10 | "
+                     f"QWEN4_EXP_QSA_HCU_FLASH_ATTN [kv_cache={kv}] | "
+                     "language_model.model.layers.[3-39 (10)].self_attn")
+            line += layer
             self.assertEqual(suite.runtime_evidence(case, line, {}),
                              {"dtype": "bfloat16", "kv_cache_dtype": kv})
-            for bad in (" ".join(cmd), line.replace(kv, "auto"), line.replace(kv, kv + "_extra"),
+            for bad in (" ".join(cmd), line.removesuffix(layer), line + layer.replace(kv, "other"),
+                        line.replace(".self_attn", ".self_attn.indexer"),
+                        line.replace(kv, "auto"), line.replace(kv, kv + "_extra"),
                         line.replace("bfloat16", "float16"), line.replace(" dtype=", " other_dtype="),
                         line + "\n" + line.replace(kv, "auto")):
                 with self.subTest(log=bad), self.assertRaises(suite.SuiteError):
@@ -1165,6 +1378,107 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
 
+    def test_bad_statistics_never_hide_behind_valid_graph_coverage(self):
+        start = "Graph capturing finished in 2 secs\n"
+        table = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                 "| Unpadded Tokens | Padded Tokens | Num Paddings | Runtime Mode | Count |\n"
+                 "|-----------------|---------------|--------------|--------------|-------|\n")
+        valid = "| 1 | 1 | 0 | FULL | 1 |\n| 5 | 8 | 3 | PIECEWISE | 2 |\n"
+        self.assertEqual(suite.graph_evidence(start + table + valid)["verdict"], "PASS")
+        for extra in ("**CUDAGraph Stats:**\n| invalid |\n",
+                      "(APIServer pid=19) INFO [cuda_graph.py:122] | 1 | 1 | 0 | FULL | 1 |\n",
+                      "3 | 5 | 2 | FULL | 9 |\n"):
+            with self.subTest(extra=extra):
+                self.assertEqual(suite.graph_evidence(start + table + valid + extra)["verdict"], "FAIL")
+        for bad in ("| 0 | 1 | 1 | NONE | 1 |", "| 1 | 1 | 0 | FULL | 0 |",
+                    "| 2 | 1 | -1 | FULL | 1 |", "| 3 | 5 | 1 | NONE | 1 |",
+                    "| 3 | 5 | 2 | BAD | 1 |", "| 1 | 1 | 0 | FULL | -1 |",
+                    "| invalid |", "| 1 | 1 | 0 | FULL | 1 | trailing",
+                    "| 1 | 1 | 0 | FULL | 1 | 2 |", "| 1 | x | 0 | FULL | 1 |",
+                    "| 1 | 1 | 0 | FULL | 3", "|---|broken|", "| Unpadded Tokens | extra |"):
+            for rows in (bad + "\n" + valid, valid + "\x1b[31m" + bad + "\x1b[0m\r\n"):
+                with self.subTest(rows=rows):
+                    log = start + table + rows
+                    report = suite.graph_evidence(log, previous_log=start)
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertIn("invalid graph statistics row", report["coverage_issues"])
+                    self.assertEqual(suite.probe_graph_window(start.encode(), log.encode())["verdict"], "FAIL")
+
+    def test_worker_graph_statistics_require_one_complete_dispatch_per_marker(self):
+        prefix = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+        start = "Graph capturing finished in 2 secs\n"
+        full = prefix + "| 1 | 1 | 0 | FULL | 1 |\n"
+        pw = prefix + "| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        self.assertEqual(suite.graph_evidence(start + full + pw)["verdict"], "PASS")
+        self.assertEqual(suite.graph_evidence(start + "| unrelated table |\n" + full + pw)["verdict"], "PASS")
+        self.assertEqual(suite.graph_evidence(start + full + pw.replace("dp=0", "dp=1"))["verdict"], "PASS")
+        for rows in (full + pw.rstrip() + " extra\n", full + pw + "| invalid |\n",
+                     full + pw.replace("dp=0 rank=0 - Mode: FULL_AND_PIECEWISE", "dp=oops"),
+                     "(Worker_TP0 pid=7) " + full + "(Worker_TP0 pid=8) " + pw,
+                     full + pw.replace("rank=0", "rank=1"),
+                     full + pw + prefix + "|---|---|---|---|---|\n",
+                     full.replace("FULL | 1", "FULL | 2") + pw + prefix + "| bad |\n"):
+            with self.subTest(rows=rows):
+                with self.assertRaisesRegex(suite.SuiteError, "invalid worker dispatch"):
+                    suite.graph_evidence(start + rows)
+
+    def test_single_dp_probe_rejects_other_workers_without_restricting_shared_parser(self):
+        for tp in (1, 2, 4):
+            self.assertEqual(suite.graph_output_rank(dict(tp=tp, enable_expert_parallel=tp > 1)), 0)
+        self.assertEqual(suite.graph_output_rank(dict(tp=2, pp=2, pcp=2)), 4)
+        before = (b"[startup.py:96] non-default args: {'tensor_parallel_size': 2}\n"
+                  b"(EngineCore pid=10) INFO 12-28 08:00:00 [core.py:162] Initializing a V1 LLM engine "
+                  b"(v0.36.0) with config: model='q', tensor_parallel_size=2, pipeline_parallel_size=1, "
+                  b"data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs\n"
+                  b"(Worker_TP1 pid=8) INFO loading weights\n"
+                  b"(Worker_TP0 pid=7) INFO Graph capturing finished in 2 secs\n")
+        marker = (b"(Worker_TP0 pid=7) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+                  b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
+        full = marker + b"| 4 | 4 | 0 | FULL | 1 |\n"
+        pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        self.assertEqual(suite.probe_graph_window(before, before + full + pw)["verdict"], "PASS")
+        # Keep the stated rank and row counts consistent, including warmup.
+        # A dispatch must not provide its own PID registration.
+        for bad in (b"Worker_TP1 pid=8", b"Worker_TP1 pid=7", b"Worker_TP0 pid=9", b"Worker pid=7"):
+            rows = (full + pw).replace(b"Worker_TP0 pid=7", bad)
+            with self.subTest(source=bad), self.assertRaisesRegex(suite.SuiteError, "probe worker"):
+                suite.probe_graph_window(before + rows, before + rows * 2)
+        for rows in (full + pw.replace(b"dp=0", b"dp=7"), (full + pw).replace(b"rank=0", b"rank=1")):
+            with self.subTest(rows=rows):
+                self.assertEqual(suite.graph_evidence((before + rows).decode())["verdict"], "PASS")
+                with self.assertRaises(suite.SuiteError):
+                    suite.probe_graph_window(before, before + rows)
+
+    def test_single_gpu_mp_probe_requires_an_independent_worker_identity(self):
+        startup = (b"[startup.py:96] non-default args: {'distributed_executor_backend': 'mp'}\n"
+                   b"(EngineCore pid=60) INFO 12-28 08:00:00 [core.py:162] Initializing a V1 LLM engine "
+                   b"(v0.36.0) with config: model='q', tensor_parallel_size=1, pipeline_parallel_size=1, "
+                   b"data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs\n")
+        worker = b"(Worker pid=63) INFO 12-28 08:00:01 [model_runner.py:473] "
+        load = worker + b"Model loading took 2.0 GiB memory and 1.000000 seconds\n"
+        capture = b"Graph capturing finished in 2 secs, took 0.25 GiB\n"
+        marker = (b"(Worker pid=63) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+                  b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
+        rows = marker + b"| 4 | 4 | 0 | FULL | 1 |\n" + marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        engine_rows = rows.replace(b"Worker pid=63", b"EngineCore pid=60")
+        weights = worker.replace(b"model_runner", b"default_loader") + b"Loading weights took 1.25 seconds\n"
+        for evidence in (load + capture, weights + capture, worker + capture):
+            before = startup + evidence
+            result = suite.probe_graph_window(before, before + rows)
+            self.assertEqual(result["verdict"], "PASS")
+            self.assertEqual(suite.recheck_probe_window(before + rows, result), result)
+        for evidence, delta in ((load, engine_rows), (load, rows.replace(b"pid=63", b"pid=64")),
+                                (load + load.replace(b"pid=63", b"pid=64"), rows),
+                                (load.replace(b"pid=63", b"pid=60"), rows.replace(b"pid=63", b"pid=60")),
+                                (rows, rows), (b"(Worker pid=63) INFO initializing\n" + rows, rows)):
+            before = startup + evidence + capture
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(suite.SuiteError, "probe worker"):
+                suite.probe_graph_window(before, before + delta)
+        before = startup.replace(b"'mp'", b"'uni'") + capture
+        self.assertEqual(suite.probe_graph_window(before, before + engine_rows)["verdict"], "PASS")
+        with self.assertRaisesRegex(suite.SuiteError, "probe worker"):
+            suite.probe_graph_window(before + load, before + load + rows)
+
     def test_graph_coverage_explains_the_requested_mode(self):
         config = ("Graph capturing finished in 2 secs\n"
                   "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
@@ -1196,7 +1510,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         header = prefix + "- Mode: FULL_AND_PIECEWISE\r\n" + prefix + "**CUDAGraph Stats:**\r\n"
         full = prefix + "| 6 | 6 | 0 | FULL | 23 |\r\n"
         pw = prefix + "| 28 | 32 | 4 | PIECEWISE | 1 |\r\n"
-        window = start + header + prefix + "\r\n" + prefix + "| Unpadded Tokens |\r\n" + full
+        columns = "| Unpadded Tokens | Padded Tokens | Num Paddings | Runtime Mode | Count |\r\n"
+        window = start + header + prefix + "\r\n" + prefix + columns + full
         self.assertEqual(suite.graph_evidence(window + pw, previous_log=start)["verdict"], "PASS")
         for tail in ("other statistics\n" + pw, pw.replace("pid=42", "pid=43"),
                      header.replace("pid=42", "pid=43") + pw.replace("pid=42", "pid=43"),
@@ -1216,9 +1531,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
         def observe(text, pcp=2, rust=False):
             command = suite.server_argv(dict(tp=1, pcp=pcp, rust=rust, verify_graphs=True), "/m", 1, "m")
-            source = MagicMock()
-            source.read_text.return_value = text
-            return suite.wait_graph_metrics(source, MagicMock(args=command), timeout=0)
+            return suite._service_graph_metrics(text, command)
 
         evidence = observe(log)
         diagnostic = evidence.pop("pcp_restriction")
@@ -1269,16 +1582,91 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         disabled = start.replace("mode=PIECEWISE", "mode=NONE")
         self.assertEqual(suite.graph_evidence(disabled + pw, expected_mode="PIECEWISE")["verdict"], "FAIL")
 
+    def test_graph_frontend_applies_to_both_arms_without_overriding_pinned_cases(self):
+        manifest = suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json")
+        for frontend in ("rust", "python"):
+            with self.subTest(frontend=frontend), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(suite.importlib.metadata, "version", return_value="test"), \
+                    patch.object(suite, "run_case", return_value={}) as launch, \
+                    patch.object(suite, "compare_graphs", return_value={"gates": {}, "verdict": "PASS"}):
+                self.assertEqual(suite.main(["q4-ple-w4a8", "--manifest", str(manifest), "--out", tmp,
+                                             "--devices", "0,1", "--graph-frontend", frontend,
+                                             "--compare-graphs", "--probe-logprobs"]), 0)
+                arms = [call.args[0] for call in launch.call_args_list]
+                self.assertEqual([arm["eager"] for arm in arms], [True, False])
+                for arm in arms:
+                    self.assertIs(arm["rust"], frontend == "rust")
+                    cmd = suite.server_argv(arm, "/m", 1234, "m")
+                    self.assertEqual("--worker-extension-cls" in cmd, arm["rust"] and not arm["eager"])
+                self.assertEqual(json.loads((Path(tmp)/"summary.json").read_text())["graph_frontend"], frontend)
+
+        cases = [{"id": "a"}, {"id": "b", "rust": False}]
+        with patch.object(suite, "load_models", return_value=cases), patch.object(suite, "run_case") as launch:
+            for args in ([], ["--compare-frontends"], ["--compare-graphs", "a", "b"]):
+                with self.assertRaises(SystemExit):
+                    suite.main(["--graph-frontend", "rust", *args])
+            launch.assert_not_called()
+
+    @staticmethod
+    def _graph_run(record, **overrides):
+        start = b"Graph capturing finished in 2 secs\n"
+        log = (start + b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+               b"| 5 | 8 | 3 | PIECEWISE | 2 |\n| 4 | 4 | 0 | FULL | 2 |\n")
+        return dict(record, gates={**record["gates"], "G5-graph": "PASS"},
+                    graphs=suite.graph_evidence(log.decode()),
+                    probe_graph_window=suite.probe_graph_window(start, log), **overrides)
+
+    def test_original_prefill_must_use_first_compatible_capture_size(self):
+        key = suite.PREFILL_SIZES
+        for rust in (False, True):
+            run = self._graph_run({"gates": {}, "rust_requested": rust})
+            if rust:
+                for view in ("graphs", "probe_graph_window"):
+                    run[view]["source"] = "worker_dispatch"
+            for sizes, padded, ok in (([1, 2, 8], 8, True), ([1, 2, 5, 8], 5, True),
+                                      ([1, 2, 4, 8], 6, False), ([1, 2, 5, 8], 8, False),
+                                      ([1, 2, 4], 8, False), ([True, 8], 8, False),
+                                      ([8, 8], 8, False), ([], 8, False), (None, 8, False)):
+                with self.subTest(rust=rust, sizes=sizes, padded=padded):
+                    # FULL uses a separate decode grid. Its size 4 need not occur here.
+                    for view in ("graphs", "probe_graph_window"):
+                        for row in run[view]["batches"]:
+                            if row["mode"] == "PIECEWISE":
+                                row["padded"] = padded
+                    run["runtime"] = {key: sizes}
+                    self.assertIs(suite._probe_window_passed(run), ok)
+            run["runtime"] = {}
+            for option in (["--performance-mode", "interactivity"],
+                           ["--compilation-config", json.dumps({key: [1, 2, 8]})]):
+                self.assertFalse(suite._probe_window_passed(dict(run, command=option)))
+            run["runtime"] = {key: [1, 2, 8]}
+            for option in (["--compilation-config"], ["--compilation-config", "broken"],
+                           ["--compilation-config", json.dumps({key: [1, 2, 4, 8]})]):
+                self.assertFalse(suite._probe_window_passed(dict(run, command=option)))
+
+    def test_recheck_uses_actual_engine_grid_even_on_default_runs(self):
+        start = (b"Initializing a V1 LLM engine: compilation_config={'prefill_cudagraph_capture_token_sizes': "
+                 b"[1, 2, 4, 8]}\nGraph capturing finished in 2 secs\n")
+        log = (start + b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+               b"| 5 | 8 | 3 | PIECEWISE | 2 |\n| 4 | 4 | 0 | FULL | 2 |\n")
+        window = suite.probe_graph_window(start, log)
+        self.assertEqual(window["verdict"], "PASS")
+        self.assertEqual(suite.recheck_probe_window(log, window), window)
+        # Keep window bytes and offsets identical. Only the engine's grid changes.
+        for wrong in (b"1, 2, 5, 8", b"1, 2, 4, 7", b"1, 2, 4, 4"):
+            with self.subTest(wrong=wrong), self.assertRaises(suite.SuiteError):
+                suite.recheck_probe_window(log.replace(b"1, 2, 4, 8", wrong), window)
+
     def test_compiler_diagnostic_is_separate_from_default_and_eager(self):
         case = {"id": "demo", "tp": 1}
         record = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
-                  "gates": dict.fromkeys(suite.GATES, "PASS"), "graphs": {"verdict": "PASS"},
+                  "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
                   "responses": {k: {"usage": {"prompt_tokens": 7}} for k in suite.GATES[1:]}}
         for backend in (None, "eager", "inductor"):
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(suite, "load_models", return_value=[case]), \
                     patch.object(suite.importlib.metadata, "version", return_value="test"), \
-                    patch.object(suite, "run_case", return_value=record) as run:
+                    patch.object(suite, "run_case", side_effect=[record, self._graph_run(record)]) as run:
                 args = ["--compare-graphs", "--out", tmp]
                 if backend:
                     args += ["--compilation-config", json.dumps({"backend": backend})]
@@ -1716,24 +2104,76 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaises(suite.SuiteError):
                 suite.runtime_evidence(case, bad, {})
 
+    def test_graph_gate_excludes_warmup_and_diagnostic_replay(self):
+        mode = b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+        prefill = b"| 5 | 8 | 3 | PIECEWISE | 2 |\n"
+        before = b"Graph capturing finished in 2 secs\n" + mode + prefill
+        for diagnostic in (False, True):
+            for original_prefill in (False, True):
+                with self.subTest(diagnostic=diagnostic, original_prefill=original_prefill), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "config.json").write_text("{}")
+                    log = root / "server.log"
+                    log.write_bytes(before)
+                    after = before + mode + b"| 4 | 4 | 0 | FULL | 2 |\n"
+                    if original_prefill:
+                        after += prefill
+
+                    def probe(*args, replay_of=None, **kwargs):
+                        log.write_bytes(after if replay_of is None else after + mode + prefill)
+                        return [" 3", " 9"]
+
+                    case = dict(id="fake", path=".", tp=1, verify_graphs=True, probe_logprobs=diagnostic)
+                    with patch.object(suite, "OwnedServer") as owned, patch.object(suite, "wait_ready"), \
+                            patch.object(suite, "require_free_port"), patch.object(suite.time, "sleep"), \
+                            patch.object(suite, "exercise_graphs", side_effect=probe), \
+                            patch.object(suite, "chat", return_value={"choices": [
+                                {"message": {"content": "okay"}, "finish_reason": "stop"}]}):
+                        process = owned.return_value.__enter__.return_value.process
+                        process.pid, process.args, process.poll.return_value = 1, ["mock"], None
+                        run = suite.run_case(case, root, root, devices=[0], port=1234,
+                                             _command_builder=lambda *args: ["mock"])
+                    self.assertNotIn("error", run)
+                    self.assertEqual(run["gates"]["G5-graph"], "PASS" if original_prefill else "FAIL")
+                    self.assertEqual(run["probe_graph_window"], suite.probe_graph_window(before, after))
+                    # Retain the service-wide counters for existing reports.
+                    self.assertEqual(run["graphs"], suite.graph_evidence(after.decode()))
+                    self.assertEqual(run["graphs"]["verdict"], "PASS")
+
     def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
         r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
-             "gates": dict.fromkeys(suite.GATES, "PASS"),
+             "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
              "responses": {k: {"usage": {"prompt_tokens": 7}, "choices": ["a"]}
                            for k in suite.GATES[1:]}}
-        default = dict(r, graphs={"verdict": "PASS"})
+        default = self._graph_run(r)
         self.assertEqual(suite.compare_graphs(r, default)["verdict"], "PASS")
+        python = dict(r, runtime={"frontend": "python"})
+        self.assertEqual(suite.compare_graphs(python, self._graph_run(python))["verdict"], "PASS")
+        no_window = dict(default)
+        del no_window["probe_graph_window"]
+        for other in (dict(r, graphs={"verdict": "PASS"}), dict(r, graphs=default["graphs"]),
+                      no_window, dict(default, gates=r["gates"])):
+            with self.subTest(other=other):
+                report = suite.compare_graphs(r, other)
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertEqual(report["gates"]["G5-graph"], "FAIL")
+                self.assertTrue(report["probe_parity"])
+        for eager in (python, dict(r, rust_requested=True), dict(r, runtime={"frontend": "rust"}),
+                      dict(r, rust_requested=None), {k: v for k, v in r.items() if k != "rust_requested"}):
+            with self.subTest(eager=eager):
+                self.assertEqual(suite.compare_graphs(eager, default)["gates"]["G5-graph"], "FAIL")
         for changed in (r, dict(default, model_config_sha256="b"), dict(default, responses={}),
                         dict(default, graph_probes=[" 4", " 9"]), dict(default, verdict="FAIL")):
             self.assertEqual(suite.compare_graphs(r, changed)["verdict"], "FAIL")
 
     def test_graph_probe_diagnostics_preserve_exact_parity(self):
         eager = {"verdict": "PASS", "model_config_sha256": "a",
-                 "gates": dict.fromkeys(suite.GATES, "PASS"),
+                 "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
                  "graph_probes": [" 3\n1", " 9\n9"],
                  "responses": {k: {"usage": {"prompt_tokens": 7}, "choices": ["ok"]}
                                for k in suite.GATES[1:]}}
-        default = dict(eager, graphs={"verdict": "PASS"})
+        default = self._graph_run(eager)
         self.assertEqual(suite.compare_graphs(eager, default)["probe_differences"], [])
         for value, offset in [(" 9, ", 2), (" 9", 2), (" 8\n9", 1), ("9\n9", 0)]:
             result = suite.compare_graphs(eager, dict(default, graph_probes=[" 3\n1", value]))
@@ -1848,15 +2288,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with patch.object(suite, "http_json", side_effect=replies * 2):
                 original = suite.exercise_graphs("unused", model, receipts=receipts)
                 replay = suite.exercise_graphs("unused", model, replay_of=original, receipts=receipts)
-            return {"verdict": "PASS", "model_config_sha256": "a", "served_model_name": model,
-                    "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
-                    "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
-                    "graphs": {"verdict": "PASS"}, "graph_probes": original,
-                    "probe_logprobs": replay, "probe_receipts": receipts}
+            record = {"verdict": "PASS", "model_config_sha256": "a", "served_model_name": model,
+                      "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
+                      "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
+                      "rust_requested": False, "graph_probes": original,
+                      "probe_logprobs": replay, "probe_receipts": receipts}
+            return self._graph_run(record) if model == "graph-alias" else record
 
         eager = arm("eager-alias", [" 3"])
         graph = json.loads(json.dumps(arm("graph-alias", [" 3"])))
         self.assertEqual(suite.compare_graphs(eager, graph)["verdict"], "PASS")
+        window = graph["probe_graph_window"]
+        missing = dict(graph)
+        del missing["probe_graph_window"]
+        foreign = [dict(row, tokens=3) for row in window["batches"]]
+        for other in (missing, dict(graph, probe_graph_window=None),
+                      dict(graph, rust_requested=True),
+                      dict(graph, gates={**graph["gates"], "G5-graph": "FAIL"}),
+                      dict(graph, probe_graph_window=dict(window, batches=foreign)),
+                      dict(graph, probe_graph_window=dict(window, verdict="FAIL")),
+                      dict(graph, probe_graph_window=dict(window, source="worker_dispatch")),
+                      dict(graph, probe_graph_window=dict(window, end_byte=0)),
+                      dict(graph, probe_graph_window=dict(window, sha256="")),
+                      dict(graph, probe_graph_window=dict(window, batches=window["batches"][:1]))):
+            with self.subTest(window=other.get("probe_graph_window")):
+                result = suite.compare_graphs(eager, other)
+                self.assertEqual(result["gates"]["G5-graph"], "FAIL")
+                self.assertEqual(result["verdict"], "FAIL")
         wrong = arm("graph-alias", [" 3"])
         for rows in wrong["probe_receipts"].values():
             rows.reverse()
@@ -1885,22 +2343,22 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         gates = dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS")
         response = {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]}
         record = {"verdict": "PASS", "model_config_sha256": "a", "gates": gates,
-                  "responses": response, "graphs": {"verdict": "PASS"},
+                  "responses": response, "rust_requested": False,
                   "graph_probes": [" 3", " 9."],
                   "probe_logprobs": [[{"token": " 3"}], [{"token": " 9"}, {"token": "."}]]}
-        other = dict(record, graph_probes=[" 3", " 9\n"],
-                     probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}, {"token": "\n"}]])
+        other = self._graph_run(record, graph_probes=[" 3", " 9\n"],
+                                probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}, {"token": "\n"}]])
         result = suite.compare_graphs(record, other)
         self.assertEqual(result["probe_differences"][0]["first_diff_char"], 2)
         self.assertEqual(result["token_differences"][0]["first_diff_token"], 1)
         self.assertEqual(result["gates"]["G5-graph"], "FAIL")
         self.assertEqual(result["verdict"], "FAIL")
-        shorter = dict(record, graph_probes=[" 3", " 9"],
-                       probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}]])
+        shorter = self._graph_run(record, graph_probes=[" 3", " 9"],
+                                  probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}]])
         diff = suite.compare_graphs(record, shorter)["token_differences"][0]
         self.assertEqual(diff["first_diff_token"], 1)
         self.assertIsNone(diff["default"])
-        missing = dict(record, gates=dict.fromkeys(suite.GATES, "PASS"))
+        missing = self._graph_run(dict(record, gates=dict.fromkeys(suite.GATES, "PASS")))
         missing.pop("probe_logprobs")
         result = suite.compare_graphs(record, missing)
         self.assertEqual(result["gates"]["G5-graph"], "PASS")
@@ -1915,13 +2373,12 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_top5_drift_is_independent_of_strict_g5(self):
         first, second = self._top5_step(" 3"), self._top5_step(" 9")
-        eager = {"verdict": "PASS", "model_config_sha256": "a",
+        eager = {"verdict": "PASS", "model_config_sha256": "a", "rust_requested": False,
                  "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
                  "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
                  "graph_probes": [" 3", " 9"], "probe_logprobs": [[first], [second]]}
-        graph = dict(eager, graphs={"verdict": "PASS"},
-                     probe_logprobs=[[self._top5_step(" 3", tail="F")],
-                                     [self._top5_step(" 9", score=-6.25)]])
+        graph = self._graph_run(eager, probe_logprobs=[[self._top5_step(" 3", tail="F")],
+                                                       [self._top5_step(" 9", score=-6.25)]])
         eager["runtime"] = {"observed_config": {"custom_ops": ["all"], "ir_enable_torch_wrap": False}}
         graph["runtime"] = {"observed_config": {"custom_ops": ["none"], "ir_enable_torch_wrap": True}}
         result = suite.compare_graphs(eager, graph)

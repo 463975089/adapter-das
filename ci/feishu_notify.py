@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -54,6 +55,10 @@ GATES = [
     ("G3-precision", "精度"),
     ("G4-long", "长文"),
 ]
+VLLM_L2_EXTRA_GATES = (
+    "G5-graph", "MTP", "sampling", "tools", "probe-logprobs",
+    "prefix-cache", "prefix-extension", "prefix-boundaries", "prefix-suffixes",
+)
 TRIGGER = {"schedule": "定时任务", "workflow_dispatch": "手动触发"}
 VLLM_L15_STAGES = {
     "setup": "准备阶段未完成，测试未执行",
@@ -173,6 +178,9 @@ def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
     lines = [f"**{label} 判定**"]
     for mid in order:
         gates = models.get(mid) or {}
+        # Both the manual selection and the report can supply lark_md content.
+        if jid == "vllm-l2" and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}(?::(?:graphs|rust|frontends))?", mid):
+            mid = "无效模型 ID"
         if not isinstance(gates, dict) or not gates:
             lines.append(f"**{mid}** — 未执行（无 result 文件）")
             continue
@@ -190,6 +198,11 @@ def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
             else:
                 # 文件被 judge_model 截断或 G1 之后就中断时会缺门
                 parts.append(f"{gate_label} ⏭️")
+        if jid == "vllm-l2":
+            failed = {key for key, state in gates.items() if state == "FAIL"} - dict(GATES).keys()
+            parts.extend(f"{key} ❌" for key in VLLM_L2_EXTRA_GATES if key in failed)
+            if failed.difference(VLLM_L2_EXTRA_GATES):
+                parts.append("其他门禁 ❌")
         lines.append(f"**{mid}**  " + "  ".join(parts))
     if jid == "vllm-parallel":
         try:

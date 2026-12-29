@@ -203,6 +203,13 @@ def install():
         owner.register_backend(enum, BACKEND)
         _publication = _Publication(os.getpid(), owner, enum,
                                    owner.register_backend, backend, vendor, functions)
+        if version.release[:2] == (0, 36):
+            from hcu_adapter.features.dsa import v32_flashmla
+            from hcu_adapter.infra import post_import
+
+            post_import.on_module_loaded(
+                "vllm.models.deepseek_v32.amd.rocm", v32_flashmla.install
+            )
     _lifecycle.run_once(OP, publish)
     require_healthy()
     return True

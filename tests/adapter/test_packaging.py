@@ -184,6 +184,31 @@ def _pin_lib():
     return module
 
 
+def test_vllm_bridge_reads_adapter_wheel_without_kernel(adapter_wheel, tmp_path):
+    """Exclude the checkout and any kernel installed in the runner image."""
+    import packaging
+
+    root = tmp_path / "isolated"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        archive.extractall(root)
+    shutil.copytree(Path(packaging.__file__).parent, root / "packaging")
+    expected = _metadata(adapter_wheel)["Version"]
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", """
+import importlib.metadata as metadata
+import importlib.util
+import sys
+sys.path.insert(0, sys.argv[1])
+assert importlib.util.find_spec("sgl_kernel") is None
+assert not list(metadata.distributions(name="sgl-kernel"))
+from hcu_adapter.bridges.vllm import _installed_adapter_version
+assert _installed_adapter_version() == sys.argv[2]
+assert "sgl_kernel" not in sys.modules
+""", str(root), expected],
+        cwd=tmp_path, check=True,
+    )
+
+
 def test_kernel_wheel_is_pure_shadow_kernel(kernel_wheel):
     members, archive = _members(kernel_wheel)
     version = _kernel_version()

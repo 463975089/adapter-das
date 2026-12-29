@@ -9,11 +9,12 @@ import importlib.util
 import json
 import re
 import subprocess
-from collections import Counter
 from pathlib import Path
 
 from ci.vllm_kv_report import MANIFEST
 from tools import vllm_model_suite as suite
+from tools.vllm_mooncake_probe import check_mtp_receipt
+from tools.vllm_runtime_versions import check_versions
 
 # The acceptance matrix must not come from the runtime capability being tested.
 LANES = {
@@ -34,12 +35,6 @@ def _read(path):
     if not isinstance(data, dict):
         raise ValueError(f"expected an object in {path.name}")
     return data
-
-
-def _check_versions(packages):
-    for name in ("vllm", "hcu-vllm-das-plugin"):
-        if packages[name].split("+")[0] != "0.36.0":
-            raise ValueError(f"unexpected {name} version")
 
 
 def _plugin_sources():
@@ -83,8 +78,8 @@ def _arm(folder, case, arch, devices, kv, version):
     log = raw.decode(errors="replace")
     if suite.runtime_evidence(config, log, {}) != run["runtime"]:
         raise ValueError("inconsistent engine evidence")
-    # The layer inventory distinguishes the installed backend from the requested
-    # CLI and from the separate prefill backend reported by the MLA selector.
+    # In addition to runtime_evidence's language rows, these homogeneous G5
+    # cases require every tagged attention row to agree, including drafts.
     layers = re.findall(r"\battention\s*\|\s*[1-9]\d*\s*\|\s*(\w+)\s+\[kv_cache=(\w+)\]", log)
     if set(layers) != {(case["attention_backend"], kv)}:
         raise ValueError("missing or inconsistent attention implementation")
@@ -94,12 +89,8 @@ def _arm(folder, case, arch, devices, kv, version):
     if not engines or any(field not in line for line in engines for field in required):
         raise ValueError("inconsistent model, TP or eager mode")
     if case.get("mtp"):
-        stats = run["speculation"]
-        positions = stats["accepted_by_position"]
-        if (run["gates"]["MTP"] != "PASS" or len(positions) != case["mtp"]
-                or stats["draft_tokens"] != case["mtp"] * stats["drafts"]
-                or any(type(n) is not int or not 0 <= n <= stats["drafts"] for n in positions)
-                or not 0 < sum(positions) == stats["accepted_tokens"]
+        check_mtp_receipt(run["speculation"], case["mtp"])
+        if (run["gates"]["MTP"] != "PASS"
                 or not all("SpeculativeConfig(method='mtp'" in line and "num_spec_tokens=3)" in line
                            for line in engines)):
             raise ValueError("missing MTP3 activity")
@@ -108,18 +99,7 @@ def _arm(folder, case, arch, devices, kv, version):
             or run["sampling"] != suite.sampling_expectations() or inputs is None):
         raise ValueError("incomplete sampling or probe receipts")
     if not eager:
-        window = suite.recheck_probe_window(raw, run.get("probe_graph_window"))
-        if (window.get("source") == "worker_dispatch") != case["rust"]:
-            raise ValueError("unexpected probe dispatch source")
-        # These lanes send independent short requests, each shorter than a KV
-        # block. Compare actual *unpadded* token counts, never a fixed bucket.
-        prompts = Counter(size for _, size in inputs)
-        prefills = Counter()
-        for row in window["batches"]:
-            if row["mode"] == "PIECEWISE":
-                prefills[row["tokens"]] += row["count"]
-        if window["verdict"] != "PASS" or prefills != prompts:
-            raise ValueError("probe window lacks matching prefill and decode evidence")
+        suite.recheck_probe_dispatches(raw, run, inputs)
         # The log may contain additional post-probe dispatches. Require both the
         # frozen G5 window and the captured service to have used both graph modes.
         recorded = run["graphs"]["dispatches"]
@@ -140,7 +120,7 @@ def _collect(root, arch, devices):
             or {"performance_mode", "compilation_config", "kernel_config", "hf_overrides"} & summary.keys()):
         raise ValueError("missing or unexpected G5 cases")
     packages = summary["packages"]
-    _check_versions(packages)
+    check_versions(packages, require_plugin=True)
     results = []
     checkpoints = set()
     for mid in ids:
@@ -198,7 +178,8 @@ def main(argv=None):
     report = {"arch": args.arch, "verdict": "FAIL", "cases": []}
     try:
         devices = _devices(args.devices)
-        _check_versions({name: importlib.metadata.version(name) for name in ("vllm", "hcu-vllm-das-plugin")})
+        check_versions({name: importlib.metadata.version(name) for name in ("vllm", "hcu-vllm-das-plugin")},
+                       require_plugin=True)
         arches = suite._device_arches({"HIP_VISIBLE_DEVICES": args.devices, "CUDA_VISIBLE_DEVICES": args.devices})
         if arches != [args.arch, args.arch]:
             raise ValueError(f"expected two {args.arch} devices, got {arches}")

@@ -16,7 +16,8 @@ from tools import vllm_model_suite as suite
 CAPTURE = "Graph capturing finished in 2 secs\n"
 TABLE = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
          "| 1 | 1 | 0 | FULL | 6 |\n| 5 | 8 | 3 | PIECEWISE | 2 |\n")
-WORKER = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+WORKER = ("(Worker_TP0_EP0 pid=17) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+          "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
 RUST_TABLE = (WORKER + "| 5 | 8 | 3 | PIECEWISE | 1 |\n" +
               WORKER + "| 4 | 4 | 0 | FULL | 1 |\n") * 2
 
@@ -42,12 +43,19 @@ class PairedGate(unittest.TestCase):
         cmd = suite.server_argv(case, model, 8000, name)
         self.assertNotIn("--max-num-seqs", cmd)
         frontend = "rust" if case["rust"] else "python"
+        leaf = "mla_attn.mla_attn" if case["attention_backend"] == "FLASHMLA" else "attn"
+        ep = case.get("enable_expert_parallel", False)
+        worker = "Worker_TP0_EP0" if ep else "Worker_TP0"
         log = (f"Frontend selection: frontend={frontend}\n"
+               f"[startup.py:96] non-default args: {{'tensor_parallel_size': 2, 'enable_expert_parallel': {ep}}}\n"
+               "(EngineCore pid=12) INFO 12-28 08:00:00 [core.py:162] "
                f"Initializing a V1 LLM engine (v0.36.0+dtk) with config: model={model!r}, tensor_parallel_size=2, "
+               "pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, "
                f"served_model_name={name}, "
                f"enforce_eager={case['eager']}, dtype=torch.bfloat16, kv_cache_dtype={kv}, "
                "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3)\n"
-               f"attention | 36 | {case['attention_backend']} [kv_cache={kv}] | model.layers\n")
+               f"({worker} pid=17) INFO attention | 36 | {case['attention_backend']} [kv_cache={kv}] | "
+               f"model.layers.[0-35].self_attn.{leaf}\n")
         if case["rust"]:
             log += "Launching Rust frontend\n"
         record = dict(id=case["id"], devices=devices, workers=2, tp=2, model_path=model, model_config_sha256="a"*64,
@@ -59,7 +67,8 @@ class PairedGate(unittest.TestCase):
                       responses={g: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]} for g in suite.GATES[1:]})
         if case.get("mtp"):
             record["gates"]["MTP"] = "PASS"
-            record["speculation"] = dict(drafts=3, draft_tokens=9, accepted_tokens=3, accepted_by_position=[2, 1, 0])
+            record["speculation"] = dict(drafts=3, draft_tokens=9, accepted_tokens=3,
+                                         accepted_by_position=[2, 1, 0], verified_by_position=[3, 3, 3])
         if not case["eager"]:
             table = RUST_TABLE if case["rust"] else TABLE
             log += CAPTURE + table
@@ -122,7 +131,7 @@ class PairedGate(unittest.TestCase):
         window = result["probe_graph_window"]
         start = window["start_byte"]
         for rows in (TABLE * 2, TABLE.replace("5 | 8 | 3", "6 | 8 | 2"),
-                     TABLE.split("| 5")[0], RUST_TABLE):
+                     TABLE.split("| 5")[0], RUST_TABLE.replace("_EP0", "")):
             adjusted = raw[:start] + rows.encode()
             result["probe_graph_window"] = suite.probe_graph_window(raw[:start], adjusted)
             (record / "server.log").write_bytes(adjusted + TABLE.encode())
@@ -186,6 +195,9 @@ class PairedGate(unittest.TestCase):
                          {"kv_cache_dtype": "fp8_e5m2"}, {"weight_format": "fp8"},
                          {"command": original["command"] + ["--performance-mode", "interactivity"]},
                          {"speculation": dict(original["speculation"], accepted_tokens=0)},
+                         {"speculation": dict(original["speculation"], accepted_by_position=[1, 2, 0])},
+                         {"speculation": dict(original["speculation"], verified_by_position=[3, 3, 0])},
+                         {"speculation": dict(original["speculation"], verified_by_position=[3, 3, 3.0])},
                          {"probe_receipts": None}, {"sampling": []}, {"rust_requested": False}):
             suite.write_json(record / "result.json", dict(original, **mutation))
             with self.subTest(key=next(iter(mutation))), self.assertRaises(ValueError):
@@ -200,6 +212,23 @@ class PairedGate(unittest.TestCase):
         (record / "result.json").unlink()
         with self.assertRaises(ValueError):
             gate.verify_report(out, "gfx938", "2,3")
+
+    def test_release_target_follows_line_card_and_rejects_missing_target(self):
+        from tools import vllm_runtime_versions as runtime
+
+        with tempfile.TemporaryDirectory() as root:
+            line = Path(root) / "line_card.json"
+            packages = {"vllm": "0.37.0+dtk2610", runtime.PLUGIN: "0.37.0"}
+            with patch.object(runtime, "LINE_CARD", line):
+                line.write_text(json.dumps({"targets": {"vllm": {"version": "0.37.0"}}}))
+                runtime.check_versions(packages, require_plugin=True)
+                with self.assertRaisesRegex(ValueError, "vllm"):
+                    runtime.check_versions(dict(packages, vllm="0.36.0"), require_plugin=True)
+                with self.assertRaisesRegex(ValueError, runtime.PLUGIN):
+                    runtime.check_versions({"vllm": "0.37.0"}, require_plugin=True)
+                line.write_text("{}")
+                with self.assertRaises(KeyError):
+                    runtime.check_versions(packages, require_plugin=True)
 
     def test_missing_or_stale_plugin_fails_before_model_load(self):
         for arch, version in (("gfx936", None), ("gfx938", "0.33.0")):

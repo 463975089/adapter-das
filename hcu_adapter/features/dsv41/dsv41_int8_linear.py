@@ -9,8 +9,11 @@ other nonempty inputs retain native CT apply. Empty rows remain local.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache, wraps
 from math import prod
+from types import FunctionType, MethodType
 
+from hcu_adapter.bridges import vllm_empty_linear
 from hcu_adapter.rms_int8_scope import lookup
 
 import torch
@@ -20,9 +23,12 @@ from vllm.model_executor.kernels.linear.int8.aiter import (
 from vllm.model_executor.kernels.linear.int8.triton import (
     TritonInt8LinearKernel,
 )
+from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     ReplicatedLinear,
+    RowParallelLinear,
     register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -34,6 +40,55 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
     is_weak_contiguous,
 )
+
+
+@lru_cache(maxsize=3)
+def _empty_safe_forward(forward):
+    @wraps(forward)
+    def dispatch(self, *args, **kwargs):
+        # A class wrapper can call the original Core forward from a closure.
+        # Give the live method a 2D empty batch so Core never has to infer
+        # the output width from zero elements, even behind such a wrapper.
+        current = type(self).forward
+        key = "x" if isinstance(self, ReplicatedLinear) else "input_"
+        if not args and len(kwargs) == 1:
+            # A transparent wrapper may rename the only argument.
+            key = next(iter(kwargs))
+        x = args[0] if args else kwargs.get(key)
+        if isinstance(x, QuantizedActivation) and len(x.orig_shape) > 2 and x.data.numel() == 0:
+            shape = x.orig_shape
+            if not shape[-1] or (x.data.ndim > 2 and not x.data.shape[-1]):
+                raise ValueError("CT INT8 input requires positive K")
+            flat = x.flatten()
+        elif isinstance(x, torch.Tensor) and x.ndim > 2 and x.numel() == 0 and x.is_contiguous():
+            shape = x.shape
+            flat = x.view(prod(shape[:-1]), shape[-1])
+        else:
+            return current(self, *args, **kwargs)
+        if args:
+            result = current(self, flat, *args[1:], **kwargs)
+        else:
+            result = current(self, **{**kwargs, key: flat})
+        # Core owns TP collectives and bias handling. Restore its final width.
+        out = result[0] if isinstance(result, tuple) else result
+        out = out.view(*shape[:-1], out.shape[-1])
+        return (out, result[1]) if isinstance(result, tuple) else out
+
+    return dispatch
+
+
+def _bind_empty_rows(layer):
+    # Preserve Core's bias, TP collectives and return protocol. Do not replace
+    # class methods, external wrappers or a previous binding on reload.
+    if "forward" in vars(layer):
+        return
+    owner = next((cls for cls in type(layer).__mro__ if "forward" in vars(cls)), None)
+    if owner not in (ReplicatedLinear, ColumnParallelLinear, RowParallelLinear):
+        return
+    forward = vars(owner)["forward"]
+    if not isinstance(forward, FunctionType) or vllm_empty_linear.patch_target(linear) is None:
+        return
+    layer.forward = MethodType(_empty_safe_forward(forward), layer)
 
 
 @dataclass(frozen=True)
@@ -78,6 +133,7 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
             TritonInt8LinearKernel,
             AiterInt8LinearKernel,
         ):
+            _bind_empty_rows(layer)
             weight = layer.weight
             layer._hcu_int8_empty_witness = _FinalizedINT8(
                 scheme, kernel, weight, tuple(weight.shape), tuple(weight.stride()),

@@ -68,13 +68,9 @@ assert "sitecustomize" in sys.modules
 eps = [e for e in im.entry_points(group="vllm.general_plugins")
        if (e.dist.name if e.dist else "") == "hcu-adapter"]
 assert eps, "vllm general plugin entry-point missing"
-try:
-    import sgl_kernel
-except RuntimeError:
-    pass
-else:
-    print("B note: ambient sgl_kernel shadowed the sentinel path; "
-          "unit test test_sgl_kernel_*_sentinel covers the clean case")
+from hcu_adapter.bridges.vllm import _installed_adapter_version
+assert _installed_adapter_version() == im.version("hcu-adapter")
+assert "sgl_kernel" not in sys.modules
 print("B ok")
 '
 
