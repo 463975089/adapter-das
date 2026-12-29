@@ -939,6 +939,23 @@ PIECEWISE 长预填充和宽度 4 的 FULL 解码。按引擎预填充档位核�
 验证。请预先分配两张可见卡，并将 `MODEL` 设为本地权重目录。
 同一执行模式内混批一致，不能替代默认图与 eager 的逐 token 对照。
 
+如需定位同一输入的在线差异，另开窗口，在服务所在容器执行以下命令。
+将完整的单条用户消息保存为 UTF-8 的 `prompt.txt`，`MODEL` 使用服务返回的模型 ID。
+按原始请求选择是否传 `--thinking`。省略时保留模板默认设置。
+
+```bash
+python -m tools.vllm_chat_replay --port 8000 --model "$MODEL" \
+  --prompt-file prompt.txt --thinking --max-tokens 16384 \
+  --concurrency 8 --rounds 2 > replay.json
+```
+
+工具只连接本机，先发一次串行请求，再发两轮，每轮并发上限为 8。每次使用独立的
+`cache_salt`。检查返回的模型、回执唯一性、token 数和停止原因。输出摘要中不保存
+输入、正文、思考文本或 token 序列。请求失败、未正常停止、正文为空、token 序列
+或正文有变化均返回非零。代码围栏奇偶只作辅助信息，不判断答案对错。
+此结果只表示这些请求的观测值。实际混批使用上面的 Worker 探针判定。
+先结束诊断并排空请求，再开启 HumanEval 的指标窗口。不得将重放结果并入计分。
+
 含 GDN 层的模型在上游 v0.36.0 需要检查两处限制。
 `QwenGatedDeltaNetAttention` 在批次不变模式下拒绝推测解码和 ReplaySSM。
 去掉这两项后，初始化 KV 时仍会逐层检查 `supports_batch_invariance()`。
