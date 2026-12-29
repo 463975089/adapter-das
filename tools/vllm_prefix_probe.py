@@ -138,15 +138,21 @@ def _check_sweep(tokens, unit):
         raise ValueError("need six match units with space for a partial unit and eight generated tokens")
 
 
+def boundary_layout(size, unit):
+    """Return each adjacent warm boundary and the primer size that produces it."""
+    # Leave a partial unit after the boundary. Even the eight generated tokens
+    # of the primer cannot fill this unit and leak into the expected hit count.
+    midpoint = size // (2 * unit) * unit
+    return [(boundary, boundary + min(unit // 2, unit - 9))
+            for boundary in (midpoint, midpoint + unit)]
+
+
 def sweep(fetch, generate, tokens, unit):
     """Hold the continuation fixed while moving the cache boundary by one unit."""
     _check_sweep(tokens, unit)
-    # Leave a partial unit after the boundary. Even the eight generated tokens
-    # of the primer cannot fill this unit and leak into the expected hit count.
-    midpoint = len(tokens) // (2 * unit) * unit
     rows, cold = [], []
-    for boundary in (midpoint, midpoint + unit):
-        primer = tokens[:boundary + min(unit // 2, unit - 9)]
+    for boundary, primer_size in boundary_layout(len(tokens), unit):
+        primer = tokens[:primer_size]
         row, reference = _measure(fetch, lambda salt: generate(salt, primer),
                                   lambda salt: generate(salt, tokens),
                                   expected_prompts=(primer, tokens, tokens, tokens))

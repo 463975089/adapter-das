@@ -273,13 +273,44 @@ class PrefixProbeTests(unittest.TestCase):
         legacy = dict(gates={"prefix-boundaries": "PASS"}, prefix_boundaries=self.sweep())
         self.assertEqual(suite._paired_gates(legacy, legacy)["prefix-suffixes"], "FAIL")
 
+    def test_paired_prefix_reports_recheck_rows_even_with_two_pass_labels(self):
+        def check(gate, report, expected="FAIL"):
+            arm = {"gates": {gate: "PASS"}, gate.replace("-", "_"): report}
+            self.assertEqual(suite._paired_gates(arm, arm)[gate], expected)
+
+        cache = self.measure()
+        check("prefix-extension", cache)
+        check("prefix-cache", dict(cache, hits=[False, 64, 0]))
+        check("prefix-cache", dict(cache, hits=[0, 97, 0]))
+        check("prefix-cache", dict(cache, identical_token_ids=False))
+        sweep = self.sweep()
+        first, second = sweep["boundaries"]
+        check("prefix-extension", first, "PASS")
+        check("prefix-extension", dict(first, hits=[0, 192, 0, 422]))
+        check("prefix-extension", dict(first, hits=[0, 233, 0, 384]))
+        check("prefix-extension", dict(first, first_mismatch_1based={"warm_isolated": 3}))
+        check("prefix-cache", first)
+        for edit in (dict(hits=[0, 192, 0, 384]), dict(hits=[0, 256, 0, 383]),
+                     dict(hits=[1, 256, 0, 384]), dict(hits=[]), dict(expected_warm_hits=192),
+                     dict(extended_tokens=420), dict(prompt_tokens=287), dict(identical_token_ids=False),
+                     dict(first_mismatch_1based={"warm_replay": 3})):
+            with self.subTest(edit=edit):
+                check("prefix-boundaries", dict(sweep, boundaries=[first, dict(second, **edit)]))
+        check("prefix-boundaries", dict(sweep, boundaries=[first, first]))
+        suffixes = self.suffixes()
+        rows = suffixes["suffixes"]
+        for edit in (dict(hits=[False, 48, 0, 96]), dict(hits=[0, 48.0, 0, 96]),
+                     dict(extended_tokens=97.0), dict(prompt_tokens=55.0)):
+            check("prefix-suffixes", dict(suffixes, suffixes=[dict(rows[0], **edit), *rows[1:]]))
+
     def test_qwen_gate_is_present_on_both_runs(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json"))
         self.assertTrue(all(case["verify_prefix_cache"] for case in cases))
         self.assertTrue(any(case.get("enable_mamba_shared_prefix_checkpoint") for case in cases))
         for gate in ("prefix-cache", "prefix-extension", "prefix-boundaries"):
             key = gate.replace("-", "_")
-            report = self.sweep() if gate == "prefix-boundaries" else self.measure()
+            report = {"prefix-cache": self.measure(), "prefix-extension": self.sweep()["boundaries"][0],
+                      "prefix-boundaries": self.sweep()}[gate]
             ok = {"gates": {gate: "PASS"}, key: report}
             self.assertEqual(suite._paired_gates(ok, ok)[gate], "PASS")
             self.assertEqual(suite._paired_gates(ok, dict(gates={}))[gate], "FAIL")

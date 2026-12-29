@@ -1416,6 +1416,25 @@ def exercise_tools(config, path, port, name):
 _PREFIX_GATES = ("prefix-cache", "prefix-extension", "prefix-boundaries", "prefix-suffixes")
 
 
+def _valid_prefix_row(row, *, extended):
+    """Recheck saved probe evidence before comparing two successful runs."""
+    if (not isinstance(row, dict) or row.get("verdict") != "PASS"
+            or row.get("identical_token_ids") is not True or "first_mismatch_1based" in row):
+        return False
+    hits = row.get("hits")
+    size = row.get("prompt_tokens")
+    if (type(size) is not int or size <= 0 or not isinstance(hits, list)
+            or len(hits) != (4 if extended else 3) or any(type(n) is not int for n in hits)
+            or hits[0] != 0 or hits[2] != 0 or hits[1] <= 0):
+        return False
+    if not extended:
+        return "extended_tokens" not in row and hits[1] <= size
+    full = row.get("extended_tokens")
+    # The primer may have generated up to eight more common tokens.
+    return (type(full) is int and full > size and hits[1] <= min(size + 8, full)
+            and 0 < hits[3] <= full)
+
+
 def _prefix_reference(run, gate):
     """Compare independent cold requests, never engine-specific hit counts."""
     receipt = run.get(gate.replace("-", "_"))
@@ -1435,8 +1454,7 @@ def _prefix_reference(run, gate):
         primer_size, warm, replay = suffix_layout(size, unit)
         refs = []
         for n, row in enumerate(rows, 1):
-            if (not isinstance(row, dict) or row.get("verdict") != "PASS"
-                    or row.get("identical_token_ids") is not True or row.get("first_mismatch_1based")
+            if (not _valid_prefix_row(row, extended=True)
                     or row.get("prompt_tokens") != primer_size or type(row.get("suffix_tokens")) is not int
                     or row.get("suffix_tokens") != n or row.get("extended_tokens") != replay + n
                     or row.get("hits") != [0, warm, 0, replay]
@@ -1448,15 +1466,29 @@ def _prefix_reference(run, gate):
             return None
         return size, tuple(refs)
     if gate == "prefix-boundaries":
+        from tools.vllm_prefix_probe import boundary_layout
+
         unit = receipt.get("match_unit")
         rows = receipt.get("boundaries")
         if (type(unit) is not int or unit < 10 or not isinstance(rows, list) or len(rows) != 2
                 or receipt.get("identical_cold_outputs") is not True
-                or any(not isinstance(row, dict) or row.get("cold_reference_sha256") != digest
-                       or row.get("verdict") != "PASS" for row in rows)):
+                or any(not _valid_prefix_row(row, extended=True)
+                       or row.get("cold_reference_sha256") != digest for row in rows)):
             return None
-        return digest, unit
-    return digest, None
+        size = rows[0]["extended_tokens"]
+        if size < 6 * unit:
+            return None
+        for row, (boundary, primer) in zip(rows, boundary_layout(size, unit)):
+            _, warm, _, replay = row["hits"]
+            if (row["extended_tokens"] != size or row["prompt_tokens"] != primer
+                    or type(row.get("expected_warm_hits")) is not int
+                    or row["expected_warm_hits"] != boundary or warm != boundary
+                    or replay < boundary or replay % unit):
+                return None
+        return digest, unit, size
+    if not _valid_prefix_row(receipt, extended=gate == "prefix-extension"):
+        return None
+    return digest, receipt["prompt_tokens"], receipt.get("extended_tokens")
 
 
 def _paired_gates(first, second):
