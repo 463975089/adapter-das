@@ -95,11 +95,12 @@ vLLM 构建先产出带戳的 `linux_x86_64` wheel。manylinux 修复是独立�
 共用 DTK 和 PyTorch 版本标签。
 
 没有 GitHub Actions 时，在任意 Linux DTK 容器、仓库根目录运行
-`bash third_party/vllm/build_wheel.sh`：脚本只安装 torch/AICC/Rust 1.95.0、
-配置 rsproxy-sparse Cargo 源并编译 raw vLLM wheel，不做系统相关的 manylinux
-修复。可用 `VLLM_MIRROR` 指定本地 vLLM 源码镜像，用 `DAS_BUILD_STAMP` 固定版本戳。
-Rocky 8 上编译前需先 `dnf install -y perl-IPC-Cmd`；随后按上面的
-`repair_manylinux.py` 步骤单独修复 manylinux。
+`bash third_party/vllm/build_wheel.sh`：脚本安装 torch/AICC/Rust 1.95.0、
+配置 rsproxy-sparse Cargo 源并调用 `packaging/build.sh --with-vllm` 产出
+raw vLLM + adapter/kernel wheels，不做系统相关的 manylinux 修复。
+Rocky 8 上脚本发现缺少 Perl IPC::Cmd 时会自动 `dnf install -y perl-IPC-Cmd`；
+随后按上面的 `repair_manylinux.py` 步骤单独修复 manylinux。可用 `VLLM_MIRROR`
+指定本地 vLLM 源码镜像，用 `DAS_BUILD_STAMP` 固定版本戳。
 
 ## 4. 验证产物并安装
 

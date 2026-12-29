@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #
-# Generic Linux build helper: run inside a DTK container from an adapter-das
-# checkout. It builds the raw vLLM wheel; manylinux repair is intentionally a
-# separate OS/glibc-specific step (`repair_manylinux.py`).
+# Generic Linux build helper: prepares the DTK toolchain, then calls
+# packaging/build.sh --with-vllm. manylinux repair is intentionally a separate
+# OS/glibc-specific step (`repair_manylinux.py`).
 #   cd <adapter-das checkout>
 #   bash third_party/vllm/build_wheel.sh
 #
@@ -26,8 +26,10 @@ export ROCM_PATH=/opt/dtk
 export DTKROOT=/opt/dtk
 export DTK_VER=2610
 export DAS_DTK_TAG=2610
-INDEX="http://10.16.1.201:9929/nightly/dtk2610/+simple/"
-TRUSTED="10.16.1.201"
+PYPI_URL="${PYPI_URL:-http://10.16.1.201:9929}"
+RESOURCE_SERVER_URL="${RESOURCE_SERVER_URL:-http://10.16.1.201:8000}"
+INDEX="${PYPI_URL%/}/nightly/dtk${DTK_VER}/+simple/"
+TRUSTED="${PYPI_URL#*://}"; TRUSTED="${TRUSTED%%/*}"; TRUSTED="${TRUSTED%%:*}"
 
 # --- Python build dependencies (torch from the DTK nightly archive) ---
 python3 -m pip install --no-cache-dir -i "$INDEX" --trusted-host "$TRUSTED" \
@@ -37,9 +39,19 @@ python3 -m pip install --no-cache-dir -i "$INDEX" --trusted-host "$TRUSTED" \
 
 # --- AICC / AI LLVM 22 ---
 if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
-  wget -q "http://10.16.1.201:8000/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
+  wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
   yes | bash /tmp/hcu_llvm_installer.sh
   rm -f /tmp/hcu_llvm_installer.sh
+fi
+
+# OpenSSL vendored build (vLLM Rust frontend) needs Perl IPC::Cmd.
+if ! perl -MIPC::Cmd -e1 >/dev/null 2>&1; then
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y perl-IPC-Cmd
+  else
+    echo "perl IPC::Cmd is required; install it with your OS package manager" >&2
+    exit 1
+  fi
 fi
 
 # --- Rust 1.95.0: install rustup/toolchain inside this container ---
@@ -79,8 +91,14 @@ EOF_CARGO
 export CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
+# setuptools-scm strips GIT_CONFIG_GLOBAL when invoking git; persist the
+# checkout as a safe directory in the real HOME config as well.
+git config --file "$HOME/.gitconfig" --add safe.directory "$REPO_ROOT"
+
 # --- vLLM build inputs: five HCU architectures supported by hcu.patch ---
-export AMDGPU_TARGETS='gfx928;gfx92a;gfx936;gfx938;gfx946'
+: "${AMDGPU_TARGETS:=gfx928;gfx92a;gfx936;gfx938;gfx946}"
+: "${VLLM_AMDGPU_TARGETS:=gfx928;gfx92a;gfx936;gfx938;gfx946}"
+export AMDGPU_TARGETS VLLM_AMDGPU_TARGETS
 : "${MAX_JOBS:=32}"
 : "${CARGO_BUILD_JOBS:=16}"
 export MAX_JOBS CARGO_BUILD_JOBS
@@ -96,10 +114,10 @@ export DAS_PLATFORM_TAG="dtk${DAS_DTK_TAG#dtk}.${TORCH_TAG}"
 echo "DAS_PLATFORM_TAG=$DAS_PLATFORM_TAG"
 echo "DAS_BUILD_STAMP=$DAS_BUILD_STAMP"
 
-# --- Build vLLM source (raw linux wheel; repair manylinux separately) ---
-args=()
+# --- Build raw vLLM + adapter + kernel wheels; repair manylinux separately ---
+args=(--with-vllm)
 if [[ -n "${VLLM_MIRROR:-}" ]]; then
-  args+=(--mirror "$VLLM_MIRROR")
+  args+=(--vllm-mirror="$VLLM_MIRROR")
 fi
-python3 third_party/vllm/build.py "${args[@]}"
+bash packaging/build.sh "${args[@]}"
 ls -lh dist/vllm-*.whl
