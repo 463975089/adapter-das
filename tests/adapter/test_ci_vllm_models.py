@@ -539,6 +539,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         wk = "(Worker_TP0 pid=17) INFO 12-29 18:46:37 [utils.py:486] "
         config = ("Initializing a V1 LLM engine (v0.36.0) with config: model='/m', "
                   "speculative_config=SpeculativeConfig(method='mtp', model='/m', num_spec_tokens=3), "
+                  "tensor_parallel_size=2, pipeline_parallel_size=1, data_parallel_size=1, "
+                  "decode_context_parallel_size=1, "
                   "kernel_config=KernelConfig(moe_backend='aiter')\n")
         header = "  layer | count | backend | modules\n"
         target = (wk + "Backends selected for Qwen4ExpForConditionalGeneration (/m):\n" + wk + header +
@@ -551,6 +553,20 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         case = dict(tp=2, mtp=3, moe_backend="aiter", aiter_experts=spec)
         valid = target + draft
         expected = dict(moe_backend="aiter", aiter_experts=spec)
+        for old, new in (("v0.36.0", "v0.33.0"), ("method='mtp'", "method='ngram'"),
+                         ("num_spec_tokens=3", "num_spec_tokens=2"), ("tensor_parallel_size=2", "tensor_parallel_size=4"),
+                         ("pipeline_parallel_size=1", "pipeline_parallel_size=2"),
+                         ("data_parallel_size=1", "data_parallel_size=2"),
+                         ("decode_context_parallel_size=1", "decode_context_parallel_size=2"),
+                         ("Worker_TP0", "EngineCore"), ("Worker_TP0", "Worker_TP0_EP0")):
+            with self.subTest(field=old), self.assertRaisesRegex(suite.SuiteError, "AITER"):
+                suite.runtime_evidence(case, (config + valid).replace(old, new), {})
+        with self.assertRaisesRegex(suite.SuiteError, "AITER"):
+            suite.runtime_evidence(case, config + valid, {}, served_path="/different")
+        self.assertEqual(suite.runtime_evidence(case, config + valid, {}, served_path="/m"), expected)
+        placed = dict(gates={"aiter-experts": "PASS"}, tp=2, enable_expert_parallel=False,
+                      fp8_weights=True, devices=[0, 1], architectures=["gfx938"] * 2)
+        self.assertEqual(suite._placement(placed), {k: v for k, v in placed.items() if k != "gates"})
         for text in (valid, draft + target, valid.replace("\n", "\r\n")):
             self.assertEqual(suite.runtime_evidence(case, config + text, {}), expected)
         for impl, tag in (("HcuAiterInt8Experts", "int8"), ("CTChannelFp8Experts", "float8_e4m3fn")):

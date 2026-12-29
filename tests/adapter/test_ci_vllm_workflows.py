@@ -124,12 +124,54 @@ class WorkflowTests(unittest.TestCase):
             report = dict(items={model: "PASS"}, models={model: gates}, verdict="PASS",
                           packages=packages, probe_logprobs=True,
                           graph_frontend="rust" if mode == "rust" else "python",
-                          placements={model: dict.fromkeys(arms, {"devices": [0, 1]})})
+                          placements={model: {arm: dict(devices=[0, 1], tp=2, enable_expert_parallel=False,
+                                                       architectures=["gfx936"] * 2) for arm in arms}})
             with self.subTest(mode=mode):
                 self.assertTrue(check_summary(report, request, "0,1"))
                 self.assertFalse(check_summary(dict(report, packages={"vllm": "0.36.0"}), request, "0,1"))
+                for arm in arms:
+                    placement = report["placements"][model][arm]
+                    for changes in (dict(tp=4), dict(tp=2.0), dict(enable_expert_parallel=True),
+                                    dict(enable_expert_parallel=0), dict(devices=[0, 0])):
+                        with mock.patch.dict(placement, changes):
+                            self.assertFalse(check_summary(report, request, "0,1"))
+                    for key in ("tp", "enable_expert_parallel"):
+                        with mock.patch.dict(placement):
+                            del placement[key]
+                            self.assertFalse(check_summary(report, request, "0,1"))
                 gates.pop("aiter-experts")
                 self.assertFalse(check_summary(report, request, "0,1"))
+
+    def test_manual_l2_report_requires_opt_in_and_fp8_weight_placement(self):
+        from ci.vllm_l2_report import check_summary
+
+        for model, tp in (("q38-27b-fp8", 2), ("q4-ple-fp8-tp-aiter", 2), ("q38-next-fp8-tp-aiter", 4)):
+            devices = list(range(tp))
+            mask = ",".join(map(str, devices))
+            gates = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long",
+                                   "MTP", "tools", "prefix-cache", "aiter-experts"), "PASS")
+            arms = {arm: dict(devices=devices, tp=tp, enable_expert_parallel=False,
+                              fp8_weights=True, architectures=["gfx938"] * tp) for arm in ("python", "rust")}
+            report = dict(items={model: "PASS"}, models={model: gates}, verdict="PASS",
+                          packages={"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0"},
+                          placements={model: arms})
+            request = model + ":frontends"
+            with self.subTest(model=model):
+                if model == "q38-27b-fp8":
+                    self.assertFalse(check_summary(report, request, mask))
+                    continue
+                self.assertTrue(check_summary(report, request, mask))
+                for arm in arms.values():
+                    for change in (dict(fp8_weights=False), dict(fp8_weights=1), dict(architectures=None),
+                                   dict(architectures=["gfx938"] * (tp - 1)),
+                                   dict(architectures=["gfx938"] * (tp - 1) + ["gfx936"])):
+                        with mock.patch.dict(arm, change):
+                            self.assertFalse(check_summary(report, request, mask))
+                # A matching pair of duplicate device lists is not a TP reservation.
+                with mock.patch.dict(arms["python"], devices=[0] * tp), mock.patch.dict(
+                    arms["rust"], devices=[0] * tp
+                ):
+                    self.assertFalse(check_summary(report, request, ",".join(["0"] * tp)))
 
     def test_manual_qwen_notification_preserves_raw_evidence(self):
         from ci import feishu_notify as notify

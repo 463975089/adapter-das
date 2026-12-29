@@ -588,17 +588,35 @@ _AITER_EXPERTS = {
 }
 
 
-def _aiter_inventory(log, configs, expected):
+def _aiter_inventory(log, configs, case, served_path):
     """Core logs one global inventory per model. It proves layer selection, not kernel calls."""
-    if len(configs) != 1 or "num_spec_tokens=3)" not in configs[0]:
+    expected = case["aiter_experts"]
+    if len(configs) != 1:
         raise SuiteError("AITER experts require a single MTP3 engine")
+    config = configs[0]
+    engine = re.search(r"Initializing a V1 LLM engine \(v([^()]+)\) with config: ", config)
+    if not engine:
+        raise SuiteError("AITER engine version missing")
+    try:
+        check_versions({"vllm": engine[1]}, require_plugin=False)
+    except ValueError as exc:
+        raise SuiteError("AITER engine version mismatch") from exc
+    if not re.search(r"speculative_config=SpeculativeConfig\(method='mtp', [^)]*\bnum_spec_tokens=3\)", config):
+        raise SuiteError("AITER experts require MTP3")
+    if served_path is not None and f"with config: model={str(served_path)!r}, speculative_config=" not in config:
+        raise SuiteError("AITER engine checkpoint differs from launch")
+    for axis in ("tensor", "pipeline", "data", "decode_context"):
+        size = case["tp"] if axis == "tensor" else 1
+        if re.findall(rf"\b{axis}_parallel_size=(\d+)(?=,|$)", config) != [str(size)]:
+            raise SuiteError(f"AITER engine has incorrect {axis} parallel size")
+    worker_name = "Worker_TP0" if case["tp"] > 1 else "EngineCore"
     owner = role = None
     selected = {}
     for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
         header = re.search(r"Backends selected for (\w+) \((.+)\):$", line)
         if not header and not re.search(r"\bmoe\s*\|", line):
             continue
-        worker = re.match(r"^\(((?:Worker_TP0|EngineCore) pid=[1-9]\d*)\)", line)
+        worker = re.match(rf"^\(({worker_name} pid=[1-9]\d*)\)", line)
         if not worker or (owner is not None and owner != worker[1]):
             raise SuiteError("AITER experts require the same worker for both models")
         owner = worker[1]
@@ -626,7 +644,7 @@ def _aiter_inventory(log, configs, expected):
     return selected
 
 
-def runtime_evidence(case, log, model_config):
+def runtime_evidence(case, log, model_config, *, served_path=None):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
     expected = case.get("expected_dtype")
@@ -652,7 +670,7 @@ def runtime_evidence(case, log, model_config):
             raise SuiteError("missing MoE engine configuration")
         evidence["moe_backend"] = moe
     if "aiter_experts" in case:
-        evidence["aiter_experts"] = _aiter_inventory(log, configs, case["aiter_experts"])
+        evidence["aiter_experts"] = _aiter_inventory(log, configs, case, served_path)
     if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
         if not configs:
             raise SuiteError("missing engine configuration evidence")
@@ -1366,8 +1384,10 @@ def _paired_gates(first, second):
 
 
 def _placement(run):
-    return {key: run[key] for key in ("devices", "architectures", "requested_kv_cache_dtype",
-                                      "kv_cache_dtype") if key in run}
+    fields = ("devices", "architectures", "requested_kv_cache_dtype", "kv_cache_dtype")
+    if "aiter-experts" in run.get("gates", {}):
+        fields += ("tp", "enable_expert_parallel", "fp8_weights")
+    return {key: run[key] for key in fields if key in run}
 
 
 def _probe_differences(eager, default):
@@ -1804,6 +1824,9 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             result.update(architectures=arches, requested_kv_cache_dtype=case["kv_cache_dtype"])
             case = resolve_fp8_kv(case, arches, workers)
             result["kv_cache_dtype"] = case["kv_cache_dtype"]
+        elif "aiter_experts" in case:
+            arches = _device_arches(env)
+            result["architectures"] = arches
         command = _command_builder(case, path, port, name)
         if list(command[:2]) == ["vllm", "serve"]:
             result["executable"] = serve_entrypoint()
@@ -1814,6 +1837,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         if list(command[:2]) == ["vllm", "serve"]:
             expected = case.get("expected_weight_format")
             result["fp8_weights"] = check_placement(path, env, workers, expected=expected, arches=arches)
+            if case.get("aiter_experts", {}).get("target") == "CTChannelFp8Experts" and not result["fp8_weights"]:
+                raise SuiteError("AITER FP8 case requires FP8 checkpoint weights")
             if expected:
                 result["weight_format"] = expected
             # A long eager or frontend run can outlive the initial CI reservation check.
@@ -1840,7 +1865,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                       or any(case.get(k) for k in ("numa_bind", "extensible_kv", "awq", "compilation_config",
                                                    "kernel_config", "performance_mode")))
             model_config = json.loads((path/"config.json").read_text(encoding="utf-8")) if verify else {}
-            runtime = runtime_evidence(case, startup_log, model_config)
+            runtime = runtime_evidence(case, startup_log, model_config, served_path=path)
             if runtime:
                 result["runtime"] = runtime
             if "aiter_experts" in runtime:

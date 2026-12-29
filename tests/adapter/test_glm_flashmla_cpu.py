@@ -6,6 +6,7 @@ import ast
 from contextlib import nullcontext
 import os
 import runpy
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 import pytest
@@ -276,6 +277,40 @@ def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, 
             assert not indexer.matches(cfg)
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
     assert not indexer.matches(cfg)
+
+
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_packed_glm_pcp_prepare_requires_core_k_insert(monkeypatch, quant):
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+
+    cfg = config()
+    cfg.model_config.quantization = quant
+    if quant == "compressed-tensors":
+        cfg.quant_config = NS(quant_format="int-quantized")
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.compilation_config = NS(splitting_ops=[], use_inductor_graph_partition=False)
+    layer = NS(compress_ratio=1, topk_tokens=2048, head_dim=128, use_fp4_cache=False,
+               quant_block_size=128, scale_fmt="ue8m0", candidate_blocks=None,
+               candidate_block_size=0, candidate_write=False, dcp_world_size=1,
+               use_pcp=True, skip_k_cache_insert=True)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", NS(current_platform=NS(dispatch_key="CUDA")))
+    core = NS(rocm_aiter_sparse_attn_indexer=lambda *, use_pcp, pcp_shard_decode_requests: None)
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.ops", NS(rocm_aiter_mla_sparse=core))
+    registrations = []
+    monkeypatch.setattr(indexer, "_register", registrations.append)
+
+    # V32 gathers K before Core inserts it. A fused rank-local write is invalid in PCP.
+    with pytest.raises(ValueError, match="Core K insertion"):
+        indexer.prepare(layer, cfg)
+    layer.skip_k_cache_insert = False
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "rocm_aiter_sparse_attn_indexer", lambda *, use_pcp: None)
+        with pytest.raises(ValueError, match="parallel indexer ABI"):
+            indexer.prepare(layer, cfg)
+    assert not registrations and not cfg.compilation_config.splitting_ops
+    indexer.prepare(layer, cfg)
+    assert registrations == ["CUDA"]
+    assert cfg.compilation_config.splitting_ops == ["vllm::" + glm_flashmla.OP_NAME]
 
 
 @pytest.mark.parametrize("shard", [False, True])
