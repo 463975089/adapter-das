@@ -1086,7 +1086,11 @@ RDMA 传输计数和实际 MTP 宽度。单独标记已启动、传输通过、�
 推理命令沿用官方选项，设备掩码属于调度环境。共享文件系统、CPU、内存出现瓶颈时错开加载和编译。
 
 Qwen3.5 的 TP2+EP+MTP3 和 PP2 复验使用 `tests/manifests/vllm_q35_mtp_v036.json`。
-`model_sampling: true` 让服务读取权重默认采样，保留种子和输出预算。不要因为贪心截断就降低
+`model_sampling: true` 让服务读取权重默认采样，保留种子和输出预算。检查模型卡和
+`generation_config.json` 的差异。该清单的通用思考请求另用 `chat_presence_penalty: 1.5`，
+只向聊天请求添加 `presence_penalty`。保持原始权重配置和服务参数不变。不要把这个值用于
+所有模型或套用到 HumanEval 编程任务。复核 `chat_options`，用相同的采样参数做配对。
+不要因为贪心截断就降低
 完整性要求。保留原失败记录，用同一预算对照采样，并核实 G1–G4、思考、工具和 MTP 接受计数。
 旧清单仍按贪心运行。FP8 权重用例仅在 gfx938 单独点选。
 Qwen3.5 的本地 FA + MTP3 单独点选 `q35-bf-tp2-ep-mtp3-fa` 或

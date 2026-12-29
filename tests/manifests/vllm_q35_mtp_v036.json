@@ -9,6 +9,7 @@
     "reasoning_parser": "qwen3",
     "chat_max_tokens": 8192,
     "model_sampling": true,
+    "chat_presence_penalty": 1.5,
     "tool_probe": {
       "parser": "qwen3_coder",
       "start_token": "<tool_call>",

@@ -312,6 +312,15 @@ G2–G4 前后从同一个空闲引擎采集指标。查看两种模式的 `resu
 错误或首位完全没有接受时检查失败。旧版报告若缺少验证次数，请重新运行。
 EvalScope 和并行长窗口仍要求每个位置实际接受过 token。
 
+### 聊天请求与模型采样
+
+先检查权重目录中的模型卡和 `generation_config.json`。本次 Qwen3.5-35B-A3B 权重配置中
+已有温度 1、top_p 0.95 和 top_k 20，缺少通用思考示例中的 presence_penalty。
+`vllm_q35_mtp_v036.json` 使用 `model_sampling: true`，另在通用聊天请求中通过
+`chat_presence_penalty: 1.5` 补这一项。清单未指定时不发送该字段。参数范围为 −2 到 2。
+不要修改模型文件、服务默认值或 HumanEval 的生成参数。原始配置和补充参数后的记录分开报告。
+两次启动的 `chat_options` 不同，配对验收失败。
+
 ### 可扩展 KV cache 与推测采样显存
 
 使用同一份权重分别测 eager 和默认图。运行前确认两张卡空闲，并把模型根目录改成

@@ -486,6 +486,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2, 2, 2])
         for case in cases:
             self.assertTrue(case["model_sampling"])
+            self.assertEqual(case["chat_presence_penalty"], 1.5)
+            self.assertNotIn("--presence-penalty", suite.server_argv(case, "local", 8000, "ci"))
             self.assertEqual(case["mtp"], 3)
             self.assertTrue(case["enable_expert_parallel"])
             self.assertFalse(case.get("eager"))
@@ -747,6 +749,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 model.update(change)
                 path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
                 with self.subTest(change=change), self.assertRaisesRegex(suite.SuiteError, "verify_mtp_attention"):
+                    suite.load_models(path)
+
+    def test_chat_presence_penalty_only_changes_requested_field(self):
+        with patch.object(suite, "http_json", return_value=self.response()) as http:
+            suite.chat("base", "chat", "hi", model_sampling=True)
+            baseline = http.call_args.args[2]
+            self.assertNotIn("presence_penalty", baseline)
+            suite.chat("base", "chat", "hi", model_sampling=True, presence_penalty=1.5)
+            self.assertEqual(http.call_args.args[2], dict(baseline, presence_penalty=1.5))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "models.json"
+            for val in (None, "1.5", True, -2.1, 2.01, float("nan")):
+                model = dict(id="probe", path="local", tp=1, model_sampling=True, chat_presence_penalty=val)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(value=val), self.assertRaisesRegex(suite.SuiteError, "presence_penalty"):
                     suite.load_models(path)
 
     def test_model_sampling_must_be_boolean(self):
@@ -2362,6 +2379,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                            for k in suite.GATES[1:]}}
         default = self._graph_run(r)
         self.assertEqual(suite.compare_graphs(r, default)["verdict"], "PASS")
+        mixed = dict(default, chat_options={"presence_penalty": 1.5})
+        self.assertEqual(suite.compare_graphs(r, mixed)["gates"]["G1-launch"], "FAIL")
         for key in ("FA_BATCH_INVARIANCE_ENABLE", "VLLM_BATCH_INVARIANT"):
             diag = {"batch_invariance_env": {key: "1"}}
             with self.subTest(setting=key):

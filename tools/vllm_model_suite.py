@@ -446,7 +446,7 @@ def arithmetic_answer_ok(response):
 
 
 def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKENS,
-         model_sampling=False):
+         model_sampling=False, presence_penalty=None):
     payload = {
         "model": name, "messages": [{"role": "user", "content": prompt}],
         "seed": 0, "max_tokens": max_tokens,
@@ -455,6 +455,8 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     # Let the server resolve the checkpoint's generation defaults on opt-in.
     if not model_sampling:
         payload["temperature"] = 0
+    if presence_penalty is not None:
+        payload["presence_penalty"] = presence_penalty
     # Non-streaming reasoning can exhaust the short HTTP deadline before
     # the first byte, particularly under eager decoding with a large budget.
     timeout = 600 if thinking and max_tokens > DEFAULT_CHAT_MAX_TOKENS else 120
@@ -1548,7 +1550,8 @@ def _paired_gates(first, second):
                 verify_receipt(arm)
         except ValueError:
             gates["context-limit"] = "FAIL"
-    if _placement(first) != _placement(second) or not _same_batch_settings(first, second):
+    if (_placement(first) != _placement(second) or not _same_batch_settings(first, second)
+            or first.get("chat_options") != second.get("chat_options")):
         gates["G1-launch"] = "FAIL"
     if gates.get("aiter-experts") == "PASS":
         left = first.get("runtime", {}).get("aiter_experts")
@@ -2068,6 +2071,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             }
             if case.get("model_sampling"):
                 chat_options["model_sampling"] = True
+            if "chat_presence_penalty" in case:
+                chat_options["presence_penalty"] = case["chat_presence_penalty"]
             result["chat_options"] = chat_options
             try:
                 chat(base, name, "Say hello in one short sentence.", **chat_options)
@@ -2236,6 +2241,10 @@ def load_models(path):
                 raise SuiteError(f"invalid {option}: {mid}")
         if model.get("verify_sampling") and "max_num_seqs" in model:
             raise SuiteError(f"sampling probe requires default concurrency: {mid}")
+        if "chat_presence_penalty" in model:
+            penalty = model["chat_presence_penalty"]
+            if type(penalty) not in (int, float) or not -2 <= penalty <= 2:
+                raise SuiteError(f"invalid chat_presence_penalty: {mid}")
         if "chat_max_tokens" in model:
             limit = model["chat_max_tokens"]
             if type(limit) is not int or limit < 1 or (length != -1 and limit >= length):
