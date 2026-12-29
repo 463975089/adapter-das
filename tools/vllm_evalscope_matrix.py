@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 from tools import vllm_evalscope as single
+from tools.vllm_parallel_profile import _startup
 
 
 def _cases(profile):
@@ -41,15 +42,27 @@ def check_matrix(manifest_path, eval_root, log_root, runs):
         if len({(root / name).resolve() for name in runs.values()}) != len(cases):
             raise ValueError("Every window needs an independent run directory")
 
-    windows, hashes = {}, {}
-    for slot, (model, frontend) in cases.items():
+    windows, hashes, metric_pairs = {}, {}, set()
+    for slot, (alias, frontend) in cases.items():
         name = runs[slot]
+        # A whole pair of scrapes can have the same counts, token lengths and
+        # histogram as another run. Use Core's served name as the join key in
+        # startup, EvalScope paths and the Prometheus model_name labels.
+        model = f"{alias}-{frontend}-{name}"
         logs = log_root / name
         before, after = logs / "evalgraph.before", logs / "evalgraph.after"
         digest = hashlib.sha256(after.read_bytes()).hexdigest()
         if digest in hashes.values():
             raise ValueError(f"{slot}: reused graph window")
         hashes[slot] = digest
+        metrics = (logs / "eval.before", logs / "eval.after")
+        pair = tuple(hashlib.sha256(p.read_bytes()).hexdigest() for p in metrics)
+        if pair in metric_pairs:
+            raise ValueError(f"{slot}: reused metric window")
+        metric_pairs.add(pair)
+        served = _startup(before.read_text(encoding="utf-8", errors="replace")).get("served_model_name")
+        if served not in (model, [model]):
+            raise ValueError(f"{slot}: startup must serve this window as {model}")
         args = single.parse_args([
             str(eval_root / name), "--model", model, "--require-thinking",
             "--require-reasoning-content", "--minimum-passed", str(len(single.TASKS)),
@@ -57,7 +70,7 @@ def check_matrix(manifest_path, eval_root, log_root, runs):
             "--graph-logs", str(before), str(after),
             "--expected-graph-mode", "FULL_AND_PIECEWISE",
             "--verify-chat-window", "--expected-frontend", frontend,
-            "--speculative-metrics", str(logs / "eval.before"), str(logs / "eval.after"),
+            "--speculative-metrics", *map(str, metrics),
             "--draft-width", str(profile["draft_width"]), "--expected-decode-engines", "1",
             "--require-active-decode-engines", "--require-all-draft-positions",
         ])

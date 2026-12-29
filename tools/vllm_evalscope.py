@@ -9,8 +9,14 @@ from pathlib import Path
 
 if __package__:
     from tools.vllm_output_diagnostics import repeated_tail
+    from tools.vllm_parallel_profile import (
+        PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode, worker_dispatches,
+    )
 else:
     from vllm_output_diagnostics import repeated_tail
+    from vllm_parallel_profile import (
+        PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode, worker_dispatches,
+    )
 
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
@@ -66,15 +72,22 @@ def _chat_window(log_delta, expected, *, check_source=False):
     return result
 
 
-def _check_frontend(frontend, before, delta, window, graphs):
-    """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
-    from tools.vllm_model_suite import _core_graph_rows, runtime_evidence
+def _check_access(frontend, before, delta, window, *, bootstrap_pid=None):
+    """Match one API process to the HTTP responses in its measured interval."""
+    from tools.vllm_model_suite import runtime_evidence
 
     if not before.endswith("\n") or not delta.endswith("\n"):
         raise ValueError("incomplete log record at a snapshot boundary")
     before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", log) for log in (before, delta))
     rust = frontend == "rust"
     runtime_evidence({"rust": rust}, before, {})
+    if bootstrap_pid is not None:
+        # Only the verified producer rank zero may host a second Uvicorn server.
+        # Keep the ordinary one-server check for the API and every other mode.
+        bootstrap = rf"^INFO:\s+Started server process \[{bootstrap_pid}\]\s*$"
+        before, count = re.subn(bootstrap, "", before, flags=re.MULTILINE)
+        if count != 1:
+            raise ValueError("missing or ambiguous Mooncake bootstrap process")
     markers = ("Frontend selection:", "Launching Rust frontend", "Started server process [")
     if (tuple(before.count(text) for text in markers) != (1, int(rust), int(not rust))
             or any(text in delta for text in markers)):
@@ -88,8 +101,6 @@ def _check_frontend(frontend, before, delta, window, graphs):
     pid = selection[1]
     if window["access_source"] != ("rust" if rust else "uvicorn"):
         raise ValueError("wrong HTTP access source")
-    if graphs.get("source") != ("worker_dispatch" if rust else None):
-        raise ValueError("wrong graph source")
     if rust:
         launch = (rf"^\(MainProcess pid={pid}\) INFO [\d:., -]+"
                   r"\[(?:v1/)?utils\.py:\d+\] Launching Rust frontend: ")
@@ -99,28 +110,33 @@ def _check_frontend(frontend, before, delta, window, graphs):
         frontend_pids = set(re.findall(r"^\(RustFrontend pid=(\d+)\)", before, re.MULTILINE))
         if frontend_pids != {window["access_pid"]}:
             raise ValueError("Rust frontend PID changed or missing at baseline")
-        worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
-        known = set(re.findall(worker, before, re.MULTILINE))
-        # The worker extension writes a complete one-batch row atomically.
-        # A truncated marker followed by an unrelated table is not a replay.
-        record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
-                  r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
-                  r"\| \d+ \| \d+ \| \d+ \| (?:CUDAGraphMode\.)?(?:FULL|PIECEWISE|NONE) \| 1 \|\r?$")
-        workers = re.findall(record, delta, re.MULTILINE)
-        # One output rank per engine. Do not combine different workers' rows
-        # just because both processes existed during startup.
-        producers = {name for name, _, _ in workers}
-        if (not workers or len(workers) != delta.count("**CUDAGraph Stats:**")
-                or not producers <= known or len(producers) != len(set(workers))
-                or len(producers) != len({dp for _, dp, _ in workers})):
-            raise ValueError("unknown or ambiguous graph worker")
+    elif (not re.search(rf"^INFO:\s+Started server process \[{pid}\]\s*$", before, re.MULTILINE)
+          or window["access_pid"] not in (None, pid)):
+        # Stock Uvicorn access records omit the PID. Its sole API startup
+        # must still belong to the process that selected the frontend.
+        raise ValueError("Uvicorn PID does not match frontend selection")
+    return pid, before, delta
+
+
+def _check_frontend(frontend, before, delta, window, graphs, *, bootstrap_pid=None,
+                    decode_window=None, require_active_decode_engines=False):
+    """Bind one 0.36 launch to its actual HTTP responses and graph producer."""
+    from tools.vllm_model_suite import _core_graph_rows
+
+    pid, before, delta = _check_access(frontend, before, delta, window, bootstrap_pid=bootstrap_pid)
+    rust = frontend == "rust"
+    if graphs.get("source") != ("worker_dispatch" if rust else None):
+        raise ValueError("wrong graph source")
+    if rust:
+        dispatch = worker_dispatches(before, delta)
+        if decode_window is not None:
+            # Match actual DP labels, not the engine count. Idle engines may
+            # leave gaps and active engines can contribute different modes.
+            active = {dp for dp, count in decode_window["requests_per_engine"].items() if count > 0}
+            if not dispatch <= active or (require_active_decode_engines and dispatch != active):
+                raise ValueError(f"graph workers {sorted(dispatch)} disagree with "
+                                 f"active decode engines {sorted(active)}")
     else:
-        # Stock Uvicorn access lines are PID-less. Require a unique Uvicorn
-        # startup and Core stats from that same process. Check an explicit
-        # access PID as well when the deployment prefixes those lines.
-        if (not re.search(rf"^INFO:\s+Started server process \[{pid}\]\s*$", before, re.MULTILINE)
-                or window["access_pid"] not in (None, pid)):
-            raise ValueError("Uvicorn PID does not match frontend selection")
         logger = (rf"^\(APIServer(?:_\d+)? pid={pid}\) INFO [\d:., -]+"
                   r"\[cuda_graph\.py:\d+\] [ \t]*")
         tables = re.findall(logger + r"\*\*CUDAGraph Stats:\*\*", delta, re.MULTILINE)
@@ -128,6 +144,31 @@ def _check_frontend(frontend, before, delta, window, graphs):
         if (not tables or len(tables) != delta.count("**CUDAGraph Stats:**")
                 or [row.strip() for row in rows] != _core_graph_rows(delta)):
             raise ValueError("graph table does not belong to the Python API server")
+
+
+def _prefill_chat_window(before, after, expected):
+    """The proxy forwards the same chat route to P, independently of D's frontend."""
+    delta = after[len(before):]
+    if "Initializing Mooncake Transfer Engine worker " in delta:
+        raise ValueError("Mooncake prefill worker changed during scoring")
+    window = _chat_window(delta, expected, check_source=True)
+    if window["verdict"] != "PASS":
+        raise ValueError("invalid prefill chat window")
+    frontend = "rust" if window["access_source"] == "rust" else "python"
+    bootstrap_pid = None
+    # External bootstrap has no local Uvicorn process. If an extra startup
+    # exists, it must be the Mooncake worker with rank zero on every axis.
+    if before.count("Started server process [") > int(frontend == "python"):
+        owners = re.findall(
+            r"^\((?:Worker|EngineCore)(?:_(?:DP|PP|PCP|TP|DCP|EP)0)* pid=([1-9]\d*)\) [^\n]*"
+            r"\[mooncake_connector\.py:\d+\] Initializing Mooncake Transfer Engine worker ",
+            re.sub(r"\x1b\[[0-9;]*m", "", before), re.MULTILINE)
+        if len(owners) != 1:
+            raise ValueError("missing or ambiguous prefill bootstrap owner")
+        bootstrap_pid = owners[0]
+    _check_access(frontend, before, delta, window, bootstrap_pid=bootstrap_pid)
+    window["frontend"] = frontend
+    return window
 
 
 def _one(root, pattern):
@@ -317,8 +358,13 @@ def _decode_activity(before, after, *, mooncake, speculative):
     return activity
 
 
+def _metric_text(snapshot):
+    return snapshot.decode("utf-8") if isinstance(snapshot, bytes) else snapshot.read_text(encoding="utf-8")
+
+
 def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
-                        require_active_decode_engines=False, require_all_draft_positions=False):
+                        require_active_decode_engines=False, require_all_draft_positions=False,
+                        output_lengths=None):
     """Count only drafts in a single service's isolated evaluation window."""
     from tools import vllm_mooncake_probe as probe
 
@@ -327,11 +373,17 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
     if type(expected_decode_engines) is not int or expected_decode_engines < 1:
         raise ValueError("expected_decode_engines must be a positive integer")
     width = draft_width if require_all_draft_positions else None
-    before, after = (probe.metrics(path.read_text(encoding="utf-8"), position_width=width)
+    before, after = (probe.metrics(_metric_text(path),
+                                   position_width=width, request_window=output_lengths is not None)
                      for path in paths)
     probe.check_engines(before, after, expected_engines=expected_decode_engines,
                         require_idle=True, expected_model=model)
     delta = probe.speculative_deltas(before, after, draft_width)
+    if output_lengths is not None:
+        delta["request_window"] = probe.request_window(
+            before, after, side="decode", requests=len(output_lengths), output_lengths=output_lengths,
+            require_active=require_active_decode_engines,
+        )
     if require_all_draft_positions:
         delta.update(probe.draft_position_deltas(before, after, draft_width))
     if require_active_decode_engines:
@@ -342,7 +394,8 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
                      expected_decode_engines=None, expected_model=None, rdma_rx_counters=None,
                      rdma_tx_counters=None,
-                     require_active_decode_engines=False):
+                     require_active_decode_engines=False, require_all_draft_positions=False,
+                     output_lengths=None):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -366,11 +419,21 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         raise ValueError("RDMA RX counters require expected_decode_engines")
     if require_active_decode_engines and expected_decode_engines is None:
         raise ValueError("decode activity requires expected_decode_engines")
-    p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8")) for path in paths)
+    if require_all_draft_positions and (not draft_width or not expected_decode_engines):
+        raise ValueError("Mooncake position checks require a draft width and a decode engine count")
+    width = draft_width if require_all_draft_positions else None
+    verify_window = output_lengths is not None
+    p0, p1, d0, d1 = (probe.metrics(_metric_text(path), request_window=verify_window,
+                                    position_width=width if i >= 2 else None)
+                      for i, path in enumerate(paths))
+    # Legacy aggregate scrapes can still be inspected, but cannot attest to
+    # a particular service and must never turn a scored evaluation green.
+    legacy = verify_window and not d0.engines and expected_decode_engines is None
     delta = probe.transfer_deltas(
         dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1),
         expected_decode_engines=expected_decode_engines,
-        require_idle=expected_decode_engines is not None, expected_model=expected_model,
+        require_idle=expected_decode_engines is not None or (verify_window and not legacy),
+        expected_model=None if legacy else expected_model,
     )
     expected = len(TASKS) * transfers_per_task
     observed = delta["prefill"][probe.TRANSFERS]
@@ -379,8 +442,17 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
                          f"({len(TASKS)} tasks × {transfers_per_task}), observed {observed}")
     if delta["prefill"][probe.BYTES] <= 0:
         raise ValueError("Expected positive producer transfer bytes")
+    if verify_window and not legacy:
+        delta["request_window"] = dict(
+            prefill=probe.request_window(p0, p1, side="prefill", requests=len(TASKS)),
+            decode=probe.request_window(d0, d1, side="decode", requests=len(TASKS),
+                                        output_lengths=output_lengths,
+                                        require_active=require_active_decode_engines),
+        )
     if draft_width is not None:
         delta["speculative"] = probe.speculative_deltas(d0, d1, draft_width)
+        if require_all_draft_positions:
+            delta["speculative"].update(probe.draft_position_deltas(d0, d1, draft_width))
     if require_active_decode_engines:
         delta["decode_activity"] = _decode_activity(
             d0, d1, mooncake=True, speculative=draft_width is not None,
@@ -438,6 +510,9 @@ def parse_args(argv=None):
                              "require every draft position to have acceptance in the window")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="Snapshots of one server log around the isolated requests")
+    parser.add_argument("--prefill-logs", nargs=2, type=Path, metavar=("P_BEFORE", "P_AFTER"),
+                        help="Bind the producer metrics to the same round as the decode --graph-logs. "
+                             "For layerwise MTP use --layerwise-mtp instead.")
     parser.add_argument("--verify-chat-window", action="store_true",
                         help="Require one logged HTTP 200 chat request per task and "
                              "no extra generation requests in the graph window")
@@ -449,8 +524,53 @@ def parse_args(argv=None):
                              "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
+    parser.add_argument("--mtp-layout", choices=(*PROFILES, *TP_EP_AXES),
+                        help="Verify the single-node Python MTP layout and derive graph "
+                             "coverage from the same service's Core startup records")
+    parser.add_argument("--parallel-size", type=int, help="Expected size of the MTP layout axis")
+    parser.add_argument("--tensor-parallel-size", type=int,
+                        help="Required TP size for --mtp-layout pp or dcp, both with EP")
+    parser.add_argument("--layerwise-mtp", nargs=2, type=Path, metavar=("P_BEFORE", "P_AFTER"),
+                        help="Pair producer logs with the decode --graph-logs for layerwise "
+                             "Mooncake PCP+EP and DP+EP. Preserve strict decode graph coverage.")
+    parser.add_argument("--rdma-devices", nargs=2, metavar=("P_DEVICE", "D_DEVICE"),
+                        help="Expected producer and consumer HCAs for --layerwise-mtp")
     args = parser.parse_args(argv)
-    if bool(args.graph_logs) != bool(args.expected_graph_mode):
+    if args.mtp_layout in TP_EP_AXES:
+        if not args.tensor_parallel_size or args.tensor_parallel_size < 2:
+            parser.error("--mtp-layout pp and dcp require --tensor-parallel-size >= 2")
+        if args.mtp_layout == "dcp" and args.parallel_size and args.tensor_parallel_size % args.parallel_size:
+            parser.error("DCP size must divide --tensor-parallel-size")
+    elif args.tensor_parallel_size is not None:
+        parser.error("--tensor-parallel-size requires --mtp-layout pp or dcp")
+    if args.rdma_devices and not args.layerwise_mtp:
+        parser.error("--rdma-devices requires --layerwise-mtp")
+    if args.layerwise_mtp:
+        if (args.mtp_layout or args.verify_dspark_receipts or args.expected_graph_mode
+                or args.expected_frontend == "rust" or args.transfers_per_task not in (None, 1)):
+            parser.error("--layerwise-mtp derives both Python graph modes and one transfer per task")
+        if (not args.graph_logs or not args.mooncake_metrics or not args.draft_width
+                or not args.parallel_size or args.parallel_size < 2 or not args.rdma_devices
+                or not args.rdma_tx_counters or not args.rdma_rx_counters):
+            parser.error("--layerwise-mtp requires --graph-logs, --mooncake-metrics, --draft-width, "
+                         "--parallel-size >= 2, --rdma-devices and both RDMA counter pairs")
+        if args.expected_decode_engines not in (None, args.parallel_size):
+            parser.error("decode engine count conflicts with --parallel-size")
+        args.expected_decode_engines = args.parallel_size
+    if args.mtp_layout or args.layerwise_mtp:
+        if not args.parallel_size or args.parallel_size < 2:
+            parser.error("--mtp-layout requires --parallel-size >= 2")
+        if args.mtp_layout and (not args.graph_logs or not args.speculative_metrics or not args.draft_width):
+            parser.error("--mtp-layout requires --graph-logs, --speculative-metrics and --draft-width")
+        if args.expected_graph_mode or args.expected_frontend == "rust":
+            parser.error("--mtp-layout derives the graph mode for a Python API server")
+        args.verify_chat_window = True
+        args.expected_frontend = "python"
+        args.require_active_decode_engines = True
+        args.require_all_draft_positions = True
+    elif args.parallel_size is not None:
+        parser.error("--parallel-size requires --mtp-layout")
+    elif bool(args.graph_logs) != bool(args.expected_graph_mode):
         parser.error("--graph-logs and --expected-graph-mode must be supplied together")
     if args.verify_chat_window and not args.graph_logs:
         parser.error("--verify-chat-window requires --graph-logs")
@@ -460,11 +580,17 @@ def parse_args(argv=None):
                                           and args.draft_width and args.expected_decode_engines):
         parser.error("--verify-dspark-receipts requires --verify-chat-window, --mooncake-metrics, "
                      "--draft-width and --expected-decode-engines")
+    if args.prefill_logs and (args.layerwise_mtp or not args.graph_logs or not args.mooncake_metrics):
+        parser.error("--prefill-logs requires --graph-logs and --mooncake-metrics without --layerwise-mtp")
+    if args.graph_logs and args.mooncake_metrics and not (args.layerwise_mtp or args.prefill_logs):
+        parser.error("Mooncake graph validation requires --prefill-logs or --layerwise-mtp")
     has_metrics = args.mooncake_metrics or args.speculative_metrics
     if args.speculative_metrics and args.draft_width is None:
         parser.error("--speculative-metrics requires --draft-width")
-    if args.require_all_draft_positions and not args.speculative_metrics:
-        parser.error("--require-all-draft-positions requires --speculative-metrics")
+    if args.require_all_draft_positions and not (args.speculative_metrics or (
+            args.mooncake_metrics and args.draft_width and args.expected_decode_engines)):
+        parser.error("--require-all-draft-positions requires speculative metrics or "
+                     "Mooncake metrics with --draft-width and --expected-decode-engines")
     if args.draft_width is not None and (not has_metrics or args.draft_width < 1):
         parser.error("--draft-width requires positive width and --mooncake-metrics or --speculative-metrics")
     if args.transfers_per_task is not None and (
@@ -479,9 +605,59 @@ def parse_args(argv=None):
         parser.error("--rdma-tx-counters requires --rdma-rx-counters")
     if args.rdma_rx_counters and (not args.mooncake_metrics or args.expected_decode_engines is None):
         parser.error("--rdma-rx-counters requires --mooncake-metrics and --expected-decode-engines")
-    if args.require_active_decode_engines and args.expected_decode_engines is None:
+    if (args.require_active_decode_engines and args.expected_decode_engines is None
+            and not args.mtp_layout):
         parser.error("--require-active-decode-engines requires --expected-decode-engines")
     return args
+
+
+def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, device):
+    """Validate a local log pair. Return counts, never requests or raw server logs."""
+    from tools.vllm_model_suite import graph_evidence
+    from tools.vllm_parallel_profile import _layerwise_workers
+
+    workers = _layerwise_workers(start, model, side, size, draft_width, device, require_rdma=True)
+    producer = side == "prefill"
+    mode, override = resolve_graph_mode(start, end, "pcp" if producer else "dp", size)
+    if producer and (override is None or mode != "PIECEWISE"):
+        raise ValueError("expected Core 0.36 PCP graph override on the producer")
+    graphs = graph_evidence(end, previous_log=start, expected_mode=mode)
+    delta = end[len(start):]
+    if ("Initializing Mooncake Transfer Engine worker " in delta
+            or "The Mooncake Transfer Engine is using " in delta):
+        raise ValueError(f"Mooncake {side} worker or protocol changed during scoring")
+    window = _chat_window(delta, len(TASKS), check_source=True)
+    if window["verdict"] != "PASS":
+        raise ValueError(f"invalid {side} chat window")
+    _check_frontend("python", start, delta, window, graphs,
+                    bootstrap_pid=workers[0] if producer else None)
+    window["frontend"] = "python"
+    _check_graph_rows(delta)
+    hits = graphs["dispatches"]
+    if producer:
+        observed = bool(hits["PIECEWISE"]) and graphs["verdict"] == "PASS"
+    else:
+        batches = [b for b in graphs["batches"] if b["mode"] == "FULL"]
+        width = 1 + draft_width
+        observed = bool(batches) and all(
+            b["tokens"] % width == b["padded"] % width == 0 for b in batches)
+        # An external KV hit can leave only a fixed-width verify batch on D.
+        # This does not prove PIECEWISE coverage or change the strict verdict.
+        observed &= graphs.get("coverage_issues", []) in ([], ["no PIECEWISE dispatch observed"])
+    return dict(graphs=graphs, chat_window=window, core_pcp_restriction=override,
+                role_dispatch="PASS" if observed and not hits["NONE"] else "FAIL")
+
+
+def _check_graph_rows(delta):
+    """Reject malformed batches in a role-specific report."""
+    from tools.vllm_model_suite import _core_graph_rows, parse_graph_row
+
+    for row in _core_graph_rows(re.sub(r"\x1b\[[0-9;]*m", "", delta)):
+        parse_graph_row(row)
+
+
+def _log_pair(paths):
+    return tuple(path.read_text(encoding="utf-8", errors="replace") for path in paths)
 
 
 def validate(args):
@@ -489,39 +665,102 @@ def validate(args):
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
                          expected_generation=args.expected_generation)
+    engines = args.expected_decode_engines
+    mode = args.expected_graph_mode
+    metrics = args.mooncake_metrics or args.speculative_metrics
+    if args.graph_logs:
+        before, after = _log_pair(args.graph_logs)
+        if metrics:
+            # Verify the same bytes that feed the counters. In PD the last
+            # two snapshots belong to the decode endpoint.
+            from tools.vllm_metric_window import verify_pair
+
+            metrics = tuple(path.read_bytes() for path in metrics)
+            result["metric_round"] = verify_pair(before, after, *metrics[-2:])
+            if args.mooncake_metrics:
+                start, end = _log_pair(args.layerwise_mtp or args.prefill_logs)
+                if metrics[:2] == metrics[2:] or (start, end) == (before, after):
+                    raise ValueError("prefill and decode require distinct endpoint captures")
+                if verify_pair(start, end, *metrics[:2]) != result["metric_round"]:
+                    raise ValueError("prefill and decode metric rounds differ")
+    if args.mtp_layout:
+        groups = {}
+        if args.mtp_layout in TP_EP_AXES:
+            groups = check_tp_ep_layout(before, after, args.model, args.mtp_layout, args.parallel_size,
+                                        args.tensor_parallel_size, args.draft_width)
+            engines = 1
+        else:
+            engines = check_layout(before, args.model, args.mtp_layout, args.parallel_size,
+                                   args.draft_width)
+        if args.expected_decode_engines not in (None, engines):
+            raise ValueError("decode engine count conflicts with the verified MTP layout")
+        mode, override = resolve_graph_mode(before, after, args.mtp_layout, args.parallel_size)
+        result["parallel"] = dict(layout=args.mtp_layout, size=args.parallel_size,
+                                  decode_engines=engines, expected_graph_mode=mode,
+                                  core_pcp_restriction=override, **groups)
+    decode_window = None
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(
-            args.mooncake_metrics, draft_width=args.draft_width,
+            metrics, draft_width=args.draft_width,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
-            expected_model=args.model if args.expected_decode_engines is not None else None,
+            expected_model=args.model,
+            output_lengths=[row["output_tokens"] for row in result["results"]],
             rdma_rx_counters=args.rdma_rx_counters, rdma_tx_counters=args.rdma_tx_counters,
-            require_active_decode_engines=args.require_active_decode_engines,
-        )
-    elif args.speculative_metrics:
-        result["speculative"] = inspect_speculative(
-            args.speculative_metrics, model=args.model, draft_width=args.draft_width,
-            expected_decode_engines=args.expected_decode_engines or 1,
             require_active_decode_engines=args.require_active_decode_engines,
             require_all_draft_positions=args.require_all_draft_positions,
         )
-    if args.graph_logs:
+        if "request_window" not in result["mooncake"]:
+            result["unverified_metrics"] = "Missing model and engine labels on Mooncake metrics"
+        else:
+            decode_window = result["mooncake"]["request_window"]["decode"]
+        if args.prefill_logs:
+            result["mooncake"]["prefill_chat_window"] = _prefill_chat_window(start, end, result["total"])
+    elif args.speculative_metrics:
+        result["speculative"] = inspect_speculative(
+            metrics, model=args.model, draft_width=args.draft_width,
+            output_lengths=[row["output_tokens"] for row in result["results"]],
+            expected_decode_engines=engines or 1,
+            require_active_decode_engines=args.require_active_decode_engines,
+            require_all_draft_positions=args.require_all_draft_positions,
+        )
+        decode_window = result["speculative"]["request_window"]
+    if args.layerwise_mtp:
+        config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width)
+        p = inspect_layerwise_endpoint(start, end, side="prefill", device=args.rdma_devices[0], **config)
+        d = inspect_layerwise_endpoint(before, after, side="decode", device=args.rdma_devices[1], **config)
+        if result["mooncake"]["engines_checked"] != {"prefill": 1, "decode": args.parallel_size}:
+            raise ValueError("layerwise MTP engine count mismatch")
+        result["graphs"], result["chat_window"] = d["graphs"], d["chat_window"]
+        ok = p["role_dispatch"] == d["role_dispatch"] == "PASS"
+        result["layerwise"] = dict(size=args.parallel_size, draft_width=args.draft_width,
+                                   rdma_devices=args.rdma_devices, prefill=p,
+                                   decode_dispatch=d["role_dispatch"], role_dispatch="PASS" if ok else "FAIL")
+    elif args.graph_logs:
         from tools.vllm_model_suite import graph_evidence
 
-        before, after = (path.read_text(encoding="utf-8", errors="replace")
-                         for path in args.graph_logs)
-        result["graphs"] = graph_evidence(after, previous_log=before,
-                                          expected_mode=args.expected_graph_mode)
-        if args.verify_chat_window:
+        result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode)
+        observed_rust = result["graphs"].get("source") == "worker_dispatch"
+        if observed_rust and not (args.verify_chat_window or metrics):
+            worker_dispatches(before, after[len(before):])
+        if args.verify_chat_window or metrics:
             delta = after[len(before):]
-            window = _chat_window(delta, result["total"], check_source=bool(args.expected_frontend))
-            if args.expected_frontend and window["verdict"] == "PASS":
+            window = _chat_window(delta, result["total"],
+                                  check_source=bool(args.expected_frontend or metrics or observed_rust))
+            frontend = args.expected_frontend
+            if (metrics or observed_rust) and not frontend:
+                # The request source has already been matched to the GET markers.
+                # Never let an omitted CLI hint bypass graph process ownership.
+                frontend = "rust" if window.get("access_source") == "rust" else "python"
+            if frontend and window["verdict"] == "PASS":
                 try:
-                    _check_frontend(args.expected_frontend, before, delta, window, result["graphs"])
+                    _check_frontend(frontend, before, delta, window, result["graphs"],
+                                    decode_window=decode_window,
+                                    require_active_decode_engines=args.require_active_decode_engines)
                 except ValueError as exc:
                     window.update(verdict="FAIL", error=str(exc))
                 else:
-                    window["frontend"] = args.expected_frontend
+                    window["frontend"] = frontend
             result["chat_window"] = window
             if window["verdict"] != "PASS":
                 result["unverified_graphs"] = result.pop("graphs")
@@ -532,6 +771,9 @@ def validate(args):
                     before, after, expected_requests=result["total"],
                     expected_decode_engines=args.expected_decode_engines,
                 )
+                receipts = result["mooncake"]["dspark_receipts"]["requests_per_engine"]
+                if receipts != result["mooncake"]["request_window"]["decode"]["requests_per_engine"]:
+                    raise ValueError("DSpark receipts disagree with per-engine request deltas")
     return result
 
 
@@ -542,7 +784,9 @@ def passed(args, result):
         graphs = result["graphs"]
         details = ", ".join(graphs.get("coverage_issues", []))
         raise ValueError(f"Unexpected graph dispatches: {graphs['dispatches']} {details}".rstrip())
-    return (not result["truncated"] and not result["empty_answers"]
+    if args.layerwise_mtp and result["layerwise"]["role_dispatch"] != "PASS":
+        raise ValueError("missing layerwise PCP or fixed-width MTP decode graph evidence")
+    return ("unverified_metrics" not in result and not result["truncated"] and not result["empty_answers"]
             and (args.minimum_passed is None or result["passed"] >= args.minimum_passed))
 
 

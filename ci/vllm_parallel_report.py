@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+import re
 
 MANIFEST = Path(__file__).resolve().parents[1] / "tests/manifests/vllm_parallel_models.json"
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -78,10 +79,8 @@ def validate_pair(report, root, depth=2):
 
 
 def _tool_evidence(run, config):
-    command = run["command"]
-    if (not isinstance(command, list) or run["tool_probe"] != config or "--enable-auto-tool-choice" not in command
-            or command.count("--tool-call-parser") != 1
-            or command[command.index("--tool-call-parser") + 1:][:1] != [config["parser"]]):
+    # launch_matches checks the full command against the manifest frontend.
+    if run["tool_probe"] != config:
         return False
     for mode in ("normal", "stream"):
         receipt = run["tools"][mode]
@@ -99,46 +98,70 @@ def _tool_evidence(run, config):
 
 def validate_pp_mtp(report, root, suite):
     """Bind a paired L2 result to the requested weight format and both runs."""
+    from tools import vllm_model_suite as models
+    from tools.vllm_mooncake_probe import check_mtp_receipt
+    from tools.vllm_runtime_versions import check_versions
+
     variant = suite.removeprefix("vllm-pp-mtp-")
     precision = variant.removesuffix("-rust")
     rust = variant.endswith("-rust")
     mid = f"q36-{variant}-pp2-tp2-ep-mtp3"
-    checks = (*GATES, "MTP", "G5-graph", "tools")
+    checks = (*GATES, "MTP", "G5-graph", "tools", "probe-logprobs")
     problems = []
     try:
+        packages = report.get("packages")
+        check_versions(packages, require_plugin=False)
+        version = packages["vllm"]
         manifest = json.loads(MANIFEST.with_name("vllm_pp_mtp_v036.json").read_text(encoding="utf-8"))
         case = {item["id"]: item for item in manifest["models"]}[mid]
         settings = {**manifest["defaults"], **case}
         config = settings["tool_probe"]
         if settings["expected_weight_format"] != precision or settings.get("rust", False) is not rust:
             problems.append("manifest variant")
-        if ("compilation_config" in report or "hf_overrides" in report
+        if ({"compilation_config", "hf_overrides", "performance_mode", "kernel_config"} & report.keys()
+                or report.get("probe_logprobs") is not True
                 or report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
         identities, services = set(), set()
+        runs = []
         for mode in ("eager", "default"):
             run = json.loads((root / mid / mode / "result.json").read_text(encoding="utf-8"))
+            runs.append(run)
             command = run["command"]
             devices = tuple(run["devices"])
-            identity = (run["model_path"], run["model_config_sha256"], devices)
+            loading = run.get("startup", {}).get("requested", "default")
+            identity = (run["model_path"], run["model_config_sha256"], devices, loading)
             identities.add(identity)
-            services.add(run["served_model_name"])
-            if (not isinstance(command, list) or len(devices) != 4 or len(set(devices)) != 4
-                    or not all(identity) or not run["served_model_name"]
-                    or any(str(arg).split("=")[0] in ("--compilation-config", "-cc", "--hf-overrides")
-                           for arg in command)
-                    or ("--enforce-eager" in command) != (mode == "eager")
-                    or (mode == "default" and "--cudagraph-metrics" not in command)):
+            alias = run["served_model_name"]
+            services.add(alias)
+            eager = mode == "eager"
+            arm = dict(settings, eager=eager, verify_graphs=True, weight_loading=loading)
+            if not isinstance(command, list) or "--port" not in command:
+                raise ValueError("missing vLLM command or port")
+            port = command[command.index("--port") + 1]
+            if not isinstance(port, str) or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+                raise ValueError("invalid vLLM server port")
+            if (len(devices) != 4 or len(set(devices)) != 4 or not all(identity)
+                    or not all(type(device) is int and device >= 0 for device in devices)
+                    or Path(run["model_path"]).name != settings["path"]
+                    or not re.fullmatch(r"ci-" + re.escape(mid) + r"-[0-9a-f]{32}", alias)
+                    or not models.launch_matches(arm, command, run["model_path"], port, alias)):
                 problems.append(f"{mode} launch evidence")
-            observer = ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
-            if isinstance(command, list):
-                if rust and mode == "default":
-                    if (command.count(observer[0]) != 1
-                            or command[command.index(observer[0]):][:2] != observer):
-                        problems.append("missing Rust graph observer")
-                elif observer[0] in command:
-                    problems.append(f"{mode} unexpected graph observer")
+            raw = (root / mid / mode / "server.log").read_bytes()
+            log = raw.decode(errors="replace")
+            engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+            required = (f"Initializing a V1 LLM engine (v{version}) with config: model={run['model_path']!r},",
+                        f"served_model_name={alias},",
+                        "tensor_parallel_size=2,", "pipeline_parallel_size=2,", "data_parallel_size=1,",
+                        "decode_context_parallel_size=1,", f"enforce_eager={eager},",
+                        "SpeculativeConfig(method='mtp'", "num_spec_tokens=3)")
+            if (len(engines) != 1 or not all(field in engines[0] for field in required)
+                    or models.runtime_evidence(arm, log, {}) != run["runtime"]):
+                problems.append(f"{mode} engine evidence")
+            inputs = models._probe_inputs(run)
+            if inputs is None or run["gates"].get("probe-logprobs") != "PASS":
+                raise ValueError(f"{mode} missing or inconsistent probe receipts")
             if (run["id"] != mid or run["verdict"] != "PASS" or run["workers"] != 4
                     or run["tp"] != 2 or run["enable_expert_parallel"] is not True
                     or run["fp8_weights"] is not (precision == "fp8")
@@ -150,24 +173,22 @@ def validate_pp_mtp(report, root, suite):
             if run["gates"]["tools"] != "PASS" or not _tool_evidence(run, config):
                 problems.append(f"{mode} tool calls")
             spec = run["speculation"]
-            positions = spec["accepted_by_position"]
-            counts = (spec["drafts"], spec["draft_tokens"], spec["accepted_tokens"], *positions)
-            if (any(type(x) is not int for x in counts)
-                    or spec["pp_ranks"] != [0, 1] or spec["draft_tokens"] != 3 * spec["drafts"]
-                    or not 0 < spec["accepted_tokens"] <= spec["draft_tokens"]
-                    or len(positions) != 3 or sum(positions) != spec["accepted_tokens"]
-                    or not all(0 <= n <= spec["drafts"] for n in positions)):
+            check_mtp_receipt(spec, 3)
+            if spec["pp_ranks"] != [0, 1]:
                 problems.append(f"{mode} MTP3")
             if mode == "default":
+                models.recheck_probe_dispatches(raw, run, inputs, output_rank=models.graph_output_rank(settings))
                 dispatches = run["graphs"]["dispatches"]
                 if (run["gates"]["G5-graph"] != "PASS"
                         or run["graphs"].get("source") != ("worker_dispatch" if rust else None)
                         or not all(type(dispatches[k]) is int and dispatches[k] > 0
                                    for k in ("FULL", "PIECEWISE"))):
                     problems.append("default graph dispatch")
+        if models.compare_graphs(*runs)["verdict"] != "PASS":
+            problems.append("eager/default probe mismatch or incomplete graph window")
         if len(identities) != 1 or len(services) != 2:
             problems.append("expected two launches with the same checkpoint and devices")
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError) as exc:
         problems.append(f"incomplete evidence: {exc}")
     if problems:
         return {"verdict": "FAIL", "items": {mid: "FAIL"}, "failed_checks": {mid: problems},

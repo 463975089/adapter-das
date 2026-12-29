@@ -82,22 +82,10 @@ def _tp_paged_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
 
 
 def _bounded_prefill(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke):
-    """Bound each FP32 [heads, rows, keys] temporary, not just reduced logits."""
-    import torch
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import fp8_mqa_logits_torch
+    from hcu_adapter.bridges.vllm_prefill_mqa import fp8_mqa_logits
 
-    key_count = kv[0].shape[0]
-    row_bytes = max(1, q.shape[1] * key_count * 4)
-    chunk = max(1, _HEAD_SCORES_BYTES // row_bytes)
-    if q.shape[0] <= chunk:
-        return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
-    logits = torch.empty((q.shape[0], key_count), device=q.device, dtype=torch.float32)
-    for start in range(0, q.shape[0], chunk):
-        rows = slice(start, start + chunk)
-        logits[rows].copy_(fp8_mqa_logits_torch(
-            q[rows], kv, weights[rows], cu_seqlen_ks[rows], cu_seqlen_ke[rows],
-        ))
-    return logits
+    return fp8_mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke,
+                          head_scores_bytes=_HEAD_SCORES_BYTES)
 
 
 def _native_operator(*, tp=False):
@@ -134,6 +122,12 @@ def implementation_identity():
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
     digest = hashlib.sha256(Path(__file__).read_bytes())
+    from hcu_adapter.bridges import vllm_prefill_mqa
+
+    digest.update(vllm_prefill_mqa.get_prefill_mqa_backend().encode())
+    digest.update(Path(vllm_prefill_mqa.__file__).read_bytes())
+    for name in ("deepgemm_mqa.py", "deepgemm_mqa_triton.py"):
+        digest.update(Path(__file__).with_name(name).read_bytes())
     digest.update(Path(__file__).with_name('deepseek_v4_indexer.py').read_bytes())
     digest.update(Path(__file__).with_name('sparse_indexer_abi.py').read_bytes())
     digest.update((Path(__file__).parents[2] / 'kernels' / 'vllm_prefill_mqa_lightop.py').read_bytes())

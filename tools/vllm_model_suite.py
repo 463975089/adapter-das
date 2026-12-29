@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from bisect import bisect_left
 from collections import Counter
 import hashlib
 import importlib.metadata
@@ -29,6 +30,7 @@ from tools.hcu_ci_preflight import require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
+from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -200,8 +202,23 @@ def server_argv(case, path, port, model_name):
     if case.get("enable_expert_parallel"):
         command.append("--enable-expert-parallel")
     if "tool_probe" in case:
-        command.extend(["--enable-auto-tool-choice", "--tool-call-parser", case["tool_probe"]["parser"]])
+        # Rust 0.36 ignores the switch. Python requires it for tool_choice=auto.
+        if case.get("rust") is not True:
+            command.append("--enable-auto-tool-choice")
+        command.extend(["--tool-call-parser", case["tool_probe"]["parser"]])
     return command
+
+
+def launch_matches(case, command, path, port, model_name):
+    """Accept the exact current launch or the previous Rust tool-probe suffix."""
+    expected = server_argv(case, path, port, model_name)
+    if command == expected:
+        return True
+    if case.get("rust") is not True or "tool_probe" not in case:
+        return False
+    parser = ["--tool-call-parser", case["tool_probe"]["parser"]]
+    return (expected[-2:] == parser
+            and command == expected[:-2] + ["--enable-auto-tool-choice"] + parser)
 
 
 def serve_entrypoint():
@@ -443,6 +460,14 @@ def _compilation_field(line, field):
     return None
 
 
+def _engine_prefill_sizes(configs, target=None):
+    sizes = [_compilation_field(line, PREFILL_SIZES) for line in configs]
+    if (not sizes or any(not _valid_prefill_sizes(row) or row != sizes[0] for row in sizes)
+            or (target is not None and target != sizes[0])):
+        raise SuiteError("engine did not confirm prefill capture sizes")
+    return sizes[0]
+
+
 def _observed_priority(text):
     """Parse Core's dataclass repr without executing logged expressions."""
     if not re.fullmatch(r"IrOpPriorityConfig\([^()]*\)", text):
@@ -502,24 +527,47 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
-def _mtp_attention_evidence(log, expected):
-    """Match both layer tables in one process. TP1 may run inside EngineCore."""
+def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
+    """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
-        r"^\(((?:Worker\S*|EngineCore) pid=\d+)\)[^\r\n]*?\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
-        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=\w+\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
+        r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
+        r"[ \t]*(\w+)(?:[ \t]+\[kv_cache=(\w+)\])?[ \t]*\|([^\r\n|]+)\r?$", re.MULTILINE,
     )
-    layer = re.compile(r"(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\.attn")
+    # Core can group disjoint layer ranges (including commas) and several
+    # module paths in one row. Ignore visual, GDN and sparse indexer layers.
+    layer = re.compile(
+        r"(?:^|,)\s*(language_model\.)?model\.layers\.(?:\d+|\[[^\]]+\])\."
+        r"(mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
+    )
     workers = {}
-    for worker, backend, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
-        # Core groups visual and language layers when they share a backend.
-        for path in paths.split(","):
-            match = layer.fullmatch(path.strip())
-            if not match:
-                continue
-            role = "target" if match[1] else "draft"
-            if backend != expected:
-                raise SuiteError(f"MTP attention {role} expected {expected}, observed {backend}")
+    tagged = False
+    packed = kv == "fp8_ds_mla"
+    kind = "MTP" if mtp else "dense" if dense else "language"
+    for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
+        if not worker and (mtp or dense):
+            if packed and layer.search(paths):
+                raise SuiteError(f"{kind} attention requires a worker identity for packed KV")
+            continue  # The existing per-worker contracts require a process identity.
+        for match in layer.finditer(paths):
+            # Packed GLM names both models under model.layers; only the
+            # draft has mtp_block. Dense MTP uses a language_model prefix.
+            role = "draft" if match[2] or (mtp and not packed and not match[1]) else "target"
+            if expected and backend != expected:
+                raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
+            require_tag = packed and (role == "target" or mtp)
+            if (dtype or require_tag) and kv != "auto" and dtype != kv:
+                raise SuiteError(f"{kind} attention {role} expected KV {kv}, observed {dtype or 'auto'}")
+            if role == "target" and dtype:
+                tagged = True
             workers.setdefault(worker, {})[role] = backend
+    # Core logs once globally and omits kv_cache for layers using auto.
+    # An explicit KV format must still be visible on the target itself.
+    if kv != "auto" and not tagged:
+        raise SuiteError(f"{kind} attention requires a target layer with kv_cache={kv}")
+    if not mtp:
+        if not any("target" in roles for roles in workers.values()):
+            raise SuiteError(f"{kind} attention requires a language self-attention row")
+        return expected
     if not workers or any(len(rows) != 2 for rows in workers.values()):
         raise SuiteError("MTP attention requires both target and draft self-attention in the same worker")
     return next(iter(workers.values()))
@@ -528,10 +576,13 @@ def _mtp_attention_evidence(log, expected):
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
-    if case.get("verify_mtp_attention"):
-        evidence["mtp_attention"] = _mtp_attention_evidence(log, case["attention_backend"])
     expected = case.get("expected_dtype")
     kv = case.get("kv_cache_dtype", "auto")
+    if case.get("attention_backend") or kv != "auto":
+        mtp, dense = case.get("verify_mtp_attention"), case.get("verify_dense_attention")
+        observed = _attention_evidence(log, case.get("attention_backend"), mtp=mtp, dense=dense, kv=kv)
+        if mtp or dense:
+            evidence["mtp_attention" if mtp else "dense_attention"] = observed
     performance = case.get("performance_mode")
     compiler = case.get("compilation_config")
     paired = _paired_ops(compiler)
@@ -567,11 +618,7 @@ def runtime_evidence(case, log, model_config):
                 raise SuiteError("engine did not confirm " + ", ".join(requested))
             evidence["custom_ops"] = ops[0]
         if (compiler and PREFILL_SIZES in compiler) or (performance and not case.get("eager")):
-            sizes = [_compilation_field(line, PREFILL_SIZES) for line in configs]
-            target = (compiler or {}).get(PREFILL_SIZES, sizes[0])
-            if any(not _valid_prefill_sizes(row) or row != target for row in sizes):
-                raise SuiteError("engine did not confirm prefill capture sizes")
-            evidence[PREFILL_SIZES] = sizes[0]
+            evidence[PREFILL_SIZES] = _engine_prefill_sizes(configs, (compiler or {}).get(PREFILL_SIZES))
         elif compiler and not paired:
             # Ignore frontend arguments and backends from nested configs.
             pattern = re.compile(r"""\bcompilation_config=\{[^{}]*?["']backend["']\s*:\s*["']([^"']+)["']""")
@@ -623,28 +670,15 @@ def _mtp_snapshot(text, name, width):
     """The private server has one engine even when PP/TP span several cards."""
     from tools import vllm_mooncake_probe as probe
 
-    counters = probe.metrics(text)
+    counters = probe.metrics(text, position_width=width)
     probe.check_engines(counters, counters, expected_engines=1, expected_model=name, require_idle=True)
-    if not all(key in counters and counters[key].is_integer() for key in probe.SPEC_COUNTERS):
-        raise SuiteError("missing or invalid speculation counter")
-    positions = {}
-    prefix = "vllm:spec_decode_num_accepted_tokens_per_pos_total"
-    for line in text.splitlines():
-        if not line.startswith(prefix):
-            continue
-        metric, raw = line.rsplit(None, 1)
-        if not metric.startswith(prefix + "{") or not metric.endswith("}"):
-            raise SuiteError("missing speculation position")
-        labels = probe._labels(metric[len(prefix) + 1:-1])
-        pos = labels.get("position", "")
-        count = float(raw)
-        if (labels.get("model_name") != name or labels.get("engine") != "0"
-                or not pos.isdecimal() or int(pos) in positions or not count.is_integer() or count < 0):
-            raise SuiteError("invalid speculation position")
-        positions[int(pos)] = int(count)
-    if set(positions) != set(range(width)) or sum(positions.values()) != counters[probe.ACCEPTED]:
+    if not all(key in counters for key in (*probe.SPEC_COUNTERS, probe.VERIFIED)):
         raise SuiteError("missing or inconsistent MTP counters")
-    return counters, [positions[i] for i in range(width)]
+    for total, position in ((probe.ACCEPTED, probe.ACCEPTED_POS), (probe.VERIFIED, probe.VERIFIED_POS)):
+        values = [counters.get(f"{position}:{i}") for i in range(width)]
+        if None in values or sum(values) != counters[total]:
+            raise SuiteError("missing or inconsistent MTP counters")
+    return counters
 
 
 def mtp_evidence(case, log, before, after):
@@ -664,13 +698,14 @@ def mtp_evidence(case, log, before, after):
     ranks = sorted({int(rank) for rank in re.findall(worker, log) + re.findall(r"\bPP rank (\d+)\b", log)})
     if pp > 1 and ranks != list(range(pp)):
         raise SuiteError("missing pipeline ranks")
-    delta = probe.speculative_deltas(before[0], after[0], width)
-    positions = [end - start for start, end in zip(before[1], after[1])]
-    if not delta[probe.ACCEPTED] or min(positions) < 0 or max(positions) > delta[probe.DRAFTS]:
-        raise SuiteError("missing acceptance or invalid MTP position deltas")
+    delta = probe.speculative_deltas(before, after, width)
+    if not delta[probe.ACCEPTED]:
+        raise SuiteError("missing acceptance during MTP probe")
+    # Short probes can verify every position without accepting the final token.
+    # EvalScope and parallel acceptance windows still require every position.
+    positions = probe.draft_position_deltas(before, after, width, require_all_accepted=False)
     return {"drafts": int(delta[probe.DRAFTS]), "draft_tokens": int(delta[probe.DRAFT_TOKENS]),
-            "accepted_tokens": int(delta[probe.ACCEPTED]), "accepted_by_position": positions,
-            "pp_ranks": ranks}
+            "accepted_tokens": int(delta[probe.ACCEPTED]), "pp_ranks": ranks, **positions}
 
 
 def check_mtp(case, server, output, base, name, *, before=None):
@@ -684,7 +719,7 @@ def check_mtp(case, server, output, base, name, *, before=None):
             snapshot = _mtp_snapshot(metrics, name, case["mtp"])
             if before is None:
                 # Wait for the warmup counters to reach the metrics endpoint.
-                if not snapshot[0][probe.DRAFTS]:
+                if not snapshot[probe.DRAFTS]:
                     raise SuiteError("no warmup drafts observed")
                 return snapshot
             return mtp_evidence(case, (output / "server.log").read_text(errors="replace"), before, snapshot)
@@ -712,6 +747,7 @@ def auto_fit_evidence(models, name, log):
 def _core_graph_rows(log):
     """Only accept contiguous stats rows from a single API server."""
     server = re.compile(r"\(APIServer(?:_\d+)? pid=(\d+)\)")
+    logger = re.compile(r"\[(?:[\w/]+/)?(\w+\.py):\d+\][ \t]*")
     marker = "**CUDAGraph Stats:**"
     pending = active = False
     sources = set()
@@ -719,16 +755,26 @@ def _core_graph_rows(log):
     for line in log.splitlines():
         pid = server.search(line)
         source = pid.group(1) if pid else None
+        prefix = logger.search(line)
+        foreign = prefix and prefix.group(1) != "cuda_graph.py"
         if "- Mode: " in line:
+            if foreign:
+                return []
             sources.add(source)
             pending, active = True, False
         elif marker in line:
+            if foreign or not pending or not line.rstrip().endswith(marker):
+                return []
             sources.add(source)
             active, pending = pending, False
         elif active:
             # Core prefixes every line, including blank lines, with its logger.
-            body = line.rsplit("] ", 1)[-1].strip()
-            if body.startswith("|") and source in sources:
+            # Strip only a logger prefix. A layer dump can contain, for
+            # example, "[kv_cache=fp8_e5m2] | ..." immediately after a table.
+            body = (line[prefix.end():] if prefix else line).strip()
+            if body.startswith("|") or re.match(r"[-+]?\d+\s*\|", body):
+                if foreign or source not in sources:
+                    return []
                 rows.append(body)
             elif body:
                 active = False
@@ -738,7 +784,53 @@ def _core_graph_rows(log):
     return rows
 
 
-def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None):
+def parse_graph_row(row):
+    """Parse a complete Core row. Only column labels and separators have no data."""
+    if re.fullmatch(
+        r"\|\s*Unpadded Tokens\s*\|\s*Padded Tokens\s*\|\s*Num Paddings\s*\|"
+        r"\s*Runtime Mode\s*\|\s*Count\s*\||\|(?:-{3,}\|){5}", row,
+    ):
+        return None
+    match = re.fullmatch(
+        r"\|\s*([0-9]+)\s*\|\s*([0-9]+)\s*\|\s*([0-9]+)\s*\|\s*"
+        r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*([0-9]+)\s*\|", row)
+    if not match:
+        raise ValueError("malformed graph statistics row")
+    actual, padded, padding, count = map(int, match.group(1, 2, 3, 5))
+    if not actual or actual + padding != padded or not count:
+        raise ValueError("invalid graph padding or count")
+    return match.group(4), actual, padded, count
+
+
+def _worker_graph_rows(log, *, output_rank=None):
+    """Each worker record is atomic. Never borrow a row from another log line."""
+    record = re.compile(
+        r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: (?:CUDAGraphMode\.)?[A-Z_]+ "
+        r"\*\*CUDAGraph Stats:\*\* (\|.*)$")
+    sources = {}
+    adjacent = False
+    for line in log.splitlines():
+        if "HCU worker dispatch dp=" in line:
+            match = record.search(line)
+            if not match:
+                raise SuiteError("invalid worker dispatch record")
+            dp, rank, row = match.groups()
+            if output_rank is not None and (dp != "0" or rank != str(output_rank)):
+                raise SuiteError(f"expected worker dispatch dp=0 rank={output_rank}, got dp={dp} rank={rank}")
+            pid = re.search(r"\bpid=(\d+)\)", line)
+            source = (rank, pid.group(1) if pid else None)
+            if sources.setdefault(dp, source) != source:
+                raise SuiteError("invalid worker dispatch source change")
+            adjacent = True
+            yield row.strip()
+        elif (adjacent and line.lstrip().startswith("|")) or re.search(
+                r"\[vllm_graph_worker\.py:\d+\]\s*\|", line):
+            raise SuiteError("invalid worker dispatch statistics")
+        elif line.strip():
+            adjacent = False
+
+
+def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
     capture = "Graph capturing finished in "
     captured = capture in log
@@ -762,23 +854,34 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
-    rows = re.findall(
-        r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(-?\d+)\s*\|\s*"
-        r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|",
-        log.partition("**CUDAGraph Stats:**")[2] if worker_tables
-        else "\n".join(_core_graph_rows(log)),
-    )
+    rows = _worker_graph_rows(log, output_rank=output_rank) if worker_tables else _core_graph_rows(log)
     batches = Counter()
-    for actual, padded, padding, mode, count in rows:
-        if int(actual) > 0 and int(padded) == int(actual) + int(padding) and int(padding) >= 0:
-            counts[mode] += int(count)
-            batches[mode, int(actual), int(padded)] += int(count)
+    invalid = False
+    for row in rows:
+        try:
+            parsed = parse_graph_row(row)
+        except ValueError:
+            if worker_tables:
+                raise SuiteError("invalid worker dispatch statistics") from None
+            invalid = True
+            continue
+        if parsed is None:
+            if worker_tables:
+                raise SuiteError("invalid worker dispatch statistics")
+            continue
+        mode, actual, padded, count = parsed
+        if worker_tables and count != 1:
+            raise SuiteError("invalid worker dispatch statistics")
+        counts[mode] += count
+        batches[mode, actual, padded] += count
     expected = {"FULL_AND_PIECEWISE": {"FULL", "PIECEWISE"},
                 "PIECEWISE": {"PIECEWISE"}, "FULL": {"FULL"}}
     if expected_mode not in expected:
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     issues = []
+    if invalid:
+        issues.append("invalid graph statistics row")
     if not captured:
         issues.append("no capture completion recorded")
     if set(modes) != {expected_mode}:
@@ -1020,12 +1123,33 @@ def _probe_snapshot(log_file, *, worker_dispatch):
     return log_file.read_bytes()
 
 
-def probe_graph_window(before, after):
+def _prefill_padding_matches(rows, sizes):
+    # These short, sequential suite probes use one DP rank and fixed speculation.
+    # Core takes the first compatible prefill bucket. FULL has its own decode grid.
+    for row in rows:
+        if row["mode"] == "PIECEWISE":
+            index = bisect_left(sizes, row["tokens"])
+            if index == len(sizes) or sizes[index] != row["padded"]:
+                return False
+    return True
+
+
+def probe_graph_window(before, after, *, output_rank=0):
     """Keep only batches logged between the original probes' two snapshots."""
     if not before or not after.startswith(before):
         raise SuiteError("probe window requires an append-only server log")
-    evidence = graph_evidence(after.decode(errors="replace"),
-                              previous_log=before.decode(errors="replace"))
+    startup = before.decode(errors="replace")
+    evidence = graph_evidence(after.decode(errors="replace"), output_rank=output_rank,
+                              previous_log=startup)
+    if evidence.get("source") == "worker_dispatch":
+        try:
+            worker_dispatches(startup, after[len(before):].decode(errors="replace"))
+        except ValueError as exc:
+            raise SuiteError(f"unverified probe worker: {exc}") from exc
+    configs = [line for line in startup.splitlines() if "Initializing a V1 LLM engine" in line]
+    if evidence["verdict"] == "PASS" and any(PREFILL_SIZES in line for line in configs):
+        if not _prefill_padding_matches(evidence["batches"], _engine_prefill_sizes(configs)):
+            evidence["verdict"] = "FAIL"
     # Keep the replay receipt independent of human-readable diagnostics.
     evidence.pop("coverage_issues", None)
     evidence.update(start_byte=len(before), end_byte=len(after),
@@ -1033,29 +1157,41 @@ def probe_graph_window(before, after):
     return evidence
 
 
-def recheck_probe_window(log, window):
+def recheck_probe_window(log, window, *, output_rank=0):
     """Reconstruct a saved measurement without counting later logprob replays."""
     if not isinstance(window, dict):
         raise SuiteError("missing probe graph window")
     start, end = window.get("start_byte"), window.get("end_byte")
     if (type(start) is not int or type(end) is not int or not 0 < start < end <= len(log)
-            or probe_graph_window(log[:start], log[:end]) != window):
+            or probe_graph_window(log[:start], log[:end], output_rank=output_rank) != window):
         raise SuiteError("probe graph window differs from the server log")
     return window
 
 
-def wait_graph_metrics(log_file, process, timeout=30):
-    deadline = time.monotonic() + timeout
-    while True:
-        log = log_file.read_text(errors="replace")
-        evidence = graph_evidence(log)
-        if (evidence["verdict"] == "PASS" or time.monotonic() >= deadline
-                or process.poll() is not None):
-            restriction = _pcp_restriction(log, getattr(process, "args", None))
-            if restriction:
-                evidence["pcp_restriction"] = restriction
-            return evidence
-        time.sleep(1)
+def recheck_probe_dispatches(raw, run, inputs, *, output_rank=0):
+    """Bind the original short requests to actual, unpadded dispatch lengths."""
+    window = recheck_probe_window(raw, run.get("probe_graph_window"), output_rank=output_rank)
+    if (window.get("source") == "worker_dispatch") != run["rust_requested"]:
+        raise SuiteError("unexpected probe dispatch source")
+    # Each prompt is shorter than a KV block and sent independently.
+    prefills = Counter()
+    for row in window["batches"]:
+        if row["mode"] == "PIECEWISE":
+            prefills[row["tokens"]] += row["count"]
+    if window["verdict"] != "PASS" or prefills != Counter(size for _, size in inputs):
+        raise SuiteError("probe window lacks matching prefill and decode evidence")
+    # Ignore later replays, which are not part of the service snapshot either.
+    log = raw[:window["end_byte"]].decode(errors="replace")
+    if _service_graph_metrics(log, run["command"], output_rank=output_rank) != run.get("graphs"):
+        raise SuiteError("service graph evidence differs from the probe snapshot")
+
+
+def _service_graph_metrics(log, command, *, output_rank=0):
+    evidence = graph_evidence(log, output_rank=output_rank)
+    restriction = _pcp_restriction(log, command)
+    if restriction:
+        evidence["pcp_restriction"] = restriction
+    return evidence
 
 
 def tool_start_id(path, marker):
@@ -1096,14 +1232,68 @@ def exercise_tools(config, path, port, name):
     return evidence
 
 
+_PREFIX_GATES = ("prefix-cache", "prefix-extension", "prefix-boundaries", "prefix-suffixes")
+
+
+def _prefix_reference(run, gate):
+    """Compare independent cold requests, never engine-specific hit counts."""
+    receipt = run.get(gate.replace("-", "_"))
+    if not isinstance(receipt, dict) or receipt.get("verdict") != "PASS":
+        return None
+    digest = receipt.get("cold_reference_sha256")
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        return None
+    if gate == "prefix-suffixes":
+        from tools.vllm_prefix_probe import suffix_layout
+
+        unit, size = receipt.get("match_unit"), receipt.get("reference_tokens")
+        rows = receipt.get("suffixes")
+        if (type(unit) is not int or unit < 10 or type(size) is not int or size < 6 * unit
+                or not isinstance(rows, list) or len(rows) != unit):
+            return None
+        primer_size, warm, replay = suffix_layout(size, unit)
+        refs = []
+        for n, row in enumerate(rows, 1):
+            if (not isinstance(row, dict) or row.get("verdict") != "PASS"
+                    or row.get("identical_token_ids") is not True or row.get("first_mismatch_1based")
+                    or row.get("prompt_tokens") != primer_size or type(row.get("suffix_tokens")) is not int
+                    or row.get("suffix_tokens") != n or row.get("extended_tokens") != replay + n
+                    or row.get("hits") != [0, warm, 0, replay]
+                    or not isinstance(row.get("cold_reference_sha256"), str)
+                    or not re.fullmatch("[0-9a-f]{64}", row["cold_reference_sha256"])):
+                return None
+            refs.append(row["cold_reference_sha256"])
+        if len(set(refs)) != unit or refs[size - replay - 1] != digest:
+            return None
+        return size, tuple(refs)
+    if gate == "prefix-boundaries":
+        unit = receipt.get("match_unit")
+        rows = receipt.get("boundaries")
+        if (type(unit) is not int or unit < 10 or not isinstance(rows, list) or len(rows) != 2
+                or receipt.get("identical_cold_outputs") is not True
+                or any(not isinstance(row, dict) or row.get("cold_reference_sha256") != digest
+                       or row.get("verdict") != "PASS" for row in rows)):
+            return None
+        return digest, unit
+    return digest, None
+
+
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
              for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs",
-                         "prefix-cache", "prefix-extension")
+                         *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
+    if "prefix-boundaries" in gates:
+        # Two receipts from before the length sweep do not prove coverage.
+        gates.setdefault("prefix-suffixes", "FAIL")
+    for gate in _PREFIX_GATES:
+        if gates.get(gate) == "PASS":
+            ref = _prefix_reference(first, gate)
+            if ref is None or ref != _prefix_reference(second, gate):
+                gates[gate] = "FAIL"
     return gates
 
 
@@ -1152,6 +1342,57 @@ def _probe_inputs(run):
     return [(row["prompt"], row["usage"]["prompt_tokens"]) for row in receipts["original"]]
 
 
+def _probe_window_passed(run):
+    """Check the original dispatches against the service snapshot, before any replay."""
+    window, service = run.get("probe_graph_window"), run.get("graphs")
+    if not isinstance(window, dict) or not isinstance(service, dict):
+        return False
+    start, end = window.get("start_byte"), window.get("end_byte")
+    digest = window.get("sha256")
+    if (type(start) is not int or type(end) is not int or not 0 < start < end
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return False
+    # recheck_probe_window verifies the raw bytes when the log is available.
+    # In a saved pair, each original batch must also occur in the service log.
+    source = "worker_dispatch" if run.get("rust_requested") else None
+    available = Counter()
+    for data, sign in ((service, 1), (window, -1)):
+        if (data.get("verdict") != "PASS" or data.get("captured") is not True
+                or data.get("modes") != ["FULL_AND_PIECEWISE"] or data.get("source") != source
+                or not isinstance(data.get("batches"), list)):
+            return False
+        counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
+        for row in data["batches"]:
+            if not isinstance(row, dict):
+                return False
+            mode, tokens, padded, count = (row.get(k) for k in ("mode", "tokens", "padded", "count"))
+            if (not isinstance(mode, str) or mode not in counts
+                    or not all(type(n) is int and n > 0 for n in (tokens, padded, count)) or padded < tokens):
+                return False
+            available[mode, tokens, padded] += sign * count
+            counts[mode] += count
+        if not counts["FULL"] or not counts["PIECEWISE"] or counts != data.get("dispatches"):
+            return False
+    runtime, command = run.get("runtime", {}), run.get("command", [])
+    if not isinstance(runtime, dict) or not isinstance(command, list):
+        return False
+    sizes = runtime.get(PREFILL_SIZES)
+    if "--compilation-config" in command:
+        try:
+            config = json.loads(command[command.index("--compilation-config") + 1])
+        except (IndexError, TypeError, ValueError):
+            return False
+        if not isinstance(config, dict) or (PREFILL_SIZES in config and (
+                not _valid_prefill_sizes(config[PREFILL_SIZES]) or sizes != config[PREFILL_SIZES])):
+            return False
+    if PREFILL_SIZES in runtime:
+        if not _valid_prefill_sizes(sizes) or not _prefill_padding_matches(window["batches"], sizes):
+            return False
+    elif "performance_mode" in runtime or "--performance-mode" in command:
+        return False
+    return all(n >= 0 for n in available.values())
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
     gates = _paired_gates(eager, default)
@@ -1167,7 +1408,18 @@ def compare_graphs(eager, default):
         if not (type(tokens[0]) is int and tokens[0] > 0 and tokens[0] == tokens[1]):
             gates[gate] = "FAIL"
         matched[gate] = bool(pair[0].get("choices")) and pair[0]["choices"] == pair[1].get("choices")
-    gates["G5-graph"] = "PASS" if (same_config and parity and evidence.get("verdict") == "PASS") else "FAIL"
+    # The implicit Python default may omit runtime.frontend on both arms.
+    # Explicit selections have a launch receipt and must match on both arms.
+    rust = default.get("rust_requested")
+    runtimes = [run.get("runtime", {}) for run in (eager, default)]
+    same_frontend = (type(rust) is bool and eager.get("rust_requested") is rust
+                     and all(isinstance(runtime, dict) for runtime in runtimes))
+    if same_frontend and (rust or any("frontend" in runtime for runtime in runtimes)):
+        same_frontend = all(runtime.get("frontend") == ("rust" if rust else "python")
+                            for runtime in runtimes)
+    covered = (same_frontend and default["gates"].get("G5-graph") == "PASS"
+               and _probe_window_passed(default))
+    gates["G5-graph"] = "PASS" if same_config and parity and covered else "FAIL"
     report = {"gates": gates, "graphs": evidence,
               "same_model_config": same_config, "probe_parity": parity,
               "probe_differences": differences, "identical_choices": matched}
@@ -1216,8 +1468,8 @@ def _tensor_dtypes(path):
             raise SuiteError(f"cannot inspect checkpoint shard {shard}: {exc}") from exc
 
 
-def expert_weight_format(config, seen):
-    """Distinguish expert storage from compute dtype and unquantized MTP layers."""
+def expert_weight_format(config, seen, *, headers=None):
+    """Distinguish target expert storage from compute dtype and draft layers."""
     quant = config.get("quantization_config") or (config.get("text_config") or {}).get("quantization_config") or {}
     method = quant.get("quant_method")
     if seen == {"BF16"} and not method:
@@ -1227,6 +1479,9 @@ def expert_weight_format(config, seen):
         return "fp8"
     if method == "slimquant_w4a8" and seen - {"BF16"} == {"I8"}:
         return "slimquant"
+    if method == "compressed-tensors" and seen == {"packed:I32", "I8"} and headers is not None:
+        _check_int8_draft(config, headers)
+        return "w4a8"
     if method == "compressed-tensors" and seen - {"BF16"} == {"packed:I32"}:
         for group in (quant.get("config_groups") or {}).values():
             weights = group.get("weights") or {}
@@ -1237,12 +1492,82 @@ def expert_weight_format(config, seen):
     raise SuiteError(f"unverified expert storage: {method}, {sorted(seen)}")
 
 
-def _check_w8a8(config, tensors):
-    """Verify channel INT8 Linear checkpoints, including dense models without experts."""
-    def int8(spec, strategy, dynamic):
-        return (isinstance(spec, dict) and spec.get("type") == "int" and spec.get("num_bits") == 8
+def _channel_group(group, bits):
+    def integer(spec, width, strategy, dynamic):
+        return (isinstance(spec, dict) and spec.get("type") == "int" and spec.get("num_bits") == width
                 and spec.get("strategy") == strategy and spec.get("dynamic") is dynamic
                 and spec.get("symmetric") is True)
+
+    return (isinstance(group, dict)
+            and group.get("format") == ("pack-quantized" if bits == 4 else "int-quantized")
+            and integer(group.get("weights"), bits, "channel", False)
+            and integer(group.get("input_activations"), 8, "token", True))
+
+
+def _check_int8_draft(config, headers):
+    """Separate appended or standalone MTP storage from the packed target.
+
+    Check physical storage only. Core and Plugin resolve the actual CT rules.
+    """
+    text = config.get("text_config") or config
+    quant = config.get("quantization_config") or text.get("quantization_config") or {}
+    groups = quant.get("config_groups") or {}
+    if (quant.get("quantization_status") != "compressed"
+            or (text.get("quantization_config") or quant) != quant
+            or not isinstance(groups, dict)
+            or not all(any(_channel_group(g, width) and g.get("targets") for g in groups.values())
+                       for width in (4, 8))):
+        raise SuiteError("expected both packed W4A8 and channel INT8 CT groups")
+
+    depth = text.get("num_hidden_layers")
+    drafts = text.get("num_nextn_predict_layers", text.get("mtp_num_hidden_layers"))
+    experts = text.get("n_routed_experts", text.get("num_experts"))
+    if (any(type(n) is not int or n <= 0 for n in (depth, drafts, experts))
+            or text.get("mtp_num_hidden_layers", drafts) != drafts):
+        raise SuiteError("invalid target depth, MTP depth or routed expert count")
+
+    packed = {"weight_packed": {"I32"}, "weight_shape": {"I32", "I64"},
+              "weight_scale": {"BF16", "F32"}}
+    int8 = {"weight": {"I8"}, "weight_scale": {"BF16", "F32"}}
+    # Count distinct slots in each layer without assuming all target layers are MoE.
+    pattern = re.compile(r"((?:\w+\.)*)layers\.(0|[1-9]\d*)\.mlp\.experts\."
+                         r"(0|[1-9]\d*)\.(gate_proj|up_proj|down_proj)\.(\w+)")
+    target, draft = Counter(), Counter()
+    for name, dtype in headers.items():
+        match = pattern.fullmatch(name)
+        if not match:
+            raise SuiteError(f"unrecognized mixed expert tensor {name}")
+        root, layer, expert, _, field = match.groups()
+        index = int(layer)
+        separate = root == "mtp."
+        is_draft = separate or index >= depth
+        if is_draft and not separate:
+            index -= depth
+        schema = int8 if is_draft else packed
+        if (int(expert) >= experts or (is_draft and index >= drafts)
+                or dtype not in schema.get(field, ())):
+            raise SuiteError(f"invalid mixed expert tensor {name}: {dtype}")
+        counts = draft if is_draft else target
+        counts[(root, index)] += 1
+    roots = {root for root, _ in target}
+    draft_roots = {root for root, _ in draft}
+    if (len(roots) != 1 or len(draft_roots) != 1
+            or (roots != draft_roots and draft_roots != {"mtp."})
+            or len(draft) != drafts
+            or any(n != experts * 3 * len(packed) for n in target.values())
+            or any(n != experts * 3 * len(int8) for n in draft.values())):
+        raise SuiteError("incomplete or ambiguous packed target and INT8 draft experts")
+    # Check for a missing entire layer when the checkpoint declares a dense
+    # prefix followed by MoE at every layer. Other layouts may be interleaved.
+    if text.get("moe_layer_freq") == 1 and "first_k_dense_replace" in text:
+        first = text["first_k_dense_replace"]
+        if (type(first) is not int or not 0 <= first < depth
+                or len(target) != depth - first or any(i < first for _, i in target)):
+            raise SuiteError("packed experts do not cover the declared target layers")
+
+
+def _check_w8a8(config, tensors):
+    """Verify channel INT8 Linear checkpoints, including dense models without experts."""
 
     nested = (config.get("text_config") or {}).get("quantization_config")
     quant = config.get("quantization_config") or nested
@@ -1251,11 +1576,10 @@ def _check_w8a8(config, tensors):
     # Mixed W4A8 models can also have channel INT8 attention projections.
     if (not isinstance(group, dict) or (nested and nested != quant)
             or quant.get("quant_method") != "compressed-tensors"
-            or quant.get("format") != "int-quantized" or group.get("format") != "int-quantized"
+            or quant.get("format") != "int-quantized"
             or quant.get("quantization_status") != "compressed"
             or group.get("targets") != ["Linear"]
-            or not int8(group.get("weights"), "channel", False)
-            or not int8(group.get("input_activations"), "token", True)):
+            or not _channel_group(group, 8)):
         raise SuiteError("expected w8a8 compressed-tensors channel weights and dynamic token activations")
 
     # Some channel checkpoints retain individual BF16 projections. Require
@@ -1317,18 +1641,23 @@ def has_fp8_weights(path, *, expected=None):
     if expected is None:
         return fp8 or any(dtype.startswith("F8") for _, dtype in _tensor_dtypes(path))
     seen = set()
+    expert_headers = {} if expected == "w4a8" else None
     tensors = _tensor_dtypes(path)
     if expected == "bf16":
         # Keep only header metadata, so each shard is opened once.
         tensors = list(tensors)
     for name, dtype in tensors:
         fp8 |= dtype.startswith("F8")
+        if expert_headers is not None and ".experts." in name:
+            if name in expert_headers:
+                raise SuiteError(f"duplicate expert tensor {name}")
+            expert_headers[name] = dtype
         if ".experts." in name and name.endswith((".weight", ".weight_packed", ".down_proj", ".gate_up_proj")):
             seen.add("packed:" + dtype if name.endswith(".weight_packed") else dtype)
     if expected == "bf16" and not seen and not fp8:
         dense_bf16_weight_count(config, tensors)
         return False
-    actual = expert_weight_format(config, seen)
+    actual = expert_weight_format(config, seen, headers=expert_headers)
     if actual != expected or fp8 != (expected == "fp8"):
         raise SuiteError(f"expected {expected} weights, found {actual}, FP8 present={fp8}")
     return fp8
@@ -1487,17 +1816,23 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 if case.get("probe_logprobs"):
                     result["gates"]["probe-logprobs"] = "FAIL"
                     receipts = result["probe_receipts"] = {}
-                window = receipts is not None and not case.get("eager")
+                window = not case.get("eager")
                 if window:
+                    result["gates"]["G5-graph"] = "FAIL"
                     worker_dispatch = "--worker-extension-cls" in command
                     before_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
                 result["graph_probes"] = exercise_graphs(base, name, receipts=receipts)
-                if not case.get("eager"):
-                    result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
-                    result["gates"]["G5-graph"] = result["graphs"]["verdict"]
                 if window:
+                    # _probe_snapshot already drains the Core statistics interval.
+                    # Freeze both views from the same bytes before diagnostic traffic.
                     after_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
-                    result["probe_graph_window"] = probe_graph_window(before_probes, after_probes)
+                    output_rank = graph_output_rank(case)
+                    result["graphs"] = _service_graph_metrics(
+                        after_probes.decode(errors="replace"), command, output_rank=output_rank)
+                    result["probe_graph_window"] = probe_graph_window(
+                        before_probes, after_probes, output_rank=output_rank)
+                    if _probe_window_passed(result):
+                        result["gates"]["G5-graph"] = "PASS"
                 # Freeze the original G5 window before asking for any diagnostics.
                 if receipts is not None:
                     result["probe_logprobs"] = exercise_graphs(
@@ -1520,6 +1855,19 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"]["prefix-extension"] = "FAIL"
                     result["prefix_extension"] = vllm_prefix_probe.run(name, port, extend_prompt=True)
                     result["gates"]["prefix-extension"] = result["prefix_extension"]["verdict"]
+                    if "prefix_match_unit" in case:
+                        unit = case["prefix_match_unit"]
+                        for gate, options in (("prefix-boundaries", dict(sweep_match_unit=unit)),
+                                              ("prefix-suffixes", dict(sweep_suffix_unit=unit))):
+                            result["gates"][gate] = "FAIL"
+                            receipt = vllm_prefix_probe.run(name, port, **options)
+                            result[gate.replace("-", "_")] = receipt
+                            # Compare the full continuation from the text and
+                            # tokenized controls even if other suffixes differ.
+                            if (receipt["match_unit"] == unit and receipt["cold_reference_sha256"]
+                                    == result["prefix_extension"]["cold_reference_sha256"]
+                                    and _prefix_reference(result, gate) is not None):
+                                result["gates"][gate] = "PASS"
             if observe:
                 from tools import vllm_observation
 
@@ -1540,6 +1888,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                             return response["choices"][0]
 
                         result["observation"]["gsm8k"] = vllm_observation.gsm8k(gsm8k, complete)
+                        # Persist the full status list even when a request failed.
+                        vllm_observation._validate_gsm8k(result["observation"]["gsm8k"], "candidate")
                 except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
                     result["observation_error"] = str(exc)
             if server.process.poll() is not None:
@@ -1628,7 +1978,8 @@ def load_models(path):
             if requested != "auto" and expected != ("float16" if requested == "half" else requested):
                 raise SuiteError(f"conflicting model dtypes: {mid}")
         for flag in ("eager", "rust", "extensible_kv", "numa_bind", "awq", "trust_remote_code",
-                     "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint", "verify_prefix_cache",
+                     "verify_dense_attention", "verify_mtp_attention", "enable_mamba_shared_prefix_checkpoint",
+                     "verify_prefix_cache",
                      "verify_sampling", "model_sampling", "python_text_only", "no_async_scheduling", "explicit_only"):
             if flag in model and type(model[flag]) is not bool:
                 raise SuiteError(f"invalid {flag} flag: {mid}")
@@ -1644,11 +1995,15 @@ def load_models(path):
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")
-        if model.get("verify_mtp_attention") and (
-            "mtp" not in model
-            or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
+        if model.get("verify_dense_attention") and (
+            "mtp" in model or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
         ):
-            raise SuiteError(f"verify_mtp_attention requires MTP and an explicit dense backend: {mid}")
+            raise SuiteError(f"verify_dense_attention requires an explicit dense backend without MTP: {mid}")
+        if model.get("verify_mtp_attention"):
+            backend = model.get("attention_backend")
+            packed = backend == "FLASHMLA_SPARSE" and model.get("kv_cache_dtype") == "fp8_ds_mla"
+            if "mtp" not in model or (backend not in ("FLASH_ATTN", "TRITON_ATTN") and not packed):
+                raise SuiteError(f"verify_mtp_attention requires MTP and a dense or packed sparse backend: {mid}")
         if (model.get("attention_backend") == "FLASHMLA_SPARSE"
                 and model.get("kv_cache_dtype") == "fp8_e5m2"):
             raise SuiteError(f"packed sparse MLA does not encode E5M2: {mid}")
@@ -1694,6 +2049,8 @@ def main(argv=None):
     pair = parser.add_mutually_exclusive_group()
     pair.add_argument("--compare-graphs", action="store_true",
                       help="compare eager with Core defaults and require FULL and PIECEWISE runtime dispatches")
+    parser.add_argument("--graph-frontend", choices=("python", "rust"),
+                        help="use one frontend for both graph comparison arms unless the manifest conflicts")
     parser.add_argument("--probe-logprobs", action="store_true",
                         help="repeat the two graph probes after measuring G5 and record top-5 logprobs")
     pair.add_argument("--compare-frontends", action="store_true",
@@ -1722,6 +2079,8 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path, help="previous observation output directory")
     parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if args.graph_frontend and not args.compare_graphs:
+        parser.error("--graph-frontend requires --compare-graphs")
     if args.probe_logprobs and not args.compare_graphs:
         parser.error("--probe-logprobs requires --compare-graphs")
     if hasattr(args, "hf_overrides"):
@@ -1769,12 +2128,19 @@ def main(argv=None):
         ids = select_models(cases, args.models)
     except SuiteError as exc:
         parser.error(str(exc))
+    if args.graph_frontend:
+        rust = args.graph_frontend == "rust"
+        for case in cases:
+            if case["id"] in ids and case.get("rust", rust) is not rust:
+                parser.error(f"--graph-frontend conflicts with the manifest for {case['id']}")
     if (not re.fullmatch(r"(?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*", args.devices)
             or len(set(args.devices.split(','))) != len(args.devices.split(','))):
         parser.error("devices must be unique explicit numeric IDs")
     devices = list(map(int, args.devices.split(',')))
     summary = {"framework": "vllm", "layer": "L2", "models": {}, "items": {}, "verdict": "FAIL"}
     summary["placements"] = {}
+    if args.graph_frontend:
+        summary["graph_frontend"] = args.graph_frontend
     summary["unselected_explicit"] = [c["id"] for c in cases if c.get("explicit_only") and c["id"] not in ids]
     try:
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
@@ -1791,6 +2157,8 @@ def main(argv=None):
             if args.compare_graphs:
                 reference_name, graph_name = "eager", "default"
                 overrides = {}
+                if args.graph_frontend:
+                    case = dict(case, rust=args.graph_frontend == "rust")
                 if args.probe_logprobs:
                     overrides["probe_logprobs"] = True
                 if args.performance_mode:

@@ -7,7 +7,7 @@ FP8 keys with FP32 page-tail scales. Existing DeepInfer MX and SGLang
 preshuffled-cache routes are not repurposed or modified by registration.
 """
 
-from hcu_adapter.infra import hcu_config, registry
+from hcu_adapter.infra import hcu_config, hcu_env, registry
 from hcu_adapter.infra.kill_switch import op_disabled
 
 OP = "vllm_paged_mqa_logits"
@@ -64,6 +64,16 @@ def aiter_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
     )
 
 
+def deepgemm_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
+                             schedule_metadata, max_model_len, indices=None):
+    from hcu_adapter.kernels.vllm_paged_mqa_dtk import fp32_paged_mqa_logits
+
+    return fp32_paged_mqa_logits(
+        q, kv_cache, weights, context_lens, block_tables, schedule_metadata,
+        max_model_len, indices=indices,
+    )
+
+
 def get_paged_mqa_provider():
     """Return paired scheduler/scorer at model construction (also in workers).
 
@@ -73,10 +83,17 @@ def get_paged_mqa_provider():
     """
     if op_disabled(OP):
         raise NotImplementedError(f"HCU {OP} disabled via HCU_DISABLE_OPS; restart after changing policy")
-    # Default to the vendor AITER provider; explicit public overrides win.
+    # Apply the same startup policy to implicit and explicit native providers.
+    # Keep the configured choice intact and register the effective provider.
     backend = hcu_config.load()["ops"].get(OP, "aiter")
+    if backend in ("aiter", "deepgemm") and not hcu_env.vllm_custom_ops_allowed():
+        backend = "triton"
     if backend == "aiter":
         metadata, scorer = get_triton_paged_mqa_metadata, aiter_paged_mqa_logits
+    elif backend == "deepgemm":
+        # The DTK schedule depends on sanitized device lengths. Construct
+        # it inside the scorer and capture it with the actual kernel.
+        metadata, scorer = get_triton_paged_mqa_metadata, deepgemm_paged_mqa_logits
     elif backend == "triton":
         metadata, scorer = get_triton_paged_mqa_metadata, triton_paged_mqa_logits
     elif backend == "emu":

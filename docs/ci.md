@@ -549,7 +549,8 @@ gfx936/20261016 镜像 + dtk26.04.1 的 HSA 栈上无法完整跑完（楔死非
   时门打 `L1: WARN pytest-xdist absent` 并串行跑。实测（同一车、同一卡型，全量 kernels）：
   串行 689s（run 46594291936）→ 4 worker 474.6s（run 46628739189）。
 - **node**：PR 车道与 nightly 的 L1.5 门前都跑 `ci/install_node.sh`，否则
-  `test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip` 三条恒红。
+  `test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip`
+  的八种组合（分页四种、预填充两种）均无法运行。
   到 nodejs.org 的出口时快时慢（同一个 30 MiB 包，有 28 秒的 run，也有 5 分钟一个字节
   不出的 run），所以包只下一次：钉版本的 tarball 按官方 SHA-256 校验后放到车道共用的
   `/ci_public/adapter-das/cache/node/`，之后的 run 直接拷贝；下载带断点续传，PR 车道该

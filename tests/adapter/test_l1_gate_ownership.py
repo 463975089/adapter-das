@@ -44,7 +44,7 @@ def test_gate_transfers_selected_family_cases(mode, tree, families, transferred)
                 if case["kind"] == "adapter-pytest"]
     # The vLLM-host exclusions are appended after the family transfer: they are
     # not family representatives, but they must still reach pytest.
-    assert actual == expected + _vllm_host_deselects()
+    assert actual == expected + _vllm_host_entries("deselect")
 
 
 def test_invalid_family_stops_before_broad_test_execution():
@@ -76,14 +76,40 @@ def test_empty_affected_list_stops_before_broad_test_execution(tmp_path):
     assert "CAPTURE" not in result.stdout
 
 
-def _vllm_host_deselects():
+def test_affected_list_filters_whole_vllm_files_but_keeps_mixed_modules(tmp_path):
+    ignored = _vllm_host_entries("ignore")
+    nodes = _vllm_host_entries("deselect")
+    assert ignored and nodes
+    mixed = nodes[0].split("::", 1)[0]
+    kept = ["tests/kernels/test_a.py", mixed]
+    listing = tmp_path / "l1_affected.txt"
+    listing.write_text("\n".join([kept[0], *ignored, mixed]), encoding="utf-8")
+    result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.split("CAPTURE\n", 1)[1].splitlines()
+    assert args[5:args.index("-vv")] == kept
+    assert all(f"--ignore={path}" in args for path in ignored)
+    assert nodes[0] in args
+
+
+def test_only_vllm_files_stop_before_broad_test_execution(tmp_path):
+    ignored = _vllm_host_entries("ignore")
+    assert ignored
+    listing = tmp_path / "l1_affected.txt"
+    listing.write_text("\n".join(ignored) + "  \n", encoding="utf-8")
+    result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
+    assert result.returncode == 2
+    assert "CAPTURE" not in result.stdout
+
+
+def _vllm_host_entries(kind):
     manifest = ROOT / "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
     if not manifest.is_file():
         return []
     nodes = []
     for line in manifest.read_text(encoding="utf-8").splitlines():
         entry = line.split("#", 1)[0].strip()
-        if entry.startswith("deselect "):
+        if entry.startswith(kind + " "):
             nodes.append(entry.split(" ", 1)[1].strip())
     return nodes
 

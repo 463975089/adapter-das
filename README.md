@@ -24,6 +24,10 @@ vllm --version
 vllm serve /models/Qwen3-8B
 ```
 
+标准安装保留配套的 `sgl-kernel`。vLLM 启动时直接读取 `hcu-adapter` 的版本。
+各 HCU 卡型共用此逻辑。普通推理无需导入 `sgl_kernel`，原生扩展按需使用。
+[运行时隔离验证](docs/build.md#vllm-运行时隔离验证)说明如何在不改动镜像的情况下检查这一点。
+
 版本匹配允许本地 vLLM wheel 带 DTK 构建后缀。模型路径按实际挂载目录替换。
 停止 Python 服务后，可用同一模型验证随 vLLM wheel 打包的 Rust 前端。
 

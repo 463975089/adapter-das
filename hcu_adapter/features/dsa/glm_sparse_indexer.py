@@ -11,6 +11,13 @@ logger = logging.getLogger("hcu.adapter")
 _registered = None
 
 
+def _pcp_options(use_pcp, shard_decode):
+    # Keep the old Core call shape when no context gather is needed.
+    if not use_pcp:
+        return {}
+    return dict(use_pcp=True, pcp_shard_decode_requests=shard_decode)
+
+
 def _register(dispatch_key):
     global _registered
     if _registered is not None:
@@ -34,20 +41,9 @@ def _register(dispatch_key):
     def prefill_logits(q, kv, weights, starts, ends, *, provider_path=''):
         if provider_path:
             raise RuntimeError('GLM DSA cannot use a C4 prefill provider')
-        keys, scales = kv
-        # Keep Core's FP8 score math while bounding the per-head [H, Q, K]
-        # intermediates independently of Core's reduced [Q, K] logits budget.
-        per_row_bytes = max(1, q.shape[1] * keys.shape[0] * 4)
-        rows_per_chunk = max(1, (16 * 1024 * 1024) // per_row_bytes)
-        if q.shape[0] <= rows_per_chunk:
-            return core.fp8_mqa_logits_torch(q, kv, weights, starts, ends)
-        scores = torch.empty((q.shape[0], keys.shape[0]), dtype=torch.float32, device=q.device)
-        for first in range(0, q.shape[0], rows_per_chunk):
-            rows = slice(first, first + rows_per_chunk)
-            scores[rows].copy_(core.fp8_mqa_logits_torch(
-                q[rows], kv, weights[rows], starts[rows], ends[rows],
-            ))
-        return scores
+        from hcu_adapter.bridges.vllm_prefill_mqa import fp8_mqa_logits
+
+        return fp8_mqa_logits(q, kv, weights, starts, ends)
 
     has_layout = "cache_layout" in inspect.signature(core.rocm_fp8_paged_mqa_logits_triton).parameters
 
@@ -91,6 +87,7 @@ def _register(dispatch_key):
         hidden: torch.Tensor, prefix: LayerNameType, cache: torch.Tensor,
         q: torch.Tensor, k: torch.Tensor | None, weights: torch.Tensor,
         output: torch.Tensor, max_len: int, max_total: int, skip_insert: bool,
+        use_pcp: bool, shard_decode: bool,
     ) -> None:
         metadata_map = get_forward_context().attn_metadata
         if isinstance(metadata_map, dict):
@@ -107,13 +104,14 @@ def _register(dispatch_key):
         native(
             hidden, prefix, cache, q, None if k is None else k.contiguous(), weights,
             128, "ue8m0", 2048, 128, max_len, max_total, output,
-            skip_k_cache_insert=skip_insert,
+            skip_k_cache_insert=skip_insert, **_pcp_options(use_pcp, shard_decode),
         )
 
-    def fake(hidden, prefix, cache, q, k, weights, output, max_len, max_total, skip_insert):
+    def fake(hidden, prefix, cache, q, k, weights, output, max_len, max_total,
+             skip_insert, use_pcp, shard_decode):
         core.rocm_aiter_sparse_attn_indexer_fake(
             hidden, prefix, cache, q, k, weights, 128, "ue8m0", 2048, 128,
-            max_len, max_total, output, skip_k_cache_insert=skip_insert,
+            max_len, max_total, output, skip_k_cache_insert=skip_insert, **_pcp_options(use_pcp, shard_decode),
         )
 
     def forward(layer, hidden_states, q_quant, k, weights):
@@ -130,6 +128,7 @@ def _register(dispatch_key):
             hidden_states, _encode_layer_name(layer.k_cache.prefix),
             layer.k_cache.kv_cache, q_quant, k, weights, layer.topk_indices_buffer,
             layer.max_model_len, layer.max_total_seq_len, layer.skip_k_cache_insert,
+            layer.use_pcp, bool(getattr(layer, "pcp_shard_decode_requests", False)),
         )
         return layer.topk_indices_buffer
 
@@ -138,7 +137,7 @@ def _register(dispatch_key):
         fake_impl=fake, dispatch_key=dispatch_key,
     )
     _registered = forward
-    logger.info("GLM DSA uses Core FP8 prefill and Adapter SHUFFLE Triton decode")
+    logger.info("GLM DSA uses the shared FP8 prefill scorer and SHUFFLE decode")
     return _registered
 
 
@@ -147,8 +146,20 @@ def matches(config):
     if ARCH in (getattr(model.hf_config, "architectures", None) or ()):
         return True
     text = getattr(model, "hf_text_config", None)
-    if getattr(text, "model_type", None) not in ("glm_loop_text", "glm_loop_mtp"):
-        return False
+    family = getattr(text, "model_type", None)
+    explicit_int4 = (family == "glm_moe_dsa"
+                     and getattr(model, "quantization", None) == "glm53-channel-int4")
+    if family not in ("glm_loop_text", "glm_loop_mtp"):
+        # Core's platform DSA reader consumes the same shuffled FP8 indexer
+        # cache for the packed backbone and its separately built MTP draft.
+        if family == "deepseek_mtp":
+            target = getattr(getattr(config, "speculative_config", None),
+                             "target_model_config", None)
+            family = getattr(getattr(target, "hf_config", None), "model_type", None)
+        if (family != "glm_moe_dsa"
+                or (not explicit_int4 and getattr(model, "quantization", None) != "hcu_channel_w4a8")
+                or config.parallel_config.decode_context_parallel_size != 1):
+            return False
     if (getattr(text, "index_n_heads", None), getattr(text, "index_head_dim", None),
             getattr(text, "index_topk", None)) != (32, 128, 2048):
         return False
@@ -159,7 +170,23 @@ def matches(config):
     from hcu_adapter.bridges.vllm import detect_hcu
 
     detected = detect_hcu()
-    return detected.detected and detected.architecture in SUPPORTED_ARCHES
+    if not detected.detected or detected.architecture not in SUPPORTED_ARCHES:
+        return False
+    if explicit_int4:
+        # Core 0.36 keeps its V32 owner. Reuse the explicit provider's
+        # admission checks without rewriting the model or enabling ROCm AITER.
+        from .glm_flashmla import _channel_int4
+
+        attention = config.attention_config
+        parallel = config.parallel_config
+        return (
+            _channel_int4(config, detected.architecture, text)
+            and parallel.prefill_context_parallel_size == parallel.data_parallel_size == 1
+            and getattr(attention.backend, "name", attention.backend) == "FLASHMLA_SPARSE"
+            and attention.hisparse_config is None
+            and config.cache_config.cache_dtype == "fp8_ds_mla"
+        )
+    return True
 
 
 def prepare(layer, config):
@@ -169,9 +196,16 @@ def prepare(layer, config):
         layer.compress_ratio != 1 or layer.topk_tokens != 2048 or layer.head_dim != 128
         or layer.use_fp4_cache or layer.quant_block_size != 128 or layer.scale_fmt != "ue8m0"
         or layer.candidate_blocks is not None or layer.candidate_block_size
-        or layer.candidate_write or layer.dcp_world_size != 1 or layer.use_pcp
+        or layer.candidate_write or layer.dcp_world_size != 1
+        or (layer.use_pcp and (layer.skip_k_cache_insert
+            or config.model_config.quantization != "hcu_channel_w4a8"))
     ):
-        raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no PCP and no candidate blocks or writes")
+        raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no candidate blocks or writes and Core K insertion for packed PCP")
+    if layer.use_pcp:
+        from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
+        params = inspect.signature(core.rocm_aiter_sparse_attn_indexer).parameters
+        if not {"use_pcp", "pcp_shard_decode_requests"} <= params.keys():
+            raise ValueError("GLM DSA PCP requires the Core parallel indexer ABI")
     add_indexer_split(config.compilation_config)
     _register(current_platform.dispatch_key)
 

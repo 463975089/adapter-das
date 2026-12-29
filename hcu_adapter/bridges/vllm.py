@@ -81,10 +81,10 @@ def _installed_vllm_version() -> str | None:
 
 def _installed_adapter_version() -> str:
     try:
-        return metadata.version("sgl-kernel")
+        return metadata.version("hcu-adapter")
     except metadata.PackageNotFoundError as exc:
         raise VllmCompatibilityError(
-            "adapter distribution metadata is unavailable: 'sgl-kernel'"
+            "adapter distribution metadata is unavailable: 'hcu-adapter'"
         ) from exc
 
 
@@ -730,15 +730,20 @@ def _hcu_platform_class() -> type:
                 attn_selector_config,
                 num_heads,
             )
-            # Core caches this class by selector fields, across engine configs.
-            # Decide whether to split MTP rows when building each KV group.
             if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
-                    and uses_mla and not uses_sparse
-                    and getattr(attn_selector_config, "use_dcp", False)
-                    and not getattr(attn_selector_config, "use_pcp", False)):
+                    and uses_mla and not uses_sparse):
                 version = _installed_vllm_version()
                 if version and Version(version).release[:2] == (0, 36):
-                    return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
+                    # Explicit and auto-selected Triton use the same Core prefix
+                    # projection, even when optional HCU kernels are disabled.
+                    from .vllm_mla_prefill_dtype import install_w8a8_prefill_proj_dtype
+
+                    install_w8a8_prefill_proj_dtype()
+                    # Core caches this class across engine configs. Decide whether
+                    # to split MTP rows when building each KV group.
+                    if (getattr(attn_selector_config, "use_dcp", False)
+                            and not getattr(attn_selector_config, "use_pcp", False)):
+                        return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
             if (
                 backend == "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
                 and getattr(attn_selector_config, "kv_cache_dtype", None) == "fp8_e5m2"

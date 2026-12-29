@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
+from tools.vllm_runtime_versions import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "tests/manifests/vllm_l15_v036.json"
@@ -158,9 +159,13 @@ print(json.dumps(dict(packages=rows, core_origin=str(origin),
             raise GateError("install tblib for vLLM L1.5 with python -m pip install --no-deps tblib")
         raise GateError("installed runtime inventory failed; see inventory.log")
     try:
-        return json.loads(result.stdout.strip())
-    except ValueError as exc:
-        raise GateError("invalid runtime inventory") from exc
+        inventory = json.loads(result.stdout.strip())
+        # This subprocess records absent optional distributions as null.
+        packages = {name: value for name, value in inventory["packages"].items() if value is not None}
+        check_versions(packages, target=version, require_plugin=False)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise GateError(f"invalid runtime inventory: {exc}") from exc
+    return inventory
 
 
 def execution_environment(view):

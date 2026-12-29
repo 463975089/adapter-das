@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TP4 reduction contracts without importing torch, vLLM or a device runtime."""
+import contextlib
+import io
+import os
+import unittest
+from unittest.mock import patch
+
+from tools import vllm_tp_reduction as probe
+
+
+def evidence(fixed=False):
+    # Eight random rounds and one exact control at hidden size 2560.
+    counts = dict(exact_sum=107520, random_sum=860160, sentinels=90,
+                  eager_vs_graph_five=115200, eager_vs_graph_zero=184320,
+                  eager_vs_graph_changed=184320, eager_5_vs_8=115200, graph_5_vs_8=115200,
+                  eager_tail_change=115200, graph_tail_change=115200)
+    return [
+        dict(rank=i, calls=35, replays={"5": 9, "8": 18}, output_sha256="a" * 64,
+             backend="all_reduce_batch_invariant" if fixed else "PYNCCL",
+             checks={k: dict(elements=v, unequal=0, max_abs=0.0) for k, v in counts.items()})
+        for i in range(4)
+    ]
+
+
+class TpReductionTests(unittest.TestCase):
+    def test_signed_sum_error_budget(self):
+        # 1 + 2^-8 rounds to 1 in BF16. Adding -1 first can preserve 2^-8.
+        epsilon = 2 ** -8
+        self.assertTrue(probe.within_roundoff(0, epsilon, 2 + epsilon))
+        self.assertTrue(probe.within_roundoff(epsilon, epsilon, 2 + epsilon))
+        self.assertFalse(probe.within_roundoff(0.0625, epsilon, 2 + epsilon))
+        self.assertFalse(probe.within_roundoff(epsilon, 0, 0))
+        self.assertFalse(probe.within_roundoff(float("nan"), 1, 1))
+
+    def test_only_default_shape_difference_is_diagnostic(self):
+        for fixed in (True, False):
+            ranks = evidence(fixed)
+            self.assertTrue(probe.summarize(ranks, 8, fixed, 2560)["passed"])
+            for rank in ranks:
+                for name in ("eager_5_vs_8", "graph_5_vs_8"):
+                    rank["checks"][name].update(unequal=1, max_abs=0.0625)
+            result = probe.summarize(ranks, 8, fixed, 2560)
+            self.assertTrue(result["numerics_ok"])
+            self.assertFalse(result["shape_invariant"])
+            self.assertEqual(result["passed"], not fixed)
+
+    def test_same_wrong_results_on_every_rank_fail(self):
+        for name in ("random_sum", "exact_sum", "sentinels", "eager_vs_graph_changed",
+                     "eager_tail_change", "graph_tail_change"):
+            with self.subTest(name=name):
+                ranks = evidence()
+                for rank in ranks:
+                    rank["checks"][name]["unequal"] = 1
+                result = probe.summarize(ranks, 8, False, 2560)
+                self.assertTrue(result["rank_consistent"])
+                self.assertFalse(result["passed"])
+
+    def test_matching_counts_do_not_prove_rank_agreement(self):
+        ranks = evidence()
+        ranks[1]["output_sha256"] = "b" * 64
+        result = probe.summarize(ranks, 8, False, 2560)
+        self.assertFalse(result["rank_consistent"])
+        self.assertFalse(result["passed"])
+
+    def test_invalid_sha256_rejected_even_when_ranks_match(self):
+        ranks = evidence()
+        for digest in ("", "a" * 63, "a" * 65, "g" * 64, "a" * 63 + "\n", None):
+            for rank in ranks:
+                rank["output_sha256"] = digest
+            with self.subTest(digest=digest), self.assertRaisesRegex(ValueError, "SHA256"):
+                probe.summarize(ranks, 8, False, 2560)
+
+    def test_every_comparison_requires_exact_coverage(self):
+        for name, stat in evidence()[0]["checks"].items():
+            count = stat["elements"]
+            for value in (0, count - 1, count + 1, float(count)):
+                ranks = evidence()
+                ranks[2]["checks"][name]["elements"] = value
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    probe.summarize(ranks, 8, False, 2560)
+        with self.assertRaises(ValueError):
+            probe.summarize(evidence(), 8, False, 1280)
+        ranks = evidence()
+        del ranks[0]["checks"]["graph_5_vs_8"]
+        with self.assertRaisesRegex(ValueError, "graph_5_vs_8"):
+            probe.summarize(ranks, 8, False, 2560)
+        for value in (-1, 115201, True):
+            ranks = evidence()
+            ranks[1]["checks"]["eager_5_vs_8"]["unequal"] = value
+            with self.assertRaisesRegex(ValueError, "eager_5_vs_8"):
+                probe.summarize(ranks, 8, False, 2560)
+
+    def test_incomplete_or_wrong_backend_evidence(self):
+        ranks = evidence()
+        for invalid in (ranks[:-1], ranks[:3] + [ranks[0]]):
+            with self.assertRaises(ValueError):
+                probe.summarize(invalid, 8, False, 2560)
+        with self.assertRaises(ValueError):
+            probe.summarize(ranks, 8, True, 2560)
+        for change in (dict(calls=34), dict(replays={"5": 9, "8": 17})):
+            ranks = evidence()
+            ranks[1].update(change)
+            with self.assertRaises(ValueError):
+                probe.summarize(ranks, 8, False, 2560)
+
+    def test_bad_arguments_or_world_are_rejected_before_importing_torch(self):
+        with patch.dict(os.environ, {"WORLD_SIZE": "4", "LOCAL_WORLD_SIZE": "2"}):
+            for args in (["--hidden-size", "0"], ["--hidden-size", "64", "--rounds", "1"],
+                         ["--hidden-size", "64"]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    probe.main(args)
+                self.assertEqual(err.exception.code, 2)

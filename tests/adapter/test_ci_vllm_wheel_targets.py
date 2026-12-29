@@ -58,7 +58,7 @@ class WheelTargetsTests(unittest.TestCase):
 
     def test_development_images_use_separate_framework_versions(self):
         root = Path(__file__).resolve().parents[2]
-        card = json.loads((root / "ci/line_card.json").read_text())
+        card = json.loads((root / "ci/line_card.json").read_text(encoding="utf-8"))
         if card["kind"] != "development":
             self.assertEqual(card["kind"], "release")
             return
@@ -70,15 +70,15 @@ class WheelTargetsTests(unittest.TestCase):
         self.assertIn("VLLM_USE_RUST_FRONTEND=1 vllm serve", guide)
         self.assertEqual(target["upstream_ref"], "v" + target["version"])
         self.assertRegex(target["upstream_sha"], r"^[a-f0-9]{40}$")
-        workflow = (root / ".github/workflows/nightly-image.yml").read_text()
-        docker = (root / "docker/Dockerfile.vllm").read_text()
+        workflow = (root / ".github/workflows/nightly-image.yml").read_text(encoding="utf-8")
+        docker = (root / "docker/Dockerfile.vllm").read_text(encoding="utf-8")
         for image in ("sglang", "vllm"):
             self.assertIn(f'"image": "{image}"', workflow)
         for source in (workflow, docker):
             self.assertIn('["targets"]["vllm"]["version"]', source)
         self.assertIn("ci/line_version", workflow)
         self.assertNotIn("ci/line_version", docker)
-        adapter = (root / "packaging/hcu-adapter/pyproject.toml").read_text()
+        adapter = (root / "packaging/hcu-adapter/pyproject.toml").read_text(encoding="utf-8")
         # vLLM is installed by the Dockerfile from the line-card target with
         # --no-deps; adapter extras only carry dependencies, not vLLM itself.
         self.assertNotIn('"vllm==', adapter)

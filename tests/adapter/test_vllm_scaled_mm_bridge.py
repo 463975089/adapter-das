@@ -505,8 +505,22 @@ def test_fa_import_policy(startup, monkeypatch, invariant, master, initial, load
     assert environment.get(name) == expected
 
 
-@pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
-def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, arch):
+def test_invariant_kill_switch_leaves_fa_import_policy_untouched(startup, monkeypatch):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=SimpleNamespace(VLLM_BATCH_INVARIANT=True)))
+    monkeypatch.delitem(sys.modules, "flash_attn.flash_attn_interface", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
+    monkeypatch.delenv("FA_BATCH_INVARIANCE_ENABLE", raising=False)
+    bi.prepare_flash_attention()
+    assert "FA_BATCH_INVARIANCE_ENABLE" not in bi.os.environ
+
+
+@pytest.mark.parametrize("arch", sorted(host.SUPPORTED_HCU_ARCHES))
+@pytest.mark.parametrize("master", ("0", "1"))
+def test_batch_invariant_stages_preserve_upstream_tuning(monkeypatch, arch, master):
     import sys
     from hcu_adapter.bridges import vllm_batch_invariant as bi
 
@@ -515,7 +529,9 @@ def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, a
     native = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "vllm.model_executor.determinism",
                         SimpleNamespace(batch_invariant=native))
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, arch, "fixture"))
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
     assert not bi.install()
     envs.VLLM_BATCH_INVARIANT = True
     assert not bi.install()  # An upstream version without this selector.
@@ -528,13 +544,12 @@ def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, a
         return tuned if N == 256 else default
 
     native._get_matmul_config = select
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
-    assert not bi.install()
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert not bi.install()  # No device limit helper.
+    native.get_max_shared_memory_bytes = lambda: 65536
     monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_batch_invariant")
     assert not bi.install()
     monkeypatch.delenv("HCU_DISABLE_OPS")
-    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx928", "fixture"))
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(False, None, "fixture"))
     assert not bi.install()
     assert native._get_matmul_config is select
 
@@ -550,7 +565,62 @@ def test_batch_invariant_stages_preserve_upstream_tuning(startup, monkeypatch, a
             changed = dict(fallback, **{field: fallback[field] // 2})
             assert choose(5, 512, 4096, dtype, changed) is changed
     assert choose(1, 512, 4096, torch.float32, fallback) is fallback
+    fp32 = dict(fallback, BLOCK_SIZE_K=32)
+    narrow = dict(fp32, BLOCK_SIZE_N=32, num_stages=2)
+    assert choose(129, 384, 256, torch.float32, fp32) == dict(fp32, num_stages=1)
+    assert choose(129, 1, 256, torch.float32, narrow) is narrow
+    assert choose(129, 384, 256, torch.bfloat16, fp32) is fp32
+    native.get_max_shared_memory_bytes = lambda: 131072
+    assert choose(1, 512, 4096, torch.bfloat16, fallback) is fallback
+    assert choose(129, 384, 256, torch.float32, fp32) is fp32
+    native.get_max_shared_memory_bytes = lambda: 0
+    assert choose(1, 512, 4096, torch.bfloat16, fallback) is fallback
     assert fallback == tuned and fallback["num_stages"] == 3
+
+
+def test_invariant_limit_is_resolved_outside_the_full_graph(monkeypatch):
+    import sys
+    from hcu_adapter.bridges import vllm_batch_invariant as bi
+
+    # Mirror Core's scalar-only custom op. Dynamo may evaluate the Python
+    # wrapper during tracing, but the native op must not become an FX node.
+    lib = torch.library.Library("hcu_test_invariant", "FRAGMENT")
+    lib.define("device_limit(int device) -> int")
+    lib.impl("device_limit", lambda device: 65536, "CompositeExplicitAutograd")
+
+    def device_limit():
+        return torch.ops.hcu_test_invariant.device_limit(0)
+
+    native = SimpleNamespace(_get_matmul_config=lambda m, n, k, dtype, default: default,
+                             get_max_shared_memory_bytes=device_limit)
+    envs = SimpleNamespace(VLLM_BATCH_INVARIANT=True)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=envs))
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.determinism",
+                        SimpleNamespace(batch_invariant=native))
+    monkeypatch.setattr(host, "detect_hcu", lambda: host.HcuDetection(True, "gfx936", "fixture"))
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    assert bi.install()
+
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append(gm.graph)
+        return gm.forward
+
+    @torch.compile(backend=capture, fullgraph=True)
+    def run(x):
+        default = dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, num_stages=3)
+        cfg = native._get_matmul_config(1, 512, 4096, x.dtype, default)
+        return x * cfg["num_stages"]
+
+    x = torch.ones(2, dtype=torch.bfloat16)
+    assert torch.equal(run(x), x * 2)
+    assert torch.equal(run(x + 1), (x + 1) * 2)
+    assert graphs
+    op = torch.ops.hcu_test_invariant.device_limit
+    for graph in graphs:
+        assert all(node.target not in (op, op.default) for node in graph.nodes)
 
 
 def test_empty_linear_restores_width_and_keeps_upstream_paths(startup, monkeypatch):
