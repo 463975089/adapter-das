@@ -799,6 +799,51 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 须另记一组结果。探针要求输入至少六个匹配单元，单元至少十个 token，以免预热生成
 填满下一单元。此限制只适用于探针。任一检查失败时保留失败状态。
 
+### DCP2 稠密 MLA 的长后缀与 MTP3
+
+在独占的单机 Python 服务上验证 BF16 计算、TRITON_MLA、TP 与 EP 同规模、
+DCP2 和 MTP3。TP 可选 2、4、8，探针默认 8。DP、PP、PCP 均为 1，不接外部 KV。
+保留默认前缀缓存、分块预填充、访问日志和图策略。以下以八卡 R1 W4A8 为例。
+此处 V2 权重须搭配 V2_6 的分词器。将 `VLLM_SRC` 改成配套的 vLLM 0.36 源码目录，
+从中读取官方工具模板。在 Adapter 根目录执行，使用新的日志文件，整个探测期间
+不要发送其他推理请求。
+
+```bash
+VLLM_SRC=/path/to/vllm
+vllm serve /model/DeepSeek-R1-0528-W4A8-V2 \
+  --tokenizer /model/DeepSeek-R1-0528-W4A8-V2_6 \
+  -tp 8 --decode-context-parallel-size 2 --enable-expert-parallel \
+  --max-model-len 16384 --max-num-seqs 64 \
+  --attention-backend TRITON_MLA --moe-backend aiter \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+  --reasoning-parser deepseek_r1 --enable-auto-tool-choice --tool-call-parser deepseek_v3 \
+  --chat-template "$VLLM_SRC/examples/tool_chat_template_deepseekr1.jinja" \
+  --model-loader-extra-config '{"enable_multithread_load":true}' \
+  --host 127.0.0.1 --cudagraph-metrics > dcp-server.log 2>&1
+```
+
+服务就绪后，在同一目录另开终端执行。使用自定义端口时给探针加相同的
+`--port`。设置服务别名时，`--model` 填第一个别名。
+
+```bash
+python -m tools.vllm_prefix_probe --model /model/DeepSeek-R1-0528-W4A8-V2 \
+  --dcp-long-suffix dcp-server.log --tp 8 --expected-moe-backend aiter \
+  > dcp-long-suffix.json
+```
+
+`--expected-moe-backend` 同时检查启动参数和引擎配置，不能证明每层算子都命中。
+无需指定 MoE 后端时省略此项。探针从实际缓存块长计算 DCP2 匹配单元。每个后缀
+依次测短提示、同盐追加、换盐冷请求和原盐重放，共 8 次。逐次核对设备命中、
+新计算的 token 数、零外部命中和零抢占。同一完整输入的三次输出须逐 token 一致。
+
+例如块长 64 时，预期两轮命中分别为 `[0,512,0,640]` 和 `[0,512,0,768]`。
+两条同盐追加各自的 `rounds[].requests[1].graph_window` 必须同时有一次
+PIECEWISE 长预填充和宽度 4 的 FULL 解码。按引擎预填充档位核对补齐长度，
+例如 209→216 和 343→352。核对三位置的 MTP 验证数、接受数和总接受量。
+保留原始服务日志，不能把其他请求的短预填充或图捕获记录计入窗口。
+这项检查通过 `/v1/completions` 验证缓存命中后的计算和解码。
+思考、工具调用、整模 G5 与 HumanEval 仍需分别执行。
+
 ### 双卡默认图模式与 eager 的逐 token 对照
 
 在 `HCU MR CI (K8s)` 的 `Run workflow` 中，选择已包含两条 G5 入口及配套工作流的分支。
@@ -983,8 +1028,9 @@ PID、DP 及各并行维度，排除中途重启、伪报 rank 和其他进程�
 ### TP4 BF16 归约诊断
 
 遇到 eager 和默认图输出不一致，先从日志确认实际通信后端和输入补齐长度。
-下例适用于确认走 PyNCCL 的四卡服务。停止该服务并确认四卡空闲后，
-在相同运行环境的 Adapter 源码根目录执行。两次分别使用默认归约和官方固定顺序归约。
+停止本次测试服务并确认四卡空闲后，在相同运行环境的 Adapter 源码根目录执行。
+前两条关闭自定义归约，分别隔离 PyNCCL 和官方固定顺序归约。第三条单独验证
+Adapter 的 AITER AllReduce。按模型调整隐藏维度。
 
 ```bash
 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
@@ -992,15 +1038,21 @@ python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
 
 VLLM_BATCH_INVARIANT=1 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
   -m tools.vllm_tp_reduction --hidden-size 2560 --rounds 8
+
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+  -m tools.vllm_tp_reduction --backend aiter --hidden-size 2560 --rounds 8
 ```
 
-该诊断使用合成 BF16 输入，关闭自定义 all-reduce 来隔离 PyNCCL。按模型调整隐藏维度。
+仅 AITER 专项指定 `HCU_AITER_AR=1`，不能同时开启 `VLLM_BATCH_INVARIANT=1`。
 检查 `TP_REDUCTION` 行中的后端、四个 rank 的调用数、重放次数及比较元素数。
-两组均要求数值在误差界内、各 rank 输出一致、同尺寸重放一致、替换尾行不影响前五行。
+AITER 组要求 `backend=AITER_CUSTOM`，每个 rank 的 `pynccl_calls` 均为 0。
+总控或算子关闭、通信器不可用、未实际调用或回退均不能计为通过。
+三组均使用合成 BF16 输入，要求数值在误差界内、各 rank 输出一致、
+同尺寸重放一致、替换尾行不影响前五行。
 `shape_invariant` 单独报告 5 行和补齐到 8 行时前五行是否逐位相同。
-在常规归约中该项允许舍入差异，固定顺序归约要求逐位一致。
+PyNCCL 组允许跨尺寸舍入差异，固定顺序和 AITER 两组要求逐位一致。
 vLLM 0.36 禁止在带 GDN_ATTN 的投机解码或 ReplaySSM 服务上开启批次不变。
-请保留原始 G5 结论，独立报告算子对照和整模结果。
+算子形状不变不能替代整模 G5。保留默认组的逐 token 结论，切换后端时另跑整模对照。
 
 ### 本机复测
 

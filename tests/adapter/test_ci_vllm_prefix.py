@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import io
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import vllm_model_suite as suite
 from tools import vllm_prefix_probe as probe
@@ -243,3 +244,134 @@ class PrefixProbeTests(unittest.TestCase):
             self.assertEqual(other["prefix_cache"]["verdict"], "PASS")
             self.assertEqual(suite._paired_gates(arm(), other)["prefix-cache"], "FAIL")
         self.assertEqual(suite._paired_gates(arm(), arm(hits=(0, 32, 0)))["prefix-cache"], "PASS")
+
+
+class LongSuffixTests(unittest.TestCase):
+    @staticmethod
+    def startup(**overrides):
+        opts = dict(model="test", served_model_name=["r1"], tensor_parallel_size=2, enable_expert_parallel=True,
+                    decode_context_parallel_size=2, cudagraph_metrics=True, moe_backend="aiter",
+                    speculative_config=dict(method="mtp", num_speculative_tokens=3))
+        opts.update(overrides)
+        return (f"[startup.py:96] non-default args: {opts!r}\n"
+                "(MainProcess pid=11) INFO 12-27 12:00:00 [frontend_selection.py:266] "
+                "Frontend selection: frontend=python mode=forced\n"
+                "(EngineCore pid=12) INFO 12-27 12:00:01 [core.py:163] Initializing a V1 LLM engine "
+                "(v0.36.0+dtk) with config: model='test', speculative_config=SpeculativeConfig(method='mtp', "
+                "model='test', num_spec_tokens=3), dtype=torch.bfloat16, max_seq_len=16384, tensor_parallel_size=2, "
+                "pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=2, "
+                "dcp_comm_backend=ag_rs, "
+                "enforce_eager=False, served_model_name=r1, enable_prefix_caching=True, enable_chunked_prefill=True, "
+                "compilation_config={'prefill_cudagraph_capture_token_sizes': [8, 216, 224, 352]}, "
+                "kernel_config=KernelConfig(moe_backend='aiter')\n"
+                "(Worker pid=13) INFO 12-27 12:00:01 [parallel_state.py:2511] rank 0 in world size 2 is assigned "
+                "as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n"
+                "(Worker_TP0_DCP0_EP0 pid=13) INFO attention | 61 | TRITON_MLA | "
+                "model.layers.[0-60].self_attn.mla_attn\n"
+                "(Worker_TP1_DCP1_EP1 pid=14) INFO model loaded\n"
+                "Graph capturing finished in 2 secs\nINFO:     Started server process [11]\n")
+
+    def replay(self, fault="", *, tp=2, backend=None, full=2, steps=2, accepted=None, startup=None):
+        log = Mock()
+        raw = self.startup(**(startup or {})).replace("DCP1_EP1", "DCP0_EP1" if fault == "worker" else "DCP1_EP1")
+        log.read_bytes.side_effect = lambda: raw.encode()
+        n = hits = queries = snapshots = 0
+        salts = []
+
+        def request(url, data=None):
+            nonlocal snapshots
+            if url.endswith("/tokenize"):
+                return json.dumps({"tokens": list(data["prompt"].encode())})
+            self.assertTrue(url.endswith("/metrics"))
+            snapshots += 1
+            # A foreign final scrape can preserve all prefix and request totals.
+            drafts = steps * n + int(fault == "final" and snapshots == 10)
+            positions = [drafts] * 3 if accepted is None else [count * n for count in accepted]
+            counters = dict(prefix_cache_hits_total=hits, prefix_cache_queries_total=queries,
+                            request_generation_tokens_count=n, request_generation_tokens_sum=8 * n,
+                            request_prefill_kv_computed_tokens_count=n,
+                            request_prefill_kv_computed_tokens_sum=queries - hits + (fault == "computed" and n > 1),
+                            external_prefix_cache_hits_total=0, num_preemptions_total=0,
+                            num_requests_running=0, num_requests_waiting=0,
+                            spec_decode_num_drafts_total=drafts, spec_decode_num_draft_tokens_total=3 * drafts,
+                            spec_decode_num_accepted_tokens_total=sum(positions),
+                            spec_decode_num_verified_tokens_total=3 * drafts)
+            tags = 'engine="0",model_name="r1"'
+            lines = ['vllm:cache_config_info{block_size="64",engine="0",enable_prefix_caching="True"} 1',
+                     f'vllm:prompt_tokens_cached_by_source_total{{{tags},source="device"}} {hits}']
+            lines += [f"vllm:{key}{{{tags}}} {value}" for key, value in counters.items()]
+            lines += [f'vllm:spec_decode_num_{kind}_tokens_per_pos_total{{{tags},position="{pos}"}} {value}'
+                      for kind, counts in (("accepted", positions), ("verified", [drafts] * 3))
+                      for pos, value in enumerate(counts)]
+            return "\n".join(lines)
+
+        def generate(req, timeout):
+            nonlocal n, hits, queries, raw
+            body = json.loads(req.data)
+            self.assertIs(body["add_special_tokens"], False)
+            salts.append(body["cache_salt"])
+            prompt = body["prompt"]
+            hits += [0, 512, 0, 640, 0, 512, 0, 768][n]
+            queries += len(prompt)
+            raw += 'INFO:     127.0.0.1:50101 - "POST /v1/completions HTTP/1.1" 200 OK\n'
+            if n in (1, 5):
+                rows = ["- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
+                        "| 209 | 216 | 7 | PIECEWISE | 1 |" if n == 1 else "| 343 | 352 | 9 | PIECEWISE | 1 |",
+                        f"| 4 | 4 | 0 | FULL | {full} |"]
+                if n == 1 and fault == "none":
+                    rows[2:] = ["| 209 | 209 | 0 | NONE | 1 |", "| 1 | 1 | 0 | PIECEWISE | 1 |", rows[-1]]
+                if n == 1 and fault == "padding":
+                    rows[2] = "| 209 | 224 | 15 | PIECEWISE | 1 |"
+                if n == 5 and fault == "decode":
+                    rows[-1] = "| 1 | 1 | 0 | FULL | 2 |"
+                pid = 15 if fault == "pid" else 11
+                raw += "".join(f"(APIServer pid={pid}) INFO 12-27 12:00:10 [cuda_graph.py:122] {r}\n" for r in rows)
+            n += 1
+            reply = dict(model="r1", usage=dict(prompt_tokens=len(prompt)),
+                         choices=[dict(token_ids=[1] * 8, prompt_token_ids=prompt, finish_reason="length")])
+            return io.BytesIO(json.dumps(reply).encode())
+
+        with patch.object(probe, "request", request), patch.object(probe.urllib.request, "urlopen", generate), \
+                patch.object(suite.time, "sleep"):
+            result = probe.run("r1", 8000, dcp_long_suffix=log, tp=tp, expected_moe_backend=backend)
+        self.assertEqual(len(set(salts)), 4)
+        self.assertNotIn(salts[0], json.dumps(result))
+        return result, raw.encode()
+
+    def test_long_suffix_binds_both_warm_graph_windows(self):
+        result, raw = self.replay(backend="aiter")
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["traffic"]["requests"], 8)
+        for row, replay in zip(result["rounds"], (640, 768), strict=True):
+            self.assertEqual(row["prefix"]["hits"], [0, 512, 0, replay])
+            window = row["requests"][1]["graph_window"]
+            self.assertEqual(suite.recheck_probe_window(raw, window), window)
+        for fault in ("none", "padding", "decode", "computed"):
+            with self.subTest(fault=fault):
+                self.assertEqual(self.replay(fault)[0]["verdict"], "FAIL")
+
+    def test_long_suffix_decode_budget(self):
+        # The prefill yields one token. The last verification can be trimmed,
+        # and a pending async dispatch need not yield a completed draft.
+        for opts in (dict(full=3), dict(full=4, startup={"async_scheduling_depth": 3}),
+                     dict(full=4, steps=3, accepted=[3, 1, 1]), dict(full=4, steps=3, accepted=[3, 2, 0]),
+                     dict(full=7, steps=7, accepted=[1, 1, 1]),
+                     dict(full=2, steps=2, accepted=[2, 2, 1], startup={"async_scheduling": False})):
+            with self.subTest(opts=opts):
+                self.assertEqual(self.replay(**opts)[0]["verdict"], "PASS")
+        for opts in (dict(full=900), dict(full=99, steps=99), dict(full=1, steps=1),
+                     dict(full=4), dict(full=3, startup={"async_scheduling": False}),
+                     dict(full=8, steps=7, accepted=[1, 0, 0]),
+                     dict(full=3, steps=3), dict(full=6, steps=6, accepted=[3, 0, 0])):
+            with self.subTest(opts=opts):
+                self.assertEqual(self.replay(**opts)[0]["verdict"], "FAIL")
+
+    def test_long_suffix_rejects_unrelated_evidence_and_mixed_modes(self):
+        for opts in (dict(fault="pid"), dict(fault="worker"), dict(fault="final"), dict(tp=8), dict(backend="triton"),
+                     dict(startup={"async_scheduling_depth": 1})):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                self.replay(**opts)
+        for opts in (dict(tp=2), dict(expected_moe_backend="aiter"), dict(dcp_long_suffix=Mock(), rank=1),
+                     dict(dcp_long_suffix=Mock(), sweep_match_unit=64)):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                probe.run("r1", 8000, **opts)

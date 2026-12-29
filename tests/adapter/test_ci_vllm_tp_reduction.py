@@ -3,6 +3,7 @@
 import contextlib
 import io
 import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,57 @@ def evidence(fixed=False):
 
 
 class TpReductionTests(unittest.TestCase):
+    def test_aiter_requires_selected_available_adapter_and_core_admission(self):
+        state = SimpleNamespace(installed=True, available=True, selected=True)
+        probe._require_aiter(state, False)
+        for field in ("installed", "available", "selected"):
+            for value in (False, None):
+                with self.subTest(field=field, value=value), patch.object(state, field, value):
+                    with self.assertRaisesRegex(RuntimeError, "AITER"):
+                        probe._require_aiter(state, False)
+        with self.assertRaisesRegex(RuntimeError, "Core"):
+            probe._require_aiter(state, True)
+
+    def test_aiter_traces_real_dispatch_and_blocks_fallback(self):
+        # Exercise the observer without importing any device libraries.
+        owner = SimpleNamespace(custom_all_reduce=lambda x: x)
+        pynccl = SimpleNamespace(all_reduce=lambda x: x)
+        comm = SimpleNamespace(aiter_ar_comm=owner, pynccl_comm=pynccl)
+        tp = SimpleNamespace(device_communicator=comm)
+        tp.all_reduce = lambda x: owner.custom_all_reduce(x)
+        with probe._trace(tp, owner, "custom_all_reduce", aiter=True) as (reduce, evidence):
+            self.assertEqual(reduce(3), 3)
+            self.assertEqual(evidence, {"calls": 1, "pynccl_calls": 0})
+            tp.all_reduce = lambda x: x
+            with self.assertRaisesRegex(RuntimeError, "dispatch"):
+                reduce(3)
+            tp.all_reduce = lambda x: pynccl.all_reduce(owner.custom_all_reduce(x))
+            with self.assertRaisesRegex(RuntimeError, "PyNCCL"):
+                reduce(3)
+            self.assertEqual(evidence["pynccl_calls"], 1)
+        self.assertEqual(pynccl.all_reduce(3), 3)
+
+    def test_aiter_requires_all_ranks_and_shape_invariance(self):
+        ranks = evidence()
+        for rank in ranks:
+            rank.update(backend="AITER_CUSTOM", pynccl_calls=0)
+        result = probe.summarize(ranks, 8, False, 2560, aiter=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["backend"], "AITER_CUSTOM")
+        with self.assertRaisesRegex(ValueError, "VLLM_BATCH_INVARIANT"):
+            probe.summarize(ranks, 8, True, 2560, aiter=True)
+        for change in (dict(backend="PYNCCL"), dict(calls=0), dict(pynccl_calls=1),
+                       dict(pynccl_calls=None), dict(replays={"5": 9, "8": 17})):
+            with self.subTest(change=change), patch.dict(ranks[-1], change):
+                with self.assertRaises(ValueError):
+                    probe.summarize(ranks, 8, False, 2560, aiter=True)
+        ranks[0]["checks"]["eager_5_vs_8"].update(unequal=1, max_abs=0.0625)
+        result = probe.summarize(ranks, 8, False, 2560, aiter=True)
+        self.assertTrue(result["numerics_ok"])
+        self.assertFalse(result["shape_invariant"])
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["ranks"][0]["checks"]["eager_5_vs_8"]["max_abs"], 0.0625)
+
     def test_signed_sum_error_budget(self):
         # 1 + 2^-8 rounds to 1 in BF16. Adding -1 first can preserve 2^-8.
         epsilon = 2 ** -8

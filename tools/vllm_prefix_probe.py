@@ -4,10 +4,13 @@ import argparse
 import hashlib
 import json
 import math
+from pathlib import Path
+import re
 import secrets
 import time
 import urllib.request
 
+from tools import vllm_mooncake_probe as metrics
 from tools.vllm_mooncake_probe import _labels, request
 
 
@@ -185,11 +188,219 @@ def sweep_suffixes(fetch, generate, tokens, tail, unit):
                 verdict="PASS" if all(r["verdict"] == "PASS" for r in rows) else "FAIL")
 
 
-def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, sweep_suffix_unit=None):
+def _dcp_launch(log, model, port, tp, backend):
+    """Require a single homogeneous dense MLA engine before sending any requests."""
+    from tools import vllm_model_suite as suite, vllm_parallel_profile as profile
+    from tools.vllm_runtime_versions import check_versions
+
+    text = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    groups = profile.check_tp_ep_layout(text, text, model, "dcp", 2, tp, 3)
+    options = profile._startup(text)
+    config = next(line for line in text.splitlines() if "Initializing a V1 LLM engine" in line)
+    version = re.search(r"Initializing a V1 LLM engine \(v([^)]+)\)", config)[1]
+    check_versions({"vllm": version}, require_plugin=False)
+    limit = re.search(r"\bmax_seq_len=(\d+),", config)
+    if (options.get("port", 8000) != port or not limit
+            or ", enable_prefix_caching=True, enable_chunked_prefill=True," not in config):
+        raise ValueError("expected prefix caching and chunked prefill on the probed port")
+    requested = options.get("moe_backend", "auto")
+    resolved = re.findall(r"\bmoe_backend='(\w+)'", config.partition(", kernel_config=")[2])
+    if backend is not None and (requested != backend or resolved != [backend]):
+        raise ValueError("MoE backend mismatch in CLI or engine configuration")
+    # PP=1. Core 0.36 defaults to two in-flight batches with async scheduling.
+    depth = options.get("async_scheduling_depth", 2)
+    if type(depth) is not int or depth < 2:
+        raise ValueError("invalid async scheduling depth")
+    suite.runtime_evidence(dict(attention_backend="TRITON_MLA", expected_dtype="bfloat16", rust=False), text, {})
+    # A DeepSeek draft names mtp_block.self_attn. Require a target row too.
+    if not re.search(r"\battention\s*\|\s*[1-9]\d*\s*\|\s*TRITON_MLA\b[^\n]*\|[^\n]*"
+                     r"model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\b", text):
+        raise ValueError("missing dense target TRITON_MLA layer")
+    return dict(vllm=version, tp=tp, ep=tp, dcp=2, workers=len(groups["worker_pids"]),
+                dcp_comm_backend=groups["dcp_comm_backend"], max_seq_len=int(limit[1]),
+                max_in_flight=1 if options.get("async_scheduling") is False else depth,
+                frontend="python", dtype="bfloat16", attention="TRITON_MLA",
+                requested_moe_backend=requested, configured_moe_backend=resolved[0] if len(resolved) == 1 else None,
+                prefill_sizes=suite._engine_prefill_sizes([config]))
+
+
+def _dcp_log(start, end, model, tp, count, window=None):
+    from tools import vllm_evalscope as access, vllm_parallel_profile as profile
+
+    if not end.startswith(start):
+        raise ValueError("prefix probe log was replaced")
+    before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", b.decode(errors="replace"))
+                     for b in (start, end[len(start):]))
+    profile.check_tp_ep_layout(before, before + delta, model, "dcp", 2, tp, 3)
+    profile.resolve_graph_mode(before, before + delta, "dcp", 2)
+    posts = [access._UVICORN_ACCESS.fullmatch(line.strip()) for line in delta.splitlines()
+             if "POST" in line and re.search(access._GENERATION, line)]
+    if (len(posts) != count or any(not m or m.groups()[1:] != ("/v1/completions", "200") for m in posts)
+            or len({m[1] for m in posts}) != 1):
+        raise ValueError("expected an isolated window of successful completions")
+    receipt = dict(access_source="uvicorn", access_pid=posts[0][1])
+    if window is None:
+        access._check_access("python", before, delta, receipt)
+    else:
+        access._check_frontend("python", before, delta, receipt, window)
+
+
+def _dcp_snapshot(text, model):
+    hits, queries = counters(text, model, 0)
+    stats = metrics.metrics(text, request_window=True, position_width=3)
+    metrics.check_engines(stats, stats, expected_engines=1, expected_model=model, require_idle=True)
+    expected = {"vllm:request_prefill_kv_computed_tokens_count": "completed",
+                "vllm:request_prefill_kv_computed_tokens_sum": "computed",
+                "vllm:prompt_tokens_cached_by_source_total": "device",
+                "vllm:external_prefix_cache_hits_total": "external", "vllm:num_preemptions_total": "preemptions"}
+    numbers = dict(hits=hits, queries=queries)
+    block = None
+    for line in text.splitlines():
+        key, _, rest = line.partition("{")
+        if key not in expected and key != "vllm:cache_config_info":
+            continue
+        raw, _, number = rest.rpartition("}")
+        tags, value = _labels(raw), float(number)
+        if tags.get("engine") != "0":
+            raise ValueError("unexpected metric engine")
+        if key == "vllm:cache_config_info":
+            if block is not None or value != 1 or tags.get("enable_prefix_caching") != "True":
+                raise ValueError("missing or ambiguous active cache")
+            block = int(tags.get("block_size", "0"))
+            for field in ("effective_attention_block_size", "cache_hit_alignment_tokens"):
+                if tags.get(field) not in (None, "None", str(2 * block)):
+                    raise ValueError("unexpected DCP cache alignment")
+            continue
+        name = expected[key]
+        if name == "device" and tags.get("source") != "device":
+            continue
+        if tags.get("model_name") != model or name in numbers or not value.is_integer() or value < 0:
+            raise ValueError("wrong model or invalid metric " + name)
+        numbers[name] = int(value)
+    if not block or block < 5 or not set(expected.values()) <= numbers.keys():
+        raise ValueError("missing block size or per-engine prefill metrics")
+    return block, numbers, stats
+
+
+def _dcp_long_suffix(base, model, port, log, tp, backend, generate):
+    """Test two different long appends. Core infers the MLA path from a cached context and a prefill."""
+    from tools import vllm_model_suite as suite
+
+    baseline = previous = log.read_bytes()
+    startup = baseline.decode(errors="replace")
+    launch = _dcp_launch(startup, model, port, tp, backend)
+    initial = request(base + "/metrics")
+    first = suite._mtp_snapshot(initial, model, 3)
+    block, last, start = _dcp_snapshot(initial, model)
+    stats = start
+    unit = 2 * block  # DCP2 shards each full-attention block across two ranks.
+    warm = 4 * unit
+    size = warm + min(unit // 2, unit - 9)
+    if size + 2 * unit + 23 + 8 + 3 > launch["max_seq_len"]:
+        raise ValueError("insufficient model length for both suffixes and MTP3")
+
+    def encode(text, count, special=False):
+        data = dict(model=model, prompt=text, add_special_tokens=special)
+        tokens = json.loads(request(base + "/tokenize", data)).get("tokens")
+        if not _token_ids(tokens) or len(tokens) < count:
+            raise ValueError("short or invalid tokenizer reply")
+        return tokens[:count]
+
+    primer = encode("".join(f"Entry {i} has been checked.\n" for i in range(size)), size, True)
+    tails = [encode("".join(f"{tag} {i} checked.\n" for i in range(n)), n)
+             for tag, n in (("Alpha", unit + 17), ("Beta", 2 * unit + 23))]
+    if tails[0][0] == tails[1][0]:
+        raise ValueError("suffixes must differ at the first appended token")
+
+    def send(salt, tokens):
+        nonlocal last, stats, previous
+        index = len(row["requests"])
+        if index == 1:
+            before = suite._probe_snapshot(log, worker_dispatch=False)
+            if not before.startswith(previous):
+                raise ValueError("prefix probe log changed between requests")
+        reply = generate(salt, tokens)
+        if index == 1:
+            previous = suite._probe_snapshot(log, worker_dispatch=False)
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                new_block, now, current = _dcp_snapshot(request(base + "/metrics"), model)
+                if now["completed"] > last["completed"] and now["queries"] > last["queries"]:
+                    break
+            except metrics.EngineBusyError:
+                pass
+            if time.monotonic() >= deadline:
+                raise ValueError("missing completion or idle metrics")
+            time.sleep(0.2)
+        metrics.check_engines(stats, current, expected_engines=1, expected_model=model, require_idle=True)
+        traffic = metrics.request_window(stats, current, side="decode", requests=1, output_lengths=[8])
+        hit = expected[index]
+        delta = {key: now[key] - last[key] for key in last}
+        ok = block == new_block and delta == dict(completed=1, queries=len(tokens), hits=hit, device=hit,
+                                                 computed=len(tokens) - hit, external=0, preemptions=0)
+        item = dict(delta=delta, expected_hits=hit)
+        if index == 1:
+            window = item["graph_window"] = suite.probe_graph_window(before, previous)
+            _dcp_log(before, previous, model, tp, 1, window)
+            drafts = int(metrics.speculative_deltas(stats, current, 3)[metrics.DRAFTS])
+            item["mtp"] = dict(drafts=drafts, **metrics.draft_position_deltas(
+                stats, current, 3, require_all_accepted=False))
+            # Prefill samples the first token. Each completed MTP step produces
+            # one token plus accepts. Core counts accepts before truncating the
+            # final step, which cannot discard more than its accepted prefix.
+            budget = traffic["output_tokens"] - 1
+            accepted = item["mtp"]["accepted_by_position"]
+            ok &= budget <= drafts + sum(accepted) <= budget + sum(n > 0 for n in accepted)
+            # Async can dispatch ahead of the last settled draft. Core reserves
+            # at least one output token per outstanding step, even on rejection.
+            max_full = min(budget, drafts + launch["max_in_flight"] - 1)
+            # probe_graph_window verifies the nearest prefill bucket in the
+            # required engine grid. Neither a short prefill nor NONE can count.
+            rows = window["batches"]
+            ok &= (window["verdict"] == "PASS" and len(rows) == 2
+                   and any(b["mode"] == "PIECEWISE" and b["tokens"] == len(tokens) - hit and b["count"] == 1
+                           for b in rows)
+                   and any(b["mode"] == "FULL" and b["tokens"] == b["padded"] == 4
+                           and 0 < drafts <= b["count"] <= max_full for b in rows))
+        item["verdict"] = "PASS" if ok else "FAIL"
+        row["requests"].append(item)
+        last, stats = now, current
+        return reply
+
+    rounds = []
+    for tail in tails:
+        full = primer + tail
+        expected = [0, warm, 0, (len(full) - 1) // unit * unit]
+        row = dict(suffix_tokens=len(tail), requests=[])
+        result, _ = _measure(lambda: (last["hits"], last["queries"]), lambda salt: send(salt, primer),
+                             lambda salt: send(salt, full), expected_prompts=(primer, full, full, full))
+        ok = result["verdict"] == "PASS" and all(r["verdict"] == "PASS" for r in row["requests"])
+        rounds.append(dict(row, prefix=result, verdict="PASS" if ok else "FAIL"))
+
+    final = request(base + "/metrics")
+    end = log.read_bytes()
+    final_block, final_numbers, final_stats = _dcp_snapshot(final, model)
+    metrics.check_engines(stats, final_stats, expected_engines=1, expected_model=model, require_idle=True)
+    if (not end.startswith(previous) or final_block != block or final_numbers != last
+            or stats.engines != final_stats.engines):
+        raise ValueError("prefix probe changed after the last completion")
+    _dcp_log(baseline, end, model, tp, 8)
+    traffic = metrics.request_window(start, stats, side="decode", requests=8, output_lengths=[8] * 8)
+    mtp = suite.mtp_evidence({"mtp": 3}, startup, first, suite._mtp_snapshot(final, model, 3))
+    return dict(launch=launch, block_size=block, match_unit=unit, rounds=rounds, traffic=traffic, mtp=mtp,
+                verdict="PASS" if all(row["verdict"] == "PASS" for row in rounds) else "FAIL")
+
+
+def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, sweep_suffix_unit=None,
+        dcp_long_suffix=None, tp=None, expected_moe_backend=None):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
-    if sum((extend_prompt, sweep_match_unit is not None, sweep_suffix_unit is not None)) > 1:
+    if sum((extend_prompt, sweep_match_unit is not None, sweep_suffix_unit is not None,
+            dcp_long_suffix is not None)) > 1:
         raise ValueError("use separate runs for extension, boundary and suffix checks")
+    if dcp_long_suffix is None and (tp is not None or expected_moe_backend is not None):
+        raise ValueError("TP and MoE options require --dcp-long-suffix")
     base = f"http://127.0.0.1:{port}"
     prompt = ("Here is an archive of numbered entries.\n"
               + "".join(f"Entry {i} has been checked.\n" for i in range(420))
@@ -208,6 +419,12 @@ def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, swee
         if not isinstance(answer, dict) or answer.get("model") != model:
             raise ValueError("unexpected prefix probe model")
         return answer
+
+    if dcp_long_suffix is not None:
+        if rank != 0 or tp not in (None, 2, 4, 8):
+            raise ValueError("DCP2 requires rank 0 and TP2, TP4 or TP8")
+        return _dcp_long_suffix(base, model, port, dcp_long_suffix, 8 if tp is None else tp,
+                                expected_moe_backend, generate)
 
     extended = prompt + " 8, 9, 10, 11, 12, 13, 14, 15,"
 
@@ -243,8 +460,13 @@ if __name__ == "__main__":
                        help="verify two adjacent cache boundaries with the same tokenized continuation")
     modes.add_argument("--sweep-suffix-unit", type=int,
                        help="check all replay suffix lengths from one token to the server match unit")
+    modes.add_argument("--dcp-long-suffix", type=Path, metavar="SERVER_LOG",
+                       help="check two long warm prefills on an isolated Python TP+EP+DCP2+MTP3 server")
+    parser.add_argument("--tp", type=int, choices=(2, 4, 8), help="expected DCP test TP and EP size (default 8)")
+    parser.add_argument("--expected-moe-backend", help="check DCP test CLI and engine MoE backend configuration")
     args = parser.parse_args()
     report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt,
-                 sweep_match_unit=args.sweep_match_unit, sweep_suffix_unit=args.sweep_suffix_unit)
+                 sweep_match_unit=args.sweep_match_unit, sweep_suffix_unit=args.sweep_suffix_unit,
+                 dcp_long_suffix=args.dcp_long_suffix, tp=args.tp, expected_moe_backend=args.expected_moe_backend)
     print(json.dumps(report))
     raise SystemExit(0 if report["verdict"] == "PASS" else 1)

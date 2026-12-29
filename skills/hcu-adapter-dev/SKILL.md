@@ -1014,6 +1014,16 @@ L2 保留原有四道门，另记实际执行后端、题集、并行配置和�
 稠密 MLA 还要测试长前缀分块。显式指定与自动选择原生 TRITON_MLA 时，
 若 KV B 投影使用 CT W8A8，输入应保留浮点类型直到投影自行量化。
 用总开关开启和关闭两种状态检查，不能替换第三方后端或改动原本的浮点投影。
+对独占的单机 Python 服务，验证 BF16 计算、TRITON_MLA、TP2/4/8 同规模 EP、
+DCP2 和 MTP3 的长后缀。保留访问日志、默认图策略和 `--cudagraph-metrics`，
+DP、PP、PCP 均为 1，开启前缀缓存和分块预填充。R1 W4A8 V2 的实测命令见
+[CI 门禁](../../docs/frameworks/vllm-ci-gates.md#dcp2-稠密-mla-的长后缀与-mtp3)，
+这份权重须显式指定 V2_6 分词器和官方 R1 工具模板。八卡 AITER 组执行
+`python -m tools.vllm_prefix_probe --model /model/DeepSeek-R1-0528-W4A8-V2 --dcp-long-suffix dcp-server.log --tp 8 --expected-moe-backend aiter`。
+其他组按服务首个别名或模型路径及实际 TP 调整，仅显式约束 MoE 配置时传后端。
+两种后缀各测四次，核对设备命中、实际计算量、同输入输出 ID 和三位置草稿计数。
+每条同盐追加须在独立日志窗口内同时看到按引擎档位补齐的 PIECEWISE 长预填充和
+宽度 4 的 FULL 解码。另存原始服务日志和探针 JSON。短请求或整段服务图统计不能替代。
 Core 的注意力类缓存可能跨引擎配置复用。缓存键未包含的异步调度、图模式、MTP 和总开关由每个 builder 核对。用两个已分配的 HCU 运行 `HCU_GPU_IDS=0,1 OUTPUT_DIR=results/comm bash ci/vllm_extended.sh vllm-comm`。总开关打开时，两端须各提交 8 个 TRITON_MLA 校验值，覆盖拒绝 0 至 3 个草稿、混合长度、跨页和空分片。改变未来 KV 后，较早行必须保持不变。数值回归和整模 HumanEval 分开验收。
 扩容时不能设置固定 KV 字节数。NUMA 绑定核对实际进程。preload 开启后禁止磁盘回退，重启消费端复核张量映射。单卡和双卡的 L1.5 清单分开执行，分配的设备数须与清单一致。
 
@@ -1043,7 +1053,17 @@ rank，核对最后一个 PP 阶段的进程名、PID、DP 和 rank。禁止仅�
 若 TP4 的预填充补齐改变结果，用 `tools.vllm_tp_reduction` 隔离 BF16 归约，
 分别记录同尺寸重放、尾部变化和不同尺寸下的差异。批次不变只作独立诊断。
 vLLM 0.36 的 GDN_ATTN 与 MTP 或 ReplaySSM 组合禁止开启 `VLLM_BATCH_INVARIANT=1`。
-保留整模默认 G5 的原始结论，不能用专项对照覆盖。参考 `docs/frameworks/vllm-ci-gates.md`。
+TP4 的 AITER AllReduce 专项单独执行，按模型调整隐藏维度。
+
+```bash
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=4 \
+  -m tools.vllm_tp_reduction --backend aiter --hidden-size 2560 --rounds 8
+```
+
+`--backend aiter` 要指定 `HCU_AITER_AR=1`，禁止叠加批次不变。沿用总控和算子开关，
+核对四个 rank 确实调用 `AITER_CUSTOM` 且 `pynccl_calls` 为零。PyNCCL 跨尺寸差异
+单列，固定顺序归约和 AITER 组要求 `shape_invariant=true`。算子形状不变不能替代
+整模 G5，保留默认组结论并单独报告后端对照。参考 `docs/frameworks/vllm-ci-gates.md`。
 
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 

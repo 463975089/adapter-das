@@ -3,6 +3,9 @@
 
 python -m torch.distributed.run --standalone --nproc-per-node=4 \
     -m tools.vllm_tp_reduction --hidden-size 2560 --rounds 8
+
+To check AITER, select HCU_AITER_AR=1 before torchrun and add --backend aiter.
+The probe does not override the Adapter policy or Core's platform checks.
 """
 
 import argparse
@@ -10,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -20,13 +24,29 @@ def within_roundoff(actual, reference, magnitude):
     return abs(actual - reference) <= magnitude * (3 / 253)
 
 
-def summarize(ranks, rounds, fixed, hidden_size):
+def _backend(fixed, aiter):
+    if aiter:
+        if fixed:
+            raise ValueError("AITER does not support VLLM_BATCH_INVARIANT")
+        return "AITER_CUSTOM"
+    return "all_reduce_batch_invariant" if fixed else "PYNCCL"
+
+
+def _require_aiter(state, disabled):
+    if not (state.installed and state.available is True and state.selected):
+        raise RuntimeError("Select AITER AR with HCU_AITER_AR=1 and a compatible Adapter/provider")
+    if disabled:
+        raise RuntimeError("Core disabled custom all-reduce on this platform")
+
+
+def summarize(ranks, rounds, fixed, hidden_size, *, aiter=False):
     if len(ranks) != 4 or sorted(r["rank"] for r in ranks) != [0, 1, 2, 3]:
         raise ValueError("Expected ranks 0..3 exactly once")
-    backend = "all_reduce_batch_invariant" if fixed else "PYNCCL"
+    backend = _backend(fixed, aiter)
     # Three warmups and one capture per size, then three eager calls per round.
     cycles = rounds + 1  # One extra exact-sum control, after the random inputs.
-    if any(r["backend"] != backend or r["calls"] != 8 + 3 * cycles
+    if any(r["backend"] != backend or type(r["calls"]) is not int or r["calls"] != 8 + 3 * cycles
+           or (aiter and (type(r.get("pynccl_calls")) is not int or r["pynccl_calls"] != 0))
            or r["replays"] != {"5": cycles, "8": 2 * cycles} for r in ranks):
         raise ValueError("Incomplete TP capture, replay or backend evidence")
 
@@ -63,15 +83,56 @@ def summarize(ranks, rounds, fixed, hidden_size):
         tail_independent=equal("eager_tail_change", "graph_tail_change"),
     )
     shape_invariant = equal("eager_5_vs_8", "graph_5_vs_8")
-    passed = all(result.values()) and (not fixed or shape_invariant)
+    passed = all(result.values()) and (not (fixed or aiter) or shape_invariant)
     return dict(**result, shape_invariant=shape_invariant, passed=passed,
                 backend=backend, rounds=rounds, exact_rounds=1, ranks=ranks)
 
 
-def probe(torch, tp, width, rounds, fixed):
+@contextmanager
+def _trace(tp, owner, method, *, aiter):
+    """Observe Core's dispatch without replacing the collective or its admission test."""
+    original = getattr(owner, method)
+    evidence = {"calls": 0}
+
+    def traced(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if result is not None:
+            evidence["calls"] += 1
+        return result
+
+    def reduce(x):
+        before = evidence["calls"]
+        out = tp.all_reduce(x)
+        if evidence["calls"] != before + 1:
+            raise RuntimeError(f"TP all_reduce did not dispatch once to {method}")
+        return out
+
+    def reject_fallback(*args, **kwargs):
+        evidence["pynccl_calls"] += 1
+        raise RuntimeError("AITER probe fell back to PyNCCL")
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(owner, method, traced))
+        if aiter:
+            evidence["pynccl_calls"] = 0
+            fallback = tp.device_communicator.pynccl_comm
+            if fallback is not None:
+                stack.enter_context(patch.object(fallback, "all_reduce", reject_fallback))
+        yield reduce, evidence
+
+
+def probe(torch, tp, width, rounds, fixed, *, aiter=False):
     from vllm.distributed.parallel_state import graph_capture
 
-    if fixed:
+    backend = _backend(fixed, aiter)
+    if aiter:
+        from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
+
+        comm = tp.device_communicator
+        owner, method = comm.aiter_ar_comm, "custom_all_reduce"
+        if not comm.use_aiter_allreduce or not isinstance(owner, AiterCustomAllreduce) or owner.disabled:
+            raise RuntimeError("An enabled vLLM AITER communicator is required for TP4")
+    elif fixed:
         from vllm.model_executor.determinism import batch_invariant
 
         owner, method = batch_invariant, "all_reduce_batch_invariant"
@@ -79,22 +140,6 @@ def probe(torch, tp, width, rounds, fixed):
         owner, method = tp.device_communicator.pynccl_comm, "all_reduce"
         if owner is None or owner.disabled:
             raise RuntimeError("An enabled PyNCCL communicator is required")
-    original = getattr(owner, method)
-    calls = 0
-
-    def traced(*args, **kwargs):
-        nonlocal calls
-        result = original(*args, **kwargs)
-        if result is not None:
-            calls += 1
-        return result
-
-    def reduce(x):
-        before = calls
-        out = tp.all_reduce(x)
-        if calls != before + 1:
-            raise RuntimeError(f"TP all_reduce did not dispatch once to {method}")
-        return out
 
     def capture(rows):
         x = torch.zeros((rows, width), dtype=torch.bfloat16, device=tp.device)
@@ -111,7 +156,7 @@ def probe(torch, tp, width, rounds, fixed):
     checks = {}
 
     def compare(name, a, b, magnitude=None):
-        # Bit comparisons include signed zero. Only random PyNCCL sums have
+        # Bit comparisons include signed zero. Only random non-fixed sums have
         # an error budget; it never applies to rank, replay or padding checks.
         if magnitude is None:
             mismatch = a.contiguous().view(torch.int16) != b.contiguous().view(torch.int16)
@@ -125,7 +170,7 @@ def probe(torch, tp, width, rounds, fixed):
     digest = hashlib.sha256()
     replays = {"5": 0, "8": 0}
     generator = torch.Generator(device="cpu").manual_seed(2530)
-    with patch.object(owner, method, traced):
+    with _trace(tp, owner, method, aiter=aiter) as (reduce, evidence):
         graphs = {n: capture(n) for n in (5, 8)}
         for step in range(rounds + 1):
             exact = step == rounds
@@ -172,13 +217,15 @@ def probe(torch, tp, width, rounds, fixed):
                 compare(f"{mode}_tail_change", reduced[mode, "zero"], reduced[mode, "changed"])
 
     return dict(rank=tp.rank_in_group, checks=checks, output_sha256=digest.hexdigest(),
-                backend=method if fixed else "PYNCCL", calls=calls, replays=replays)
+                backend=backend, replays=replays, **evidence)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hidden-size", type=int, required=True)
     parser.add_argument("--rounds", type=int, default=8)
+    parser.add_argument("--backend", choices=("default", "aiter"), default="default",
+                        help="Default isolates PyNCCL or batch-invariant sums. AITER requires Adapter opt-in.")
     args = parser.parse_args(argv)
     if args.hidden_size <= 0 or args.rounds < 2:
         parser.error("Require positive hidden size and at least two rounds")
@@ -199,21 +246,28 @@ def main(argv=None):
     from vllm.distributed import parallel_state as ps
 
     fixed = envs.VLLM_BATCH_INVARIANT
+    aiter = args.backend == "aiter"
+    if aiter and fixed:
+        parser.error("--backend aiter cannot be combined with VLLM_BATCH_INVARIANT")
     parallel = ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp",
-                              enable_expert_parallel=True, disable_custom_all_reduce=True)
+                              enable_expert_parallel=True, disable_custom_all_reduce=not aiter)
+    if aiter:
+        from hcu_adapter.bridges import vllm_allreduce
+
+        _require_aiter(vllm_allreduce.state(), parallel.disable_custom_all_reduce)
     with set_current_vllm_config(VllmConfig(parallel_config=parallel)):
         try:
-            ps.set_custom_all_reduce(False)
+            ps.set_custom_all_reduce(not parallel.disable_custom_all_reduce)
             ps.init_distributed_environment(
                 world_size=4, rank=int(os.environ["RANK"]), local_rank=local_rank,
                 distributed_init_method="env://", backend="nccl", timeout=timedelta(minutes=5),
             )
             ps.initialize_model_parallel(tensor_model_parallel_size=4)
             tp = ps.get_tp_group()
-            local = probe(torch, tp, args.hidden_size, args.rounds, fixed)
+            local = probe(torch, tp, args.hidden_size, args.rounds, fixed, aiter=aiter)
             ranks = [None] * 4
             dist.all_gather_object(ranks, local, group=tp.cpu_group)
-            summary = summarize(ranks, args.rounds, fixed, args.hidden_size)
+            summary = summarize(ranks, args.rounds, fixed, args.hidden_size, aiter=aiter)
             if tp.rank_in_group == 0:
                 summary.update(vllm=vllm.__version__, torch=torch.__version__, hip=torch.version.hip,
                                dtype="bf16", hidden_size=args.hidden_size, seed=2530)
