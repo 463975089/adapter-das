@@ -1319,6 +1319,26 @@ cat results/vllm-preload/reuse/summary.json
   回退到磁盘、进程异常或汇总与日志不符均判失败。此项只验证权重复用与短答，
   模型精度和双图调度另按对应门槛验收。
 
+### 自动选择可扩展 KV 缓存
+
+以下两个用例由测试人员按名称选择。它们都保留 Core 的自动选择和默认图模式。
+在有两张空闲卡、支持 VMM 的环境中先运行第一条。第二条只用于能复现地址
+预留不足的运行时。此处的 2048 是 gfx936 测试容器的故障注入值，其他环境
+需先确认驱动是否支持该设置。不要将它加入服务默认配置。
+
+```bash
+python -m tools.vllm_model_suite q3-8b-vmm-auto --devices 0,1 \
+  --manifest tests/manifests/vllm_autofit_v036.json --model-root /model --out results/vmm-auto
+
+HSA_VMEM_POOL_SIZE=2048 python -m tools.vllm_model_suite q3-8b-vmm-fallback --devices 0,1 \
+  --manifest tests/manifests/vllm_autofit_v036.json --model-root /model --out results/vmm-fallback
+```
+
+`expected_kv_allocation` 只声明预期行为。扩容成功需要逐个核对工作进程和块数。
+地址不足的场景需要 Core 输出对应回退原因且没有扩容记录，两者都要完成请求验证。
+显式指定 `extensible_kv` 为 true 或 false 则分别传入开启或关闭参数，
+不与自动选择的预期混用。
+
 ### 默认并发下的多行采样
 
 在 L2 的 `q25-05b` 和可扩展 KV 的 `q3-8b-auto-extensible` 用例中，

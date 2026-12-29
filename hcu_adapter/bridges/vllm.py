@@ -428,6 +428,12 @@ def _configure_036_defaults(config):
 
     from hcu_adapter.infra import hcu_env
 
+    # Core settles None after the platform hook. Remember user intent on
+    # this engine only, including when a sub-model reuses its resolved cache.
+    cache = getattr(config, "cache_config", None)
+    if getattr(cache, "_extensible_kv_cache_resolved", True) is False:
+        config._hcu_auto_extensible_kv = cache.enable_extensible_kv_cache is None
+
     # Core 0.36 distinguishes request draining from native worker cleanup.
     # HIP finalizers can outlive its 15 s grace even with an empty request queue.
     # Set the documented process budget before spawn, only for the serve CLI.

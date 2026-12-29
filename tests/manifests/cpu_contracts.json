@@ -299,7 +299,7 @@
   "tests/adapter/test_vllm_pcp_kv_allgather.py": "uses CPU doubles with the vLLM DSV4.1 host package (absent from the generic CPU job)",
   "tests/adapter/test_vllm_preload.py": "requires the vLLM 0.36 preload daemon, absent from the CPU image",
   "tests/adapter/test_vllm_platform_uuid_mapping.py": "no card: every test skips without a device",
-  "tests/adapter/test_vllm_post_model_load.py": "no card: every test skips without a device",
+  "tests/adapter/test_vllm_post_model_load.py": "requires the vLLM 0.36 host package and Worker APIs; the contract tests can run with devices hidden",
   "tests/adapter/test_vllm_sleep.py": "needs the host package 'vllm' (absent from the CPU job); run in the vllm host lane",
   "tests/adapter/test_vllm_required_env.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_required_startup.py": "no card: every test skips without a device",

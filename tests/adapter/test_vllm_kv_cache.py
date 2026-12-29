@@ -243,6 +243,7 @@ def test_auto_headroom(monkeypatch, arch, enabled, master, util, size, free, req
     registry.configure_vmm_budget(worker)
     assert cache.gpu_memory_utilization == (0.95 if apply else util)
     assert worker.requested_memory == (95 if apply else requested)
+    assert getattr(worker, "_hcu_vmm_utilization", None) == (0.95 if apply else None)
 
 
 @pytest.mark.parametrize("tp,ep,layers", [
@@ -272,3 +273,105 @@ def test_vmm_reserves_physical_memory_after_communication(monkeypatch, tp, ep, l
     registry.configure_vmm_budget(worker)
     assert abs(worker.requested_memory - free * gib * 0.95) <= 1
     assert cache.gpu_memory_utilization <= 0.95
+
+
+@pytest.mark.parametrize("request_value", [None, False, True])
+def test_vmm_intent_survives_core_resolution(request_value):
+    from hcu_adapter.bridges import vllm as bridge
+
+    cache = SimpleNamespace(enable_extensible_kv_cache=request_value,
+                            _extensible_kv_cache_resolved=False)
+    cfg = SimpleNamespace(cache_config=cache, parallel_config=SimpleNamespace())
+    bridge._configure_036_defaults(cfg)
+    assert cache.enable_extensible_kv_cache is request_value
+    cache.enable_extensible_kv_cache = request_value is not False
+    cache._extensible_kv_cache_resolved = True
+    bridge._configure_036_defaults(cfg)
+    assert cfg._hcu_auto_extensible_kv is (request_value is None)
+
+
+@pytest.fixture
+def va_probe(monkeypatch):
+    from unittest.mock import Mock
+
+    driver = SimpleNamespace(granularity=Mock(return_value=4096),
+                             reserve=Mock(return_value=0xA000), free_reserved=Mock())
+    reduce = Mock(side_effect=lambda group, value, op: value)
+    monkeypatch.setitem(sys.modules, "vllm.utils.vmm_driver",
+                        SimpleNamespace(get_vmm_driver=lambda: driver))
+    monkeypatch.setitem(sys.modules, "vllm.distributed",
+                        SimpleNamespace(get_world_group=lambda: SimpleNamespace(cpu_group="world")))
+    monkeypatch.setitem(sys.modules, "vllm.distributed.utils",
+                        SimpleNamespace(all_reduce_int=reduce))
+    monkeypatch.setitem(sys.modules, "torch.distributed",
+                        SimpleNamespace(ReduceOp=SimpleNamespace(MAX="MAX")))
+    worker = SimpleNamespace(
+        device=SimpleNamespace(index=3), requested_memory=(7 << 30) + 1,
+        model_runner=SimpleNamespace(model_memory_usage=2 << 30),
+        vllm_config=SimpleNamespace(_hcu_auto_extensible_kv=True),
+    )
+    return worker, driver, reduce
+
+
+def test_vmm_probes_aligned_remaining_budget_without_committing(va_probe):
+    worker, driver, reduce = va_probe
+    assert registry.vmm_reservation_reason(worker) is None
+    size = (5 << 30) + 4096
+    driver.granularity.assert_called_once_with(3)
+    driver.reserve.assert_called_once_with(size)
+    driver.free_reserved.assert_called_once_with(0xA000, size)
+    reduce.assert_called_once_with("world", 0, "MAX")
+
+
+def test_vmm_reservation_unavailable_does_not_disable_only_one_worker(va_probe):
+    worker, driver, reduce = va_probe
+    driver.reserve.side_effect = RuntimeError("GPU driver error 2: out of memory")
+    assert str((5 << 30) + 4096) in registry.vmm_reservation_reason(worker)
+    driver.free_reserved.assert_not_called()
+    reduce.assert_called_once_with("world", 1, "MAX")
+    driver.reserve.side_effect = None
+    reduce.side_effect = None
+    reduce.return_value = 1
+    assert "another rank" in registry.vmm_reservation_reason(worker)
+    driver.free_reserved.assert_called_once()
+
+
+@pytest.mark.parametrize("operation", ["granularity", "reserve", "free_reserved"])
+def test_vmm_unexpected_driver_and_release_errors_are_fatal(va_probe, operation):
+    worker, driver, reduce = va_probe
+    code = 201 if operation == "reserve" else 2
+    getattr(driver, operation).side_effect = RuntimeError(f"GPU driver error {code}: failed")
+    with pytest.raises(RuntimeError, match=f"GPU driver error {code}: failed"):
+        registry.vmm_reservation_reason(worker)
+    reduce.assert_called_once_with("world", 3, "MAX")
+
+
+def test_vmm_explicit_opt_in_and_no_budget_still_vote_without_probing(va_probe):
+    worker, driver, reduce = va_probe
+    worker.vllm_config._hcu_auto_extensible_kv = False
+    assert registry.vmm_reservation_reason(worker) is None
+    reduce.assert_called_once_with("world", 2, "MAX")
+    reduce.reset_mock()
+    worker.vllm_config._hcu_auto_extensible_kv = True
+    worker.requested_memory = worker.model_runner.model_memory_usage
+    assert registry.vmm_reservation_reason(worker) is None
+    reduce.assert_called_once_with("world", 0, "MAX")
+    driver.reserve.assert_not_called()
+
+
+def test_vmm_explicit_peer_prevents_overriding_its_request(va_probe):
+    worker, driver, reduce = va_probe
+    driver.reserve.side_effect = RuntimeError("GPU driver error 2: out of memory")
+    reduce.side_effect = None
+    reduce.return_value = 2
+    assert registry.vmm_reservation_reason(worker) is None
+    reduce.assert_called_once_with("world", 1, "MAX")
+
+
+def test_vmm_peer_cleanup_failure_is_not_a_static_fallback(va_probe):
+    worker, driver, reduce = va_probe
+    reduce.side_effect = None
+    reduce.return_value = 3
+    with pytest.raises(RuntimeError, match="another rank"):
+        registry.vmm_reservation_reason(worker)
+    driver.free_reserved.assert_called_once()

@@ -1097,6 +1097,14 @@ DP、PP、PCP 均为 1，开启前缀缓存和分块预填充。R1 W4A8 V2 的�
 Core 的注意力类缓存可能跨引擎配置复用。缓存键未包含的异步调度、图模式、MTP 和总开关由每个 builder 核对。用两个已分配的 HCU 运行 `HCU_GPU_IDS=0,1 OUTPUT_DIR=results/comm bash ci/vllm_extended.sh vllm-comm`。总开关打开时，两端须各提交 8 个 TRITON_MLA 校验值，覆盖拒绝 0 至 3 个草稿、混合长度、跨页和空分片。改变未来 KV 后，较早行必须保持不变。数值回归和整模 HumanEval 分开验收。
 扩容时不能设置固定 KV 字节数。NUMA 绑定核对实际进程。preload 开启后禁止磁盘回退，重启消费端复核张量映射。单卡和双卡的 L1.5 清单分开执行，分配的设备数须与清单一致。
 
+### 可扩展 KV 缓存的地址空间检查
+
+保留官方默认和显式开关。自动模式在 Core 的单粒度检查通过后，按当前进程预算减去已加载权重，向上对齐设备粒度，试留虚拟地址并立即释放。只检查地址，不映射物理页。不能把某个 DTK 的容量边界写成卡型默认值。地址不足时经 Core 在所有 rank 一致回退，保留用户显存利用率。其他驱动错误和释放失败必须报错。
+
+分别验证默认启动、显式 `--enable-extensible-kv-cache` 与 `--no-enable-extensible-kv-cache`。检查各 rank 一致性及预热后的 `Extended KV cache to N blocks`，记录有效块数和请求结果。静态回退成功单列，不能算作扩容通过。
+
+自动策略回归使用 `vllm_autofit_v036.json` 的 `q3-8b-vmm-auto` 和 `q3-8b-vmm-fallback`。后者只在能复现地址限制的隔离环境运行。清单通过 `expected_kv_allocation` 声明预期，禁止用固定 KV 预算或显式开关改变被测路径。核查相同输入的短答、长文检索及退出情况。
+
 ### vLLM serve 参数与 CUDA Graph 验收
 
 日常服务从 `vllm serve /models/Qwen3-8B` 开始。四卡用 `vllm serve /models/Qwen3-8B -tp 4`。自动适配上下文只加 `--max-model-len -1`。服务端通过已安装包的入口自动发现，不设置 `HCU_ADAPTER_HOST` 或 `VLLM_PLUGINS`，也不要求用户先运行 unset。检查实际选中的平台、注册的扩展和执行后端。若自动发现失败，修复打包或注册。隔离单测使用的变量不得泄漏到服务命令。文档先给最短启动命令，CI 复现参数和历史故障命令另列。

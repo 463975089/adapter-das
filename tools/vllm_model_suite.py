@@ -11,6 +11,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import io
+from itertools import product
 import json
 import math
 import os
@@ -154,8 +155,9 @@ def server_argv(case, path, port, model_name):
         command.append("--trust-remote-code")
     if case.get("python_text_only") and case.get("rust") is False:
         command.extend(["--limit-mm-per-prompt", '{"image":0,"video":0}'])
-    if case.get("extensible_kv"):
-        command.append("--enable-extensible-kv-cache")
+    if "extensible_kv" in case:
+        command.append("--enable-extensible-kv-cache" if case["extensible_kv"]
+                       else "--no-enable-extensible-kv-cache")
     if case.get("numa_bind"):
         command.append("--numa-bind")
     if case.get("no_async_scheduling"):
@@ -680,6 +682,52 @@ def _aiter_inventory(log, configs, case, served_path):
     return selected
 
 
+def _kv_allocation_evidence(case, log):
+    """Distinguish Core's static fallback from a successful VMM extension."""
+    expected = case.get("expected_kv_allocation")
+    if expected is None and "extensible_kv" not in case:
+        return {}
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines()
+    extensions = [s for s in lines if "Extended KV cache to" in s]
+    reasons = [s for s in lines if "Disabling the extensible KV cache:" in s]
+    if expected == "address_fallback":
+        if (extensions or len(reasons) != 1 or not re.search(
+                r"\(EngineCore pid=[1-9]\d*\).*?\[abstract\.py:\d+\] "
+                r"Disabling the extensible KV cache: (?:HCU could not reserve [1-9]\d* virtual "
+                r"bytes for the KV budget \(GPU driver error 2:|another rank cannot reserve "
+                r"its HCU KV address range\.)", reasons[0])):
+            raise SuiteError("missing or conflicting HCU KV address fallback")
+        return {"kv_allocation": "address_fallback"}
+    if case.get("extensible_kv") is False:
+        if extensions or reasons:
+            raise SuiteError("unexpected VMM activity with extensible KV disabled")
+        return {}
+
+    # Match every active parallel axis. DCP is a subgroup of TP and EP is
+    # an additional label on the same workers, not another worker dimension.
+    widths = [case.get(axis, 1) for axis in ("pp", "pcp", "tp")]
+    ranks = set(product(*(range(w) for w in widths)))
+    blocks, pids = {}, set()
+    for line in extensions:
+        m = re.search(
+            r"\((EngineCore|Worker(?:_PP(\d+))?(?:_PCP(\d+))?(?:_TP(\d+))?(?:_DCP\d+)?(?:_EP\d+)?) "
+            r"pid=([1-9]\d*)\).*?\[extensible_kv_cache\.py:\d+\] Extended KV cache to "
+            r"([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*) blocks\b", line)
+        if not m or (m[1] == "EngineCore" and len(ranks) > 1):
+            raise SuiteError("invalid KV extension worker or block count")
+        labels = m.group(2, 3, 4)
+        if any(width > 1 and label is None for width, label in zip(widths, labels)):
+            raise SuiteError("missing KV extension worker axis")
+        rank = tuple(int(i or 0) for i in labels)
+        if rank in blocks or m[5] in pids:
+            raise SuiteError("duplicate KV extension worker")
+        blocks[rank] = int(m[6].replace(",", ""))
+        pids.add(m[5])
+    if reasons or blocks.keys() != ranks or len(set(blocks.values())) != 1:
+        raise SuiteError("missing or inconsistent KV extension after warmup")
+    return {"extended_blocks": next(iter(blocks.values()))}
+
+
 def runtime_evidence(case, log, model_config, *, served_path=None):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
@@ -760,11 +808,7 @@ def runtime_evidence(case, log, model_config, *, served_path=None):
         if frontend == "rust" and "Launching Rust frontend" not in log:
             raise SuiteError("Rust frontend launch missing")
         evidence["frontend"] = frontend
-    if case.get("extensible_kv"):
-        match = re.search(r"Extended KV cache to ([0-9,]+) blocks", log)
-        if not match or int(match[1].replace(",", "")) < 1:
-            raise SuiteError("no KV extension recorded after warmup")
-        evidence["extended_blocks"] = int(match[1].replace(",", ""))
+    evidence.update(_kv_allocation_evidence(case, log))
     if case.get("numa_bind"):
         match = re.search(r"Launching EngineCore .*?numactl .*?--cpunodebind=([0-9,]+).*?--membind=([0-9,]+)", log)
         if not match:
@@ -2100,6 +2144,10 @@ def load_models(path):
             raise SuiteError(f"invalid single-node topology: {mid}")
         if model.get("extensible_kv") and "kv_cache_memory_bytes" in model:
             raise SuiteError(f"fixed budget disables extensible KV cache: {mid}")
+        if "expected_kv_allocation" in model and (
+                model["expected_kv_allocation"] not in ("extended", "address_fallback")
+                or "extensible_kv" in model or "kv_cache_memory_bytes" in model):
+            raise SuiteError(f"invalid automatic KV allocation expectation: {mid}")
         utilization = model.get("gpu_memory_utilization", 0.80)
         if type(utilization) not in (int, float) or not 0 < utilization <= 1:
             raise SuiteError(f"invalid GPU memory utilization: {mid}")
