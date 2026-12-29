@@ -687,16 +687,21 @@ def validate(args):
         from tools.vllm_model_suite import graph_evidence
 
         result["graphs"] = graph_evidence(after, previous_log=before, expected_mode=mode)
-        if args.verify_chat_window:
+        if args.verify_chat_window or metrics:
             delta = after[len(before):]
-            window = _chat_window(delta, result["total"], check_source=bool(args.expected_frontend))
-            if args.expected_frontend and window["verdict"] == "PASS":
+            window = _chat_window(delta, result["total"], check_source=bool(args.expected_frontend or metrics))
+            frontend = args.expected_frontend
+            if metrics and not frontend:
+                # The request source has already been matched to the GET markers.
+                # Never let an omitted CLI hint bypass graph process ownership.
+                frontend = "rust" if window.get("access_source") == "rust" else "python"
+            if frontend and window["verdict"] == "PASS":
                 try:
-                    _check_frontend(args.expected_frontend, before, delta, window, result["graphs"])
+                    _check_frontend(frontend, before, delta, window, result["graphs"])
                 except ValueError as exc:
                     window.update(verdict="FAIL", error=str(exc))
                 else:
-                    window["frontend"] = args.expected_frontend
+                    window["frontend"] = frontend
             result["chat_window"] = window
             if window["verdict"] != "PASS":
                 result["unverified_graphs"] = result.pop("graphs")

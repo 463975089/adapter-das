@@ -1362,7 +1362,9 @@ def test_mtp_scrapes_with_equal_totals_still_check_source_and_distribution(tmp_p
         assert single.passed(args, single.validate(args))
 
 
-@pytest.mark.parametrize("fault", [None, "unmarked", "swapped"])
+@pytest.mark.parametrize("fault", [
+    None, "unmarked", "swapped", "other_graph", "other_api", "no_posts",
+])
 def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkeypatch, fault):
     from tools import vllm_evalscope as suite
 
@@ -1373,11 +1375,16 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
         path.write_text(samples.scrape(drafts=4 * phase, accepted=3 * phase)
                         + _finished(samples.model, 0, 32 * phase))
     start, access, rows = _frontend_logs("python")
-    delta = access * 32 + rows
+    if fault == "other_graph":
+        rows = rows.replace("APIServer pid=42", "APIServer pid=93")
+    delta = access * (0 if fault == "no_posts" else 32) + rows
     if fault == "unmarked":
         end = start + delta
     else:
         start, end = _marked_window(start, delta, before, after)
+    if fault == "other_api":
+        start, end = (text.replace("INFO:     127.", "(APIServer pid=99) INFO:     127.")
+                      for text in (start, end))
     logs = tmp_path / "start", tmp_path / "end"
     for path, text in zip(logs, (start, end)):
         path.write_text(text)
@@ -1389,7 +1396,7 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
             path.write_bytes(b"process_start_time_seconds 42.0\n" + path.read_bytes())
     if fault:
         with pytest.raises(ValueError):
-            suite.validate(args)
+            suite.passed(args, suite.validate(args))
         return
 
     # Replacing the source file immediately after its first read must not

@@ -35,7 +35,7 @@ def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path):
     log.write_text("startup\n")
     out = tmp_path / "window"
     args = ["--server-log", str(log), "--out", str(out)]
-    samples = iter([b"before\n", b"after\n"])
+    samples = iter([b"before\n", b"after\n", b"before\n"])
 
     class Response:
         status = 200
@@ -72,6 +72,21 @@ def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path):
                                (out / "eval.after").read_bytes()) == ROUND
     with pytest.raises(ValueError, match="new directory"):
         metrics.main(["before", *args])
+    # Reusing a round on the same service must not accept a previously
+    # logged response, even when the next scrape would be byte-identical.
+    with pytest.raises(ValueError, match="round"):
+        metrics.snapshot("http://127.0.0.1:8000", log, "before", ROUND)
+
+
+def test_colored_probe_access_still_requires_one_endpoint():
+    prefix = post(51) + post(52) + marker("before", b"a")
+    rows = "".join(post(i) for i in range(4))
+    rows = rows.replace("POST ", "\x1b[1mPOST ").replace('1.1" 200', '1.1\x1b[0m" \x1b[32m200\x1b[0m')
+    probe._check_requests(prefix, rows, ROUND, 1)
+    pid = "(APIServer pid=99) "
+    start = pid + marker("before", b"a")
+    with pytest.raises(ValueError, match="frontend"):
+        metrics.verify_pair(start, start + rows + pid + marker("after", b"b"), b"a", b"b")
 
 
 @pytest.mark.parametrize("fault", [

@@ -64,6 +64,8 @@ EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅�
 每次采样由探针把 `before` 和 `after` 原始字节的 SHA-256 写入同一份
 `answers.json` 的 `metrics_sha256`。缺失或不匹配须重新采集，不得事后补摘要。
 同时对照访问日志的同轮标记、实际端口、预热与正式请求编号、前端和图表进程。
+联合验收即使省略前端选项也要核验请求来源和图表 PID。覆盖彩色日志与同端口重启，
+重复轮号不得重用历史标记，采集时只接受本次请求发出后新追加的访问记录。
 即使模型、引擎数、输出长度一致，混用其他服务或另一轮的日志和指标也必须失败。
 EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server-log "$LOG" --out "$WINDOW"`，
 只提交该轮请求，等图表和指标刷新后用同样参数执行 `after`。保留访问日志。

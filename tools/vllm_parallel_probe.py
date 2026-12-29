@@ -47,6 +47,7 @@ def _check_requests(prefix, delta, run, engines):
     if window["verdict"] != "PASS":
         raise ValueError("unexpected requests in probe window")
     for log, indices in ((prefix, warmup), (delta, measured)):
+        log = re.sub(r"\x1b\[[0-9;]*m", "", log)
         tags = re.findall(r'"POST /v1/chat/completions\?hcu_probe=' + run
                           + r'\.([0-9]+) HTTP/[\d.]+" 200\b', log)
         if sorted(tags) != sorted(map(str, indices)):

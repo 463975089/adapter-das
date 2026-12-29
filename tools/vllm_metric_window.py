@@ -55,7 +55,7 @@ def verify_pair(before_log, after_log, before_metrics, after_metrics):
     if (list(_markers(delta)) != [expected] or "non-default args:" in delta
             or "?hcu_metric=" not in delta.rstrip().splitlines()[-1]):
         raise ValueError("mismatched service, round or after metric marker")
-    for line in delta.splitlines():
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", delta).splitlines():
         if not re.search(r'(?:"POST |method=POST uri=")/v1/(?:chat/completions|completions|responses)', line):
             continue
         frontend = "rust" if "method=POST" in line else "python"
@@ -78,6 +78,10 @@ def snapshot(base, server_log, phase, run):
                 raise ValueError("invalid response or redirect during metric collection")
             return response.read()
 
+    original = server_log.read_text(encoding="utf-8", errors="replace")
+    seen = [mark[2] for mark in _markers(original) if mark[3] == run]
+    if seen != ([] if phase == "before" else ["before"]):
+        raise ValueError("reused metric round or missing before record")
     data = fetch("/metrics")
     digest = hashlib.sha256(data).hexdigest()
     target = f"/v1/models?hcu_metric={phase}.{run}.{digest}"
@@ -85,7 +89,9 @@ def snapshot(base, server_log, phase, run):
     # A process forwarding stdout may lag behind the HTTP response.
     for _ in range(50):
         log = server_log.read_text(encoding="utf-8", errors="replace")
-        pos = log.find(target)
+        if not log.startswith(original):
+            raise ValueError("server log replaced during metric capture")
+        pos = log.find(target, len(original))
         if pos >= 0 and (end := log.find("\n", pos)) >= 0:
             # Never include later requests or graph tables on a delayed read.
             bounded = log[:end + 1]
