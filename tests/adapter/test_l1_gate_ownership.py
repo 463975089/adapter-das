@@ -42,7 +42,9 @@ def test_gate_transfers_selected_family_cases(mode, tree, families, transferred)
     expected = [case["nodeid"] for family in manifest["families"]
                 if family["id"] in transferred for case in family["cases"]
                 if case["kind"] == "adapter-pytest"]
-    assert actual == expected
+    # The vLLM-host exclusions are appended after the family transfer: they are
+    # not family representatives, but they must still reach pytest.
+    assert actual == expected + _vllm_host_deselects()
 
 
 def test_invalid_family_stops_before_broad_test_execution():
@@ -72,6 +74,18 @@ def test_empty_affected_list_stops_before_broad_test_execution(tmp_path):
     result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
     assert result.returncode == 2
     assert "CAPTURE" not in result.stdout
+
+
+def _vllm_host_deselects():
+    manifest = ROOT / "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
+    if not manifest.is_file():
+        return []
+    nodes = []
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        entry = line.split("#", 1)[0].strip()
+        if entry.startswith("deselect "):
+            nodes.append(entry.split(" ", 1)[1].strip())
+    return nodes
 
 
 def _run_block(mode, tree, families, extra_env=None):
