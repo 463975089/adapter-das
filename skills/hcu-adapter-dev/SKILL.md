@@ -198,6 +198,10 @@ FLASH_ATTN 的 eager 与默认图模式。用 EngineCore 或 Worker 的语言层
 Core 全局只打印一次的层表无需每个 rank 重复。保留请求正确、实际层错误的反例。
 
 用 `tests/manifests/vllm_qwen_mtp_v036.json` 区分具体权重、架构与解析器。
+新增手动 L2 用例时只在清单标记 `manual_l2: true`，并检查工作流的设备和版本门禁。
+纯 TP AITER 和 EP 分开验证。按 `aiter_experts` 查同一次启动、同一个 Worker 的主干和
+草稿层数、类型及精度，不能以 CLI 代替实际层表。保留 W4A8 主干配 INT8 草稿的组合。
+内部解法交给本机 AITER 查询，是否调用该解法由设备测试确认。FP8 权重只在 gfx938 验证。
 Qwen4、Qwen3.8 的本轮容量对照要求 `--max-num-seqs 64` 或更大。
 分开记录调度上限、成功请求数和实测并发。前缀组单独加
 `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`，用不同后缀、
@@ -1114,6 +1118,11 @@ HCU_AITER_AR=1 python -m torch.distributed.run --standalone --nproc_per_node=2 -
 ```
 
 Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再读取已生效的 AR 策略。单独调用算子安装函数可能在 mHC 注册前失败。原生和 Adapter 各用新进程，分别记录 8 MiB 两侧的选路与双 rank 图重放。
+
+包装层拒绝超限输入只代表未准入。回退验收运行 `tools.vllm_tp_reduction --check-boundary`，
+按 CI 文档覆盖启用、Core 禁用、子开关禁用和总控禁用四组。逐 rank 检查 AITER 和
+PyNCCL 的实际调用、上下界数值及改变输入后的图重放。前两档包含 8 MiB 等号。
+普通 TP、MoE、DP 和跨节点通信独立选路，不因一组算子通过就给全部进程开启 AITER AR。
 
 1. 先看目标版本 `vllm serve --help` 和已安装代码。使用官方 CLI、官方键名及默认值。只为模型契约、设备分配、复现或验证目标加参数，并在 MR 标明原因。TP=1 省略 TP。TP=4 在已分配的前四张卡上用 `-tp 4`，不再附加可见卡变量。仅共享节点指定非默认卡、隔离测试或调度器要求时显式限制设备。CI 的回环地址、端口、模型名、上下文和并发上限只用于测试。
 2. 不默认添加 `--trust-remote-code`、`--dtype`、`--enable-prefix-caching`、`--compilation-config`、`--enforce-eager` 或固定 KV 预算。扩容测试禁止固定 KV 容量。专项验证才显式选择后端、KV 类型和并行策略。已有参数能表达的意图不再加私有变量。自定义优化必须尊重 `VLLM_HCU_USE_CUSTOM_OPS` 与单算子禁用设置。

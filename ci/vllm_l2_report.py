@@ -7,7 +7,7 @@ from tools.vllm_runtime_versions import check_versions
 
 def _required_gates(case):
     required = set(GATES)
-    for option, gate in (("mtp", "MTP"), ("tool_probe", "tools"),
+    for option, gate in (("mtp", "MTP"), ("tool_probe", "tools"), ("aiter_experts", "aiter-experts"),
                          ("verify_prefix_cache", "prefix-cache"), ("verify_sampling", "sampling")):
         if case.get(option):
             required.add(gate)
@@ -20,10 +20,6 @@ def _required_gates(case):
 
 def check_summary(report, request, devices, *, pair="graphs", nightly=True):
     """Require the selected mode even if a stale report claims success."""
-    try:
-        check_versions(report.get("packages"), require_plugin=False)
-    except (OSError, KeyError, TypeError, ValueError):
-        return False
     manifest = DEFAULT_MANIFEST
     selected = request.split()
     reserved = [0]
@@ -43,6 +39,11 @@ def check_summary(report, request, devices, *, pair="graphs", nightly=True):
             or set(report.get("placements", {})) != set(selected)):
         return False
     cases = {case["id"]: case for case in load_models(manifest)}
+    try:
+        require_plugin = any("aiter_experts" in cases[mid] for mid in selected)
+        check_versions(report.get("packages"), require_plugin=require_plugin)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
     for mid in selected:
         if mid not in cases or worker_count(cases[mid]) != len(reserved):
             return False

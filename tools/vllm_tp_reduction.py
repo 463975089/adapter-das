@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check TP4 BF16 sums, padding and CUDA graph replay without loading weights.
+"""Check TP4 BF16 padding or TP2/4/8 dispatch with graph replay and no model.
 
 python -m torch.distributed.run --standalone --nproc-per-node=4 \
     -m tools.vllm_tp_reduction --hidden-size 2560 --rounds 8
 
 To check AITER, select HCU_AITER_AR=1 before torchrun and add --backend aiter.
 The probe does not override the Adapter policy or Core's platform checks.
+For TP2/4/8 dispatch at the 8 MiB limit, replace --hidden-size with
+--check-boundary. Compare --backend aiter against --backend default (Core
+disable flag) or --backend veto (Adapter control independently disabled AR).
 """
 
 import argparse
@@ -37,6 +40,11 @@ def _require_aiter(state, disabled):
         raise RuntimeError("Select AITER AR with HCU_AITER_AR=1 and a compatible Adapter/provider")
     if disabled:
         raise RuntimeError("Core disabled custom all-reduce on this platform")
+
+
+def _require_veto(state, disabled):
+    if not state.installed or state.selected is not False or not disabled:
+        raise RuntimeError("Expected an installed Adapter veto and Core custom AR disabled")
 
 
 def summarize(ranks, rounds, fixed, hidden_size, *, aiter=False):
@@ -89,7 +97,7 @@ def summarize(ranks, rounds, fixed, hidden_size, *, aiter=False):
 
 
 @contextmanager
-def _trace(tp, owner, method, *, aiter):
+def _trace(tp, owner, method, *, aiter, forbid_aiter=False):
     """Observe Core's dispatch without replacing the collective or its admission test."""
     original = getattr(owner, method)
     evidence = {"calls": 0}
@@ -111,6 +119,10 @@ def _trace(tp, owner, method, *, aiter):
         evidence["pynccl_calls"] += 1
         raise RuntimeError("AITER probe fell back to PyNCCL")
 
+    def reject_aiter(*args, **kwargs):
+        evidence["aiter_calls"] += 1
+        raise RuntimeError("Expected PyNCCL but Core called AITER")
+
     with ExitStack() as stack:
         stack.enter_context(patch.object(owner, method, traced))
         if aiter:
@@ -118,12 +130,98 @@ def _trace(tp, owner, method, *, aiter):
             fallback = tp.device_communicator.pynccl_comm
             if fallback is not None:
                 stack.enter_context(patch.object(fallback, "all_reduce", reject_fallback))
+        elif forbid_aiter:
+            evidence["aiter_calls"] = 0
+            other = tp.device_communicator.aiter_ar_comm
+            if other is not None:
+                stack.enter_context(patch.object(other, "custom_all_reduce", reject_aiter))
         yield reduce, evidence
 
 
-def probe(torch, tp, width, rounds, fixed, *, aiter=False):
+def _capture(torch, tp, x, reduce):
     from vllm.distributed.parallel_state import graph_capture
 
+    graph = torch.cuda.CUDAGraph()
+    with graph_capture(tp.device) as context:
+        for _ in range(3):
+            reduce(x)
+        torch.cuda.synchronize(tp.device)
+        with torch.cuda.graph(graph, stream=context.stream):
+            y = reduce(x)
+    torch.cuda.synchronize(tp.device)
+    return graph, x, y
+
+
+def probe_boundary(torch, tp, rounds, limit, *, aiter):
+    """Observe one eager call, three warmups and one capture per byte size."""
+    from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
+
+    comm = tp.device_communicator
+    native, fallback = comm.aiter_ar_comm, comm.pynccl_comm
+    if fallback is None or fallback.disabled:
+        raise RuntimeError("Boundary check requires an enabled PyNCCL communicator")
+    if aiter:
+        if not comm.use_aiter_allreduce or not isinstance(native, AiterCustomAllreduce) or native.disabled:
+            raise RuntimeError("Boundary check requires an enabled vLLM AITER communicator")
+    elif comm.use_aiter_allreduce or native is not None:
+        raise RuntimeError("AITER communicator present despite requested veto")
+
+    n = tp.world_size
+    rows = []
+    for size in (limit - 16, limit, limit + 16):
+        use_aiter = aiter and size <= limit
+        owner, method = (native, "custom_all_reduce") if use_aiter else (fallback, "all_reduce")
+        # Vary values across ranks, positions and replays. Every partial sum
+        # remains an exactly representable small integer in BF16 up to TP8.
+        base = torch.arange(size // 2, device=tp.device, dtype=torch.int32)
+        base = base.remainder_(13).sub_(6).bfloat16()
+        expected = base * n + n * (n - 1) // 2
+        x = base + tp.rank_in_group
+        row = dict(bytes=x.numel() * x.element_size(), replays=0, elements=0, unequal=0)
+
+        def compare(result, reference):
+            if (result.dtype != torch.bfloat16 or result.shape != reference.shape
+                    or result.device != reference.device):
+                raise RuntimeError("Invalid TP boundary output")
+            row["elements"] += result.numel()
+            row["unequal"] += (result != reference).sum().item()
+
+        with _trace(tp, owner, method, aiter=use_aiter, forbid_aiter=not use_aiter) as (reduce, counts):
+            compare(reduce(x), expected)
+            graph, x, y = _capture(torch, tp, x, reduce)
+            for step in range(rounds):
+                delta = 1 + step % 7
+                x.copy_(base + tp.rank_in_group + delta)
+                graph.replay()
+                row["replays"] += 1
+                compare(y, expected + n * delta)
+        counts["aiter_calls" if use_aiter else "pynccl_calls"] = counts.pop("calls")
+        rows.append(dict(row, **counts))
+    return dict(rank=tp.rank_in_group, rows=rows)
+
+
+def summarize_boundary(ranks, world, rounds, limit, backend):
+    if (type(world) is not int or world not in (2, 4, 8) or len(ranks) != world
+            or any(type(r["rank"]) is not int or r["rank"] != i for i, r in enumerate(ranks))):
+        raise ValueError("Expected one ordered observation per TP rank")
+    if backend not in ("aiter", "default", "veto") or rounds < 2 or limit <= 16:
+        raise ValueError("Invalid TP boundary policy or dimensions")
+    passed = True
+    for rank in ranks:
+        if len(rank["rows"]) != 3:
+            raise ValueError("Missing TP boundary sizes")
+        for row, size in zip(rank["rows"], (limit - 16, limit, limit + 16)):
+            native = backend == "aiter" and size <= limit
+            counts = dict(bytes=size, aiter_calls=5 if native else 0, pynccl_calls=0 if native else 5,
+                          replays=rounds, elements=(rounds + 1) * (size // 2))
+            if (any(type(row.get(k)) is not int or row[k] != v for k, v in counts.items())
+                    or type(row.get("unequal")) is not int or not 0 <= row["unequal"] <= row["elements"]):
+                raise ValueError("Incomplete TP boundary dispatch or numerical evidence")
+            passed &= row["unequal"] == 0
+    return dict(passed=passed, mode="boundary", backend=backend, limit_bytes=limit, ranks=ranks)
+
+
+def probe(torch, tp, width, rounds, fixed, *, aiter=False):
     backend = _backend(fixed, aiter)
     if aiter:
         from vllm.distributed.device_communicators.aiter_custom_all_reduce import AiterCustomAllreduce
@@ -140,18 +238,6 @@ def probe(torch, tp, width, rounds, fixed, *, aiter=False):
         owner, method = tp.device_communicator.pynccl_comm, "all_reduce"
         if owner is None or owner.disabled:
             raise RuntimeError("An enabled PyNCCL communicator is required")
-
-    def capture(rows):
-        x = torch.zeros((rows, width), dtype=torch.bfloat16, device=tp.device)
-        graph = torch.cuda.CUDAGraph()
-        with graph_capture(tp.device) as context:
-            for _ in range(3):
-                reduce(x)
-            torch.cuda.synchronize(tp.device)
-            with torch.cuda.graph(graph, stream=context.stream):
-                y = reduce(x)
-        torch.cuda.synchronize(tp.device)
-        return graph, x, y
 
     checks = {}
 
@@ -171,7 +257,10 @@ def probe(torch, tp, width, rounds, fixed, *, aiter=False):
     replays = {"5": 0, "8": 0}
     generator = torch.Generator(device="cpu").manual_seed(2530)
     with _trace(tp, owner, method, aiter=aiter) as (reduce, evidence):
-        graphs = {n: capture(n) for n in (5, 8)}
+        graphs = {
+            n: _capture(torch, tp, torch.zeros((n, width), dtype=torch.bfloat16, device=tp.device), reduce)
+            for n in (5, 8)
+        }
         for step in range(rounds + 1):
             exact = step == rounds
             if exact:
@@ -222,15 +311,23 @@ def probe(torch, tp, width, rounds, fixed, *, aiter=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hidden-size", type=int, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--hidden-size", type=int)
+    mode.add_argument("--check-boundary", type=int, nargs="?", const=8, metavar="MIB",
+                      help="Expect this dispatch limit in MiB (default 8), without changing it")
     parser.add_argument("--rounds", type=int, default=8)
-    parser.add_argument("--backend", choices=("default", "aiter"), default="default",
-                        help="Default isolates PyNCCL or batch-invariant sums. AITER requires Adapter opt-in.")
+    parser.add_argument("--backend", choices=("default", "aiter", "veto"), default="default",
+                        help="default disables custom AR in Core, veto requires an Adapter veto")
     args = parser.parse_args(argv)
-    if args.hidden_size <= 0 or args.rounds < 2:
-        parser.error("Require positive hidden size and at least two rounds")
-    if os.getenv("WORLD_SIZE") != "4" or os.getenv("LOCAL_WORLD_SIZE") != "4":
-        parser.error("Launch four processes on one node")
+    boundary = args.check_boundary is not None
+    if (args.check_boundary if boundary else args.hidden_size) <= 0 or args.rounds < 2:
+        parser.error("Require a positive size and at least two rounds")
+    if args.backend == "veto" and not boundary:
+        parser.error("--backend veto requires --check-boundary")
+    size = os.getenv("WORLD_SIZE")
+    if size not in (("2", "4", "8") if boundary else ("4",)) or os.getenv("LOCAL_WORLD_SIZE") != size:
+        parser.error("Launch on one node with TP4 (TP2/4/8 for --check-boundary)")
+    world = int(size)
 
     import torch
     import torch.distributed as dist
@@ -247,30 +344,51 @@ def main(argv=None):
 
     fixed = envs.VLLM_BATCH_INVARIANT
     aiter = args.backend == "aiter"
-    if aiter and fixed:
-        parser.error("--backend aiter cannot be combined with VLLM_BATCH_INVARIANT")
-    parallel = ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp",
-                              enable_expert_parallel=True, disable_custom_all_reduce=not aiter)
-    if aiter:
+    if (aiter or boundary) and fixed:
+        parser.error("AITER and boundary probes cannot be combined with VLLM_BATCH_INVARIANT")
+    parallel = ParallelConfig(tensor_parallel_size=world, distributed_executor_backend="mp",
+                              enable_expert_parallel=not boundary,
+                              disable_custom_all_reduce=args.backend == "default")
+    config = VllmConfig(parallel_config=parallel)
+    if boundary:
+        limit = args.check_boundary * 1024**2
+    if aiter or args.backend == "veto":
         from hcu_adapter.bridges import vllm_allreduce
 
-        _require_aiter(vllm_allreduce.state(), parallel.disable_custom_all_reduce)
-    with set_current_vllm_config(VllmConfig(parallel_config=parallel)):
+        state = vllm_allreduce.state()
+        if aiter:
+            _require_aiter(state, parallel.disable_custom_all_reduce)
+            if boundary and vllm_allreduce.requested_policy().dispatch_bytes != limit:
+                parser.error("Expected boundary differs from the active Adapter dispatch limit")
+        else:
+            _require_veto(state, parallel.disable_custom_all_reduce)
+    with set_current_vllm_config(config):
         try:
             ps.set_custom_all_reduce(not parallel.disable_custom_all_reduce)
             ps.init_distributed_environment(
-                world_size=4, rank=int(os.environ["RANK"]), local_rank=local_rank,
+                world_size=world, rank=int(os.environ["RANK"]), local_rank=local_rank,
                 distributed_init_method="env://", backend="nccl", timeout=timedelta(minutes=5),
             )
-            ps.initialize_model_parallel(tensor_model_parallel_size=4)
+            ps.initialize_model_parallel(tensor_model_parallel_size=world)
             tp = ps.get_tp_group()
-            local = probe(torch, tp, args.hidden_size, args.rounds, fixed, aiter=aiter)
-            ranks = [None] * 4
+            if boundary:
+                if tp.world_size != world or tp.unique_name.split(":")[0] != "tp":
+                    raise RuntimeError("Expected one local TP group spanning every rank")
+                local = probe_boundary(torch, tp, args.rounds, limit, aiter=aiter)
+            else:
+                local = probe(torch, tp, args.hidden_size, args.rounds, fixed, aiter=aiter)
+            ranks = [None] * world
             dist.all_gather_object(ranks, local, group=tp.cpu_group)
-            summary = summarize(ranks, args.rounds, fixed, args.hidden_size, aiter=aiter)
+            if boundary:
+                summary = summarize_boundary(ranks, world, args.rounds, limit, args.backend)
+                summary.update(tp=world, rounds=args.rounds,
+                               disable_custom_all_reduce=parallel.disable_custom_all_reduce)
+            else:
+                summary = summarize(ranks, args.rounds, fixed, args.hidden_size, aiter=aiter)
+                summary.update(hidden_size=args.hidden_size, seed=2530)
             if tp.rank_in_group == 0:
                 summary.update(vllm=vllm.__version__, torch=torch.__version__, hip=torch.version.hip,
-                               dtype="bf16", hidden_size=args.hidden_size, seed=2530)
+                               dtype="bf16")
                 print("TP_REDUCTION " + json.dumps(summary, allow_nan=False), flush=True)
             return 0 if summary["passed"] else 1
         finally:

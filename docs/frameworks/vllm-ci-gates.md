@@ -717,6 +717,13 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 | `q38-27b-prefix` | 0、1 | 另测 64 token 边界和共享检查点 |
 | `q4-ple-w4a8`、`q4-ple-w8a8` | 0、1 | TP2、EP、MTP3、工具调用和前缀缓存 |
 | `q38-next-int8` | 0–3 | TP4、EP、MTP3、工具调用和前缀缓存 |
+| `q4-ple-w4a8-tp-aiter`、`q4-ple-w8a8-tp-aiter`、`q4-ple-fp8-tp-aiter` | 0、1 | 纯 TP2、MTP3、AITER 主干 40 层及草稿 1 层 |
+| `q38-next-int8-tp-aiter`、`q38-next-fp8-tp-aiter` | 0–3 | 纯 TP4、MTP3、AITER 主干 48 层及草稿 1 层 |
+
+清单中 `manual_l2: true` 的条目可从手动工作流选择。FP8 权重只在 gfx938 执行。
+纯 TP 专项要求安装与 vLLM 版本匹配的 Plugin。两次服务均须确认引擎选用
+`--moe-backend aiter`，同一 Worker 的两张层表须与清单一致。W4A8 主干允许
+配 INT8 草稿。层表仅证明后端选择，内部 ASM、MOE_C 或 Triton 需另查实际调用。
 
 单填 ID 时对照 Python 的 eager 和默认图。加 `:rust` 时在 Rust 前端做同一对照。
 例如 `q4-ple-w8a8:rust`。加 `:frontends` 时对比 Python 与 Rust 的服务功能，
@@ -735,6 +742,11 @@ python -m tools.vllm_model_suite q4-ple-w4a8 \
   --manifest tests/manifests/vllm_qwen_mtp_v036.json \
   --model-root /model --devices 0,1 --compare-graphs --graph-frontend rust \
   --probe-logprobs --out results/q4-w4a8-rust
+
+python -B -m tools.vllm_model_suite q4-ple-w4a8-tp-aiter \
+  --manifest tests/manifests/vllm_qwen_mtp_v036.json --model-root /model \
+  --devices 0,1 --weight-loading multithread --compare-graphs --probe-logprobs \
+  --graph-frontend python --startup-timeout 3600 --out results/q4-w4a8-tp-aiter
 ```
 
 `--graph-frontend` 仅用于 `--compare-graphs`。清单已指定前端时，两者必须一致。
@@ -1054,11 +1066,27 @@ HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=
 保留原生拓扑、精度和布局检查。超出分发上限时继续沿用官方回退链。
 总控 `VLLM_HCU_USE_CUSTOM_OPS=0`、`HCU_DISABLE_OPS=aiter_ar` 或
 `VLLM_ROCM_USE_AITER_CUSTOM_AR=0` 均可否决启用。MoE 后端与 TP 归约独立。
-可在两张空闲卡上单独验证 8 MiB 前后各 16 字节的选路、结果与图重放。
+双卡封装探针仅检查准入和已准入输入的结果。超过上限时只记录拒绝。
 
 ```bash
 HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
   -m tools.vllm_ar_probe --adapter
+```
+
+实际 TP 通信使用 `--check-boundary`。以下四组分别验证正常启用、Core 显式禁用、
+子开关禁用和总控禁用。每个 rank 在 8 MiB、上下各 16 字节分别记录一次 eager、
+三次预热、一次捕获的通信调用，并用变化的输入重放图。启用组前两档应选
+AITER，超过上限使用 PyNCCL。其余三组全部走 PyNCCL。所有组都要求 BF16 结果逐值一致。
+
+```bash
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend aiter --rounds 4
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend default --rounds 4
+HCU_AITER_AR=1 VLLM_ROCM_USE_AITER_CUSTOM_AR=0 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend veto --rounds 4
+HCU_AITER_AR=1 VLLM_HCU_USE_CUSTOM_OPS=0 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_tp_reduction --check-boundary --backend veto --rounds 4
 ```
 
 四卡 `tools.vllm_tp_reduction` 的判定如下。

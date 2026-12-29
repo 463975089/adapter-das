@@ -81,8 +81,10 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(stage["env"]["QWEN_DEVICES"], "${{ steps.l2_plan.outputs.devices }}")
         stub = 'python3() { printf "%s\\n" "$@"; }\n'
         for model in ("q38-27b-bf16", "q38-27b-prefix", "q38-27b-int8",
-                      "q4-ple-w4a8", "q4-ple-w8a8", "q38-next-int8"):
-            devices = "0,1,2,3" if model == "q38-next-int8" else "0,1"
+                      "q4-ple-w4a8", "q4-ple-w8a8", "q38-next-int8",
+                      "q4-ple-w4a8-tp-aiter", "q4-ple-w8a8-tp-aiter", "q4-ple-fp8-tp-aiter",
+                      "q38-next-int8-tp-aiter", "q38-next-fp8-tp-aiter"):
+            devices = "0,1,2,3" if model.startswith("q38-next-") else "0,1"
             suffix = {"q38-27b-prefix": ":graphs", "q4-ple-w4a8": ":frontends",
                       "q4-ple-w8a8": ":rust", "q38-next-int8": ":rust"}.get(model, "")
             masks, output = self.plan_models(model + suffix)
@@ -106,6 +108,28 @@ class WorkflowTests(unittest.TestCase):
         for key in masks:
             for command in (preflight, argv):
                 self.assertNotEqual(subprocess.run(command, env=dict(env, **{key: "0"})).returncode, 0)
+
+    def test_aiter_tp_requires_matching_plugin_and_inventory_in_every_mode(self):
+        from ci.vllm_l2_report import check_summary
+
+        model = "q4-ple-w4a8-tp-aiter"
+        for mode in ("graphs", "rust", "frontends"):
+            request = f"{model}:{mode}"
+            arms = ("python", "rust") if mode == "frontends" else ("eager", "default")
+            gates = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long",
+                                   "MTP", "tools", "prefix-cache", "aiter-experts"), "PASS")
+            if mode != "frontends":
+                gates.update({"G5-graph": "PASS", "probe-logprobs": "PASS"})
+            packages = {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0+git.1"}
+            report = dict(items={model: "PASS"}, models={model: gates}, verdict="PASS",
+                          packages=packages, probe_logprobs=True,
+                          graph_frontend="rust" if mode == "rust" else "python",
+                          placements={model: dict.fromkeys(arms, {"devices": [0, 1]})})
+            with self.subTest(mode=mode):
+                self.assertTrue(check_summary(report, request, "0,1"))
+                self.assertFalse(check_summary(dict(report, packages={"vllm": "0.36.0"}), request, "0,1"))
+                gates.pop("aiter-experts")
+                self.assertFalse(check_summary(report, request, "0,1"))
 
     def test_manual_qwen_notification_preserves_raw_evidence(self):
         from ci import feishu_notify as notify

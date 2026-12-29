@@ -31,6 +31,7 @@ from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
 from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
+from tools.vllm_runtime_versions import check_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -580,6 +581,51 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
     return next(iter(workers.values()))
 
 
+_AITER_EXPERTS = {
+    "CTTPAiterW4A8Method": "",
+    "HcuAiterInt8Experts": " [w=int8, a=int8]",
+    "CTChannelFp8Experts": " [w=float8_e4m3fn, a=float8_e4m3fn]",
+}
+
+
+def _aiter_inventory(log, configs, expected):
+    """Core logs one global inventory per model. It proves layer selection, not kernel calls."""
+    if len(configs) != 1 or "num_spec_tokens=3)" not in configs[0]:
+        raise SuiteError("AITER experts require a single MTP3 engine")
+    owner = role = None
+    selected = {}
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
+        header = re.search(r"Backends selected for (\w+) \((.+)\):$", line)
+        if not header and not re.search(r"\bmoe\s*\|", line):
+            continue
+        worker = re.match(r"^\(((?:Worker_TP0|EngineCore) pid=[1-9]\d*)\)", line)
+        if not worker or (owner is not None and owner != worker[1]):
+            raise SuiteError("AITER experts require the same worker for both models")
+        owner = worker[1]
+        if header:
+            if role is not None or f"model={header[2]!r}, speculative_config=" not in configs[0]:
+                raise SuiteError("AITER experts have missing rows or mismatched model paths")
+            role = "draft" if header[1].endswith("MTP") else "target"
+            continue
+        if role is None or role in selected:
+            raise SuiteError("AITER experts have unexpected or repeated MoE rows")
+        current = re.search(r"\bmoe\s*\|\s*([1-9]\d*)\s*\|\s*(\w+)([^|]*)\|\s*(.*?)\s*$", line)
+        count = expected["layers"] if role == "target" else 1
+        indices = "0" if count == 1 else f"0-{count-1}"
+        prefix = "language_model." if role == "target" else ""
+        modules = f"{prefix}model.layers.[{indices}].mlp.experts.routed_experts"
+        if (not current or int(current[1]) != count or current[2] != expected[role]
+                or current[3].rstrip() != _AITER_EXPERTS[expected[role]] or current[4] != modules):
+            raise SuiteError(f"AITER experts mismatch for {role}")
+        selected[role] = current[2]
+        if role == "target":
+            selected["layers"] = int(current[1])
+        role = None
+    if role is not None or selected != expected:
+        raise SuiteError("missing AITER target or draft experts")
+    return selected
+
+
 def runtime_evidence(case, log, model_config):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
@@ -596,6 +642,17 @@ def runtime_evidence(case, log, model_config):
     if case.get("eager"):
         compiler = paired
     configs = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    moe = case.get("moe_backend", "auto")
+    if moe != "auto":
+        for line in configs:
+            kernel = line.partition("kernel_config=KernelConfig(")[2]
+            if re.findall(r"(?:^|,\s*)moe_backend='(\w+)'(?=,|\))", kernel) != [moe]:
+                raise SuiteError(f"engine did not confirm MoE backend {moe}")
+        if not configs:
+            raise SuiteError("missing MoE engine configuration")
+        evidence["moe_backend"] = moe
+    if "aiter_experts" in case:
+        evidence["aiter_experts"] = _aiter_inventory(log, configs, case["aiter_experts"])
     if expected or kv != "auto" or compiler or case.get("kernel_config") or performance:
         if not configs:
             raise SuiteError("missing engine configuration evidence")
@@ -1288,11 +1345,15 @@ def _prefix_reference(run, gate):
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs",
+             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
                          *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
     if _placement(first) != _placement(second):
         gates["G1-launch"] = "FAIL"
+    if gates.get("aiter-experts") == "PASS":
+        left = first.get("runtime", {}).get("aiter_experts")
+        if not left or left != second.get("runtime", {}).get("aiter_experts"):
+            gates["aiter-experts"] = "FAIL"
     if "prefix-boundaries" in gates:
         # Two receipts from before the length sweep do not prove coverage.
         gates.setdefault("prefix-suffixes", "FAIL")
@@ -1720,6 +1781,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
     output.mkdir(parents=True, exist_ok=True)
     result = {"id": case["id"], "gates": dict.fromkeys(GATES, "FAIL"), "verdict": "FAIL",
               "framework": "vllm", "layer": "L2", "accuracy_scope": "smoke-anchors-only"}
+    if "aiter_experts" in case:
+        result["gates"]["aiter-experts"] = "FAIL"
     try:
         root = Path(model_root).resolve()
         path = (root / case["path"]).resolve()
@@ -1780,6 +1843,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             runtime = runtime_evidence(case, startup_log, model_config)
             if runtime:
                 result["runtime"] = runtime
+            if "aiter_experts" in runtime:
+                result["gates"]["aiter-experts"] = "PASS"
             if case.get("max_model_len") == -1:
                 result["context_length"] = auto_fit_evidence(
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
@@ -2002,6 +2067,16 @@ def load_models(path):
         ):
             if key in model and model[key] not in choices:
                 raise SuiteError(f"invalid {key}: {mid}")
+        if "aiter_experts" in model:
+            spec = model["aiter_experts"]
+            if (not isinstance(spec, dict) or set(spec) != {"target", "layers", "draft"}
+                    or type(spec["layers"]) is not int or spec["layers"] < 1
+                    or any(not isinstance(spec[k], str) or spec[k] not in _AITER_EXPERTS
+                           for k in ("target", "draft"))
+                    or model.get("moe_backend") != "aiter" or model.get("mtp") != 3
+                    or model.get("enable_expert_parallel") or any(
+                        model.get(axis, 1) != 1 for axis in ("pp", "pcp", "dcp"))):
+                raise SuiteError(f"invalid aiter_experts or incompatible TP/MTP3 settings: {mid}")
         if model.get("verify_dense_attention") and (
             "mtp" in model or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
         ):
@@ -2155,6 +2230,8 @@ def main(argv=None):
             summary["packages"]["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
         except importlib.metadata.PackageNotFoundError:
             pass  # Adapter-only runs are supported.
+        if any("aiter_experts" in c for c in cases if c["id"] in ids):
+            check_versions(summary["packages"], require_plugin=True)
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
             if args.no_async_scheduling:

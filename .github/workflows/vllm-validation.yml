@@ -108,11 +108,10 @@ jobs:
           if not raw or any(c.isspace() and c not in " \t" for c in raw):
               raise SystemExit("Expected space-separated model IDs")
           model = raw.partition(":")[0]
-          if model in {"q38-27b-bf16", "q38-27b-prefix", "q38-27b-int8", "q38-next-int8",
-                       "q4-ple-w4a8", "q4-ple-w8a8"}:
+          data = json.loads((root / "vllm_qwen_mtp_v036.json").read_bytes())
+          if model in {row["id"] for row in data["models"] if row.get("manual_l2") is True}:
               if raw not in {model, model + ":graphs", model + ":rust", model + ":frontends"}:
                   raise SystemExit("Select one manual Qwen model with optional :graphs, :rust or :frontends")
-              data = json.loads((root / "vllm_qwen_mtp_v036.json").read_bytes())
               case, = [dict(data["defaults"], **row) for row in data["models"] if row["id"] == model]
               if case["tp"] not in (2, 4) or case.get("pp", 1) != 1 or case.get("pcp", 1) != 1:
                   raise SystemExit("Expected a TP2 or TP4 model on the reserved four-card runner")

@@ -522,6 +522,94 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.subTest(text=text), self.assertRaisesRegex(suite.SuiteError, "attention"):
                 suite.runtime_evidence(case, config + text, {})
 
+    def test_requested_moe_backend_must_match_engine_not_draft_or_cli(self):
+        case = dict(moe_backend="aiter")
+        line = ("Initializing a V1 LLM engine (v0.36.0) with config: "
+                "speculative_config=SpeculativeConfig(moe_backend='aiter'), "
+                "kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(), "
+                "moe_backend='aiter', step5_attention_backend='native')\n")
+        self.assertEqual(suite.runtime_evidence(case, line, {}), case)
+        for bad in ("--moe-backend aiter", line.partition("kernel_config=")[0],
+                    line.replace(", moe_backend='aiter'", ", moe_backend='triton'"),
+                    line + line.replace("aiter", "auto")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "MoE"):
+                suite.runtime_evidence(case, bad, {})
+
+    def test_aiter_experts_require_complete_target_and_draft_worker_inventories(self):
+        wk = "(Worker_TP0 pid=17) INFO 12-29 18:46:37 [utils.py:486] "
+        config = ("Initializing a V1 LLM engine (v0.36.0) with config: model='/m', "
+                  "speculative_config=SpeculativeConfig(method='mtp', model='/m', num_spec_tokens=3), "
+                  "kernel_config=KernelConfig(moe_backend='aiter')\n")
+        header = "  layer | count | backend | modules\n"
+        target = (wk + "Backends selected for Qwen4ExpForConditionalGeneration (/m):\n" + wk + header +
+                  wk + "  moe | 40 | CTTPAiterW4A8Method | "
+                  "language_model.model.layers.[0-39].mlp.experts.routed_experts\n")
+        draft = (wk + "Backends selected for Qwen4ExpMTP (/m):\n" + wk + header +
+                 wk + "  moe | 1 | HcuAiterInt8Experts [w=int8, a=int8] | "
+                 "model.layers.[0].mlp.experts.routed_experts\n")
+        spec = dict(target="CTTPAiterW4A8Method", layers=40, draft="HcuAiterInt8Experts")
+        case = dict(tp=2, mtp=3, moe_backend="aiter", aiter_experts=spec)
+        valid = target + draft
+        expected = dict(moe_backend="aiter", aiter_experts=spec)
+        for text in (valid, draft + target, valid.replace("\n", "\r\n")):
+            self.assertEqual(suite.runtime_evidence(case, config + text, {}), expected)
+        for impl, tag in (("HcuAiterInt8Experts", "int8"), ("CTChannelFp8Experts", "float8_e4m3fn")):
+            descriptor = f"{impl} [w={tag}, a={tag}]"
+            text = valid.replace("CTTPAiterW4A8Method", descriptor).replace(
+                "HcuAiterInt8Experts [w=int8, a=int8]", descriptor)
+            text = text.replace("| 40 |", "| 48 |").replace("[0-39]", "[0-47]")
+            selection = dict(target=impl, layers=48, draft=impl)
+            observed = suite.runtime_evidence(dict(case, aiter_experts=selection), config + text, {})
+            self.assertEqual(observed["aiter_experts"], selection)
+        for bad in ("", target, draft, valid + draft, target + draft.replace("pid=17", "pid=18"),
+                    valid.replace("Worker_TP0", "APIServer"), valid.replace("40 |", "39 |"),
+                    valid.replace("0-39", "1-40"), valid.replace("w=int8", "w=int4"),
+                    valid.replace("HcuAiterInt8Experts", "TritonExperts"),
+                    valid.replace("CTTPAiterW4A8Method", "UnquantizedFusedMoEMethod"),
+                    valid.replace("Qwen4ExpMTP", "Qwen4ExpForConditionalGeneration"),
+                    valid.replace("(/m)", "(/other)"), valid.replace("(/m):", "(/m) before loading failed:")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(suite.SuiteError, "AITER"):
+                suite.runtime_evidence(case, config + bad, {})
+
+    def test_aiter_experts_manifest_and_installed_plugin_before_launch(self):
+        from tools.vllm_runtime_versions import LINE_CARD, PLUGIN
+
+        spec = dict(target="CTTPAiterW4A8Method", layers=40, draft="HcuAiterInt8Experts")
+        case = dict(id="tp", path="checkpoint", tp=2, mtp=3, moe_backend="aiter", aiter_experts=spec)
+        version = json.loads(LINE_CARD.read_bytes())["targets"]["vllm"]["version"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"manifest.json"
+            for change in (dict(moe_backend="auto"), dict(mtp=2), dict(enable_expert_parallel=True),
+                           dict(pp=2), dict(pcp=2), dict(dcp=2), dict(aiter_experts=None),
+                           dict(aiter_experts=dict(spec, layers=True)),
+                           dict(aiter_experts=dict(spec, draft="TritonExperts")),
+                           dict(aiter_experts=dict(spec, target=""))):
+                path.write_text(json.dumps({"schema_version": 1, "models": [dict(case, **change)]}))
+                with self.subTest(change=change), self.assertRaises(suite.SuiteError):
+                    suite.load_models(path)
+            path.write_text(json.dumps({"schema_version": 1, "models": [case]}))
+            for plugin in (None, "0.0.1", version):
+                def installed(name):
+                    if name == PLUGIN and plugin is None:
+                        raise suite.importlib.metadata.PackageNotFoundError(name)
+                    return plugin if name == PLUGIN else version
+
+                with self.subTest(plugin=plugin), \
+                        patch.object(suite.importlib.metadata, "version", side_effect=installed), \
+                        patch.object(suite, "run_case", return_value={"gates": {}, "verdict": "PASS"}) as launch:
+                    code = suite.main(["--manifest", str(path), "--out", tmp, "--devices", "0,1"])
+                    self.assertEqual(code, int(plugin != version))
+                    self.assertEqual(launch.call_count, int(plugin == version))
+
+    def test_aiter_experts_gate_requires_matching_evidence_in_each_arm(self):
+        spec = dict(target="CTTPAiterW4A8Method", layers=40, draft="HcuAiterInt8Experts")
+        gates = dict.fromkeys((*suite.GATES, "aiter-experts"), "PASS")
+        arm = dict(gates=gates, runtime=dict(moe_backend="aiter", aiter_experts=spec))
+        self.assertEqual(suite._paired_gates(arm, arm)["aiter-experts"], "PASS")
+        for other in (dict(arm, runtime={}), dict(arm, gates=dict.fromkeys(suite.GATES, "PASS")),
+                      dict(arm, runtime=dict(aiter_experts=dict(spec, layers=39)))):
+            self.assertEqual(suite._paired_gates(arm, other)["aiter-experts"], "FAIL")
+
     def test_mtp_attention_requires_target_and_draft_rows(self):
         case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
         prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "
@@ -997,7 +1085,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             self.assertEqual("--trust-remote-code" in cmd, q4)
             if q4:
                 self.assertTrue(case["explicit_only"])
-            self.assertEqual("--enable-expert-parallel" in cmd, "27B" not in case["path"])
+            aiter = case["id"].endswith("-tp-aiter")
+            self.assertEqual("--enable-expert-parallel" in cmd, "27B" not in case["path"] and not aiter)
+            self.assertEqual("--moe-backend" in cmd, aiter)
+            if aiter:
+                self.assertTrue(case["explicit_only"])
+                self.assertEqual(cmd[cmd.index("--moe-backend") + 1], "aiter")
+                self.assertEqual(case["aiter_experts"]["layers"], 40 if q4 else 48)
             self.assertEqual(case["mtp"], 3)
             self.assertNotIn("--attention-backend", cmd)
 

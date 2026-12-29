@@ -141,6 +141,24 @@ def _register(dispatch_key):
     return _registered
 
 
+def _core_shuffled_indexer(config):
+    """Core V32 uses the same shuffled index keys for W4 and INT8 experts."""
+    quantization = getattr(config.model_config, "quantization", None)
+    if quantization == "hcu_channel_w4a8":
+        return True
+    if quantization != "compressed-tensors":
+        return False
+    # Do not claim the separate channel-FP8 model or a different KV reader.
+    attention = getattr(config, "attention_config", None)
+    backend = getattr(attention, "backend", None)
+    return (
+        getattr(getattr(config, "quant_config", None), "quant_format", None) == "int-quantized"
+        and getattr(backend, "name", backend) == "FLASHMLA_SPARSE"
+        and getattr(attention, "hisparse_config", None) is None
+        and getattr(getattr(config, "cache_config", None), "cache_dtype", None) == "fp8_ds_mla"
+    )
+
+
 def matches(config):
     model = config.model_config
     if ARCH in (getattr(model.hf_config, "architectures", None) or ()):
@@ -157,7 +175,7 @@ def matches(config):
                              "target_model_config", None)
             family = getattr(getattr(target, "hf_config", None), "model_type", None)
         if (family != "glm_moe_dsa"
-                or (not explicit_int4 and getattr(model, "quantization", None) != "hcu_channel_w4a8")
+                or (not explicit_int4 and not _core_shuffled_indexer(config))
                 or config.parallel_config.decode_context_parallel_size != 1):
             return False
     if (getattr(text, "index_n_heads", None), getattr(text, "index_head_dim", None),
@@ -197,8 +215,7 @@ def prepare(layer, config):
         or layer.use_fp4_cache or layer.quant_block_size != 128 or layer.scale_fmt != "ue8m0"
         or layer.candidate_blocks is not None or layer.candidate_block_size
         or layer.candidate_write or layer.dcp_world_size != 1
-        or (layer.use_pcp and (layer.skip_k_cache_insert
-            or config.model_config.quantization != "hcu_channel_w4a8"))
+        or (layer.use_pcp and (layer.skip_k_cache_insert or not _core_shuffled_indexer(config)))
     ):
         raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no candidate blocks or writes and Core K insertion for packed PCP")
     if layer.use_pcp:

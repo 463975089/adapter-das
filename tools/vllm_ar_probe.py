@@ -3,7 +3,8 @@
 
 Use torch.distributed.run --standalone --nproc_per_node=2 on a reserved pair.
 The raw vendor comparison needs its stock limit. The separate --adapter check
-exercises the official vLLM wrapper, including its normal fallback decision.
+checks admission in the official vLLM wrapper. Rejection here does not exercise
+the fallback collective. Use tools.vllm_tp_reduction --check-boundary for that.
 """
 import argparse
 from datetime import timedelta
@@ -65,7 +66,7 @@ def probe(comm, device, rank, limit):
         dist.all_reduce(ref)
         if not accepted:
             if not rank:
-                print(json.dumps({"bytes": size, "route": "fallback"}), flush=True)
+                print(json.dumps({"bytes": size, "aiter_admitted": False}), flush=True)
             continue
         output = comm.custom_all_reduce(x)
         assert output is not None and torch.equal(output, ref)

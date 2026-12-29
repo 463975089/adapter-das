@@ -234,22 +234,36 @@ def test_draft_keeps_packed_flashmla_backend(monkeypatch, explicit):
 
 
 @pytest.mark.parametrize("family", ["glm_moe_dsa", "deepseek_mtp"])
-def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family):
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family, quant):
     from hcu_adapter.bridges import vllm
     from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
     from hcu_adapter.infra import hcu_env
 
     text = NS(model_type=family, index_n_heads=32, index_head_dim=128, index_topk=2048)
     target = NS(hf_config=NS(model_type="glm_moe_dsa"))
-    model = NS(hf_config=text, hf_text_config=text, quantization="hcu_channel_w4a8")
+    model = NS(hf_config=text, hf_text_config=text, quantization=quant)
     parallel = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
     cfg = NS(model_config=model, parallel_config=parallel,
+             quant_config=NS(quant_format="int-quantized"),
+             attention_config=NS(backend=NS(name="FLASHMLA_SPARSE"), hisparse_config=None),
+             cache_config=NS(cache_dtype="fp8_ds_mla"),
              speculative_config=NS(target_model_config=target))
     monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx938"))
     monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
     assert indexer.matches(cfg)
     parallel.prefill_context_parallel_size = 8
     assert indexer.matches(cfg)
+    if quant == "compressed-tensors":
+        for obj, key, value in (
+            (cfg.quant_config, "quant_format", "float-quantized"),
+            (cfg.attention_config, "backend", "TRITON_MLA"),
+            (cfg.attention_config, "hisparse_config", object()),
+            (cfg.cache_config, "cache_dtype", "fp8_e4m3"),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(obj, key, value)
+                assert not indexer.matches(cfg)
     for obj, key, value in (
         (text, "index_topk", 1024), (text, "index_head_dim", 64),
         (text, "index_n_heads", 16), (model, "quantization", "fp8"),
