@@ -12,6 +12,7 @@
 # Segments (each independently timed out; all must pass):
 #   l0        structural gate (no GPU) -- fast fail before touching the card
 #   cpu       tests/test_ops_cpu.py            pure-torch contract paths
+#   coverage_model  PR SGLang BF16 service, CPU golden replay and chunk isolation
 #   hip_graph_leak  tests/adapter/test_hip_graph_heap_leak.py
 #             DTK 26.10 multi-stream HIP Graph host [heap] leak guard; always
 #             runs (not narrowed by L1_AFFECTED_FILE) so the platform
@@ -229,6 +230,10 @@ run_seg l0      300  env HCU_ADAPTER_HOST=none python3 ci/l0_gate.py
 # start, and with no host loaded the _cpu_process suites also skip their
 # clean-subprocess rerun: they already ARE the clean process).
 run_seg cpu     300  env HCU_ADAPTER_HOST=none python3 -m pytest tests/test_ops_cpu.py -q --no-header
+# The PR workflow supplies the fixture mount. Always run outside affected selection.
+if [[ -n ${L1_COVERAGE_ROOT:-} ]]; then
+    run_seg coverage_model 1200 python3 -I -S -u ci/coverage_model_smoke.py
+fi
 # Platform runtime guard (DTK 26.10 HIP Graph host [heap] leak): a standalone
 # segment keeps it out of the PR affected-test selection so every L1 run
 # observes it. WARN tier like the vendor wheel probe below: a real pytest
