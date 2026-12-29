@@ -66,7 +66,7 @@ def aiter_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
 
 def deepgemm_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables,
                              schedule_metadata, max_model_len, indices=None):
-    from hcu_adapter.kernels.vllm_paged_mqa_deepgemm import fp32_paged_mqa_logits
+    from hcu_adapter.kernels.vllm_paged_mqa_dtk import fp32_paged_mqa_logits
 
     return fp32_paged_mqa_logits(
         q, kv_cache, weights, context_lens, block_tables, schedule_metadata,

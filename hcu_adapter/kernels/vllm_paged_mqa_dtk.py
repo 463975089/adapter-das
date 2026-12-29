@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DTK non-MX paged MQA for row-major FP8 keys and page-tail scales."""
+"""DTK DeepGEMM non-MX paged MQA for row-major FP8 keys and page-tail scales."""
 from functools import lru_cache
 from inspect import signature
 

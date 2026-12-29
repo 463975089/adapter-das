@@ -8,7 +8,7 @@ import pytest
 from hcu_adapter._base import Missing
 from hcu_adapter.bridges import vllm_paged_mqa as api
 from hcu_adapter.infra import registry
-from hcu_adapter.kernels import vllm_paged_mqa_deepgemm as native
+from hcu_adapter.kernels import vllm_paged_mqa_dtk as native
 
 
 @pytest.mark.parametrize("mode", ["default", "enabled", "master_off", "op_off"])
