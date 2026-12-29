@@ -48,7 +48,9 @@ jobs:
     # 在本 job 里从 nightly 归档安装。候选镜像在 registry 内固定，
     # 换镜像只影响工具链版本，不改变版本戳规则。
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-ubuntu22.04-py3.12
+      # vLLM wheel 必须标成 manylinux_2_28；Ubuntu 22.04 的 glibc 2.35
+      # 会产生 too-recent symbols，因此整条 wheel 构建统一用 Rocky 8 (glibc 2.28)。
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
 
     env:
       PYPI_URL: ${{ vars.PYPI_URL }}
@@ -118,8 +120,13 @@ jobs:
           if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
             : "${RESOURCE_SERVER_URL:?RESOURCE_SERVER_URL is required to install AI LLVM}"
             wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
-            bash /tmp/hcu_llvm_installer.sh
+            yes | bash /tmp/hcu_llvm_installer.sh
             rm -f /tmp/hcu_llvm_installer.sh
+          fi
+          # OpenSSL vendored build (vLLM Rust frontend) needs Perl IPC::Cmd;
+          # Rocky8 minimal image ships it as a separate package.
+          if ! perl -MIPC::Cmd -e1 >/dev/null 2>&1; then
+            dnf install -y perl-IPC-Cmd
           fi
           export CARGO_HOME="$HOME/.cargo"
           export RUSTUP_HOME="$HOME/.rustup"
