@@ -52,6 +52,7 @@ SWITCHES = {
     "hy4_indexpool_topk": ("Candidate Flash coarse Top511 via LightOp ragged Top512; fresh-process Torch fallback", None),
     "vllm_scaled_mm": ("vLLM LightOp FP8/INT8 execution bridge; startup Triton fallback", None),
     "vllm_empty_linear": ("vLLM 0.36 empty linear batch output shape", None),
+    "vllm_sampling": ("vLLM speculative sampling workspace during extensible KV warmup", None),
     "w4a8_contiguous_gemm": ("Optional DTK W4A8 HIPC COV5 ABI repair (startup only)", None),
     "vllm_dsv41_channel_fp8": ("vLLM V4.1 channel-FP8 config registration; fresh-process stock fallback", "HCU_VLLM_DSV41_CHANNEL_FP8_IMPL"),
     "vllm_ct_w4a8": ("vLLM V4.1 CT W4A8 config registration; fresh-process stock fallback", "HCU_VLLM_CT_W4A8_IMPL"),

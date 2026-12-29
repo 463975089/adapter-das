@@ -182,6 +182,23 @@ cat /sys/class/infiniband/mlx5_1/ports/1/counters/port_rcv_data >"$RUN/rdma.afte
 Mooncake 还要求每个 D 引擎消费外部 KV。单次回执允许其他引擎空闲，
 沿用 `--expected-decode-engines` 单独核对上报的引擎集合。
 
+### 可扩展 KV cache 与推测采样显存
+
+使用同一份权重分别测 eager 和默认图。运行前确认两张卡空闲，并把模型根目录改成
+本机的实际目录。保留默认并发参数，以便覆盖预热中完整的草稿验证批次。
+
+```bash
+python -B -m tools.vllm_model_suite q35-int8-tp2-ep-mtp3-fa \
+  --manifest tests/manifests/vllm_q35_mtp_v036.json --devices 0,1 \
+  --out "$PWD/q35-sampling-$(date +%s)" --model-root /model --compare-graphs
+```
+
+检查两份服务日志的 `Memory after warmup` 和 `GPU KV cache size`。确认主干与草稿
+都使用 FLASH_ATTN，核对各个草稿位置的接受数、工具、长请求以及配对 G5。
+预热显存留量由词表大小、调度上限和 Core 的验证分块共同决定。仅调整可扩展 KV
+使用的峰值下限，不修改采样参数。留量增加时可用 KV 容量可能下降。对照时可用
+`HCU_DISABLE_OPS=vllm_sampling` 关闭这项调整，常规启动不需要额外开关。
+
 ### GLM-5.3-Flash 的前端对照
 
 GLM-5.3-Flash 的模板即使收到 `enable_thinking=false` 也会产生思考段。

@@ -820,6 +820,14 @@ Qwen3.5 的本地 FA + MTP3 单独点选 `q35-bf-tp2-ep-mtp3-fa` 或
 单卡可由 `EngineCore` 打印层表，多卡查看 `Worker`，不得跨进程拼接证据。
 视觉塔的 FLASH_ATTN、线性注意力的 GDN_ATTN、CLI 参数和包已安装都不能单独证明这一点。
 核验层表之后还要检查三个位置的草稿接受数、工具响应、eager 与默认图对照。
+
+启用可扩展 KV cache 和推测解码时，先用模型默认并发复现。若预热在
+`apply_top_k_top_p_pytorch` 的排序阶段 OOM，核对实际验证行数、词表宽度和
+Core 的分块上限。仅在 PyTorch 回退路径预留大批次排序空间，由 Core 决定各 rank
+可提交的 KV 块数。保留已有的较大峰值、显式 KV 预算和原生 Triton 路径。
+不要拆分采样批次。按行切分可改变 top-p 边界的掩码。用独立进程验证总控和
+`HCU_DISABLE_OPS=vllm_sampling`，记录预热后的临时显存和实际 KV 容量。
+限制 `--max-num-seqs 64` 的对照单独报告，不能替代原始默认配置。
 层表证明后端选择，底层本地 FA 的 BHSD、BSHD 及换输入图回放另查 Plugin 设备测试。
 
 稠密 GEMM 先用无额外参数的官方路径做对照。显式切换使用 `--linear-backend boltops`，

@@ -21,6 +21,102 @@ def test_empty_registry_preserves_default_and_config_identity():
     assert registry.localize_kv_cache_config(config, cache) is cache
 
 
+def _sampling_worker():
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=True, kv_cache_memory_bytes=None),
+        vllm_config=SimpleNamespace(num_scheduled_spec_tokens=3),
+        peak_activation_memory=4 << 30,
+        model_runner=SimpleNamespace(
+            is_last_pp_rank=True, is_pooling_model=False, vocab_size=248320,
+            max_num_reqs=256, max_num_tokens=2048,
+        ),
+    )
+
+
+@pytest.mark.parametrize("triton,supported,limit", [
+    (True, True, 0), (True, False, 1081), (False, False, 1081),
+])
+def test_sort_budget_follows_core_dispatch(monkeypatch, triton, supported, limit):
+    from hcu_adapter.bridges import vllm_sampling as sampling
+
+    calls = []
+
+    def supported_vocab(vocab):
+        calls.append(("triton", vocab))
+        return supported
+
+    def chunk_rows(vocab):
+        calls.append(("chunk", vocab))
+        return 1081
+
+    sampler = SimpleNamespace(HAS_TRITON=triton)
+    if triton:
+        sampler.topk_topp_triton = SimpleNamespace(is_supported=supported_vocab)
+    monkeypatch.setitem(sys.modules, "vllm.v1.sample.ops", SimpleNamespace(topk_topp_sampler=sampler))
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.spec_decode.rejection_sampler",
+                        SimpleNamespace(get_max_chunk_logits=chunk_rows))
+    assert sampling._sort_chunk_limit(248320) == limit
+    expected = [("triton", 248320)] if triton else []
+    if limit:
+        expected.append(("chunk", 248320))
+    assert calls == expected
+
+
+def test_sampling_budget_bounds_warmup_without_changing_sampler(monkeypatch):
+    from hcu_adapter.bridges import vllm_sampling as sampling
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    worker = _sampling_worker()
+    runner = worker.model_runner
+    monkeypatch.setattr(sampling, "_sort_chunk_limit", lambda vocab: 1081)
+    sampling.reserve_sampling_workspace(worker)
+    assert worker.peak_activation_memory == 1024 * runner.vocab_size * 40
+    assert runner.max_num_reqs == 256 and runner.max_num_tokens == 2048
+    assert worker.cache_config.kv_cache_memory_bytes is None
+    worker.peak_activation_memory = 0
+    runner.max_num_tokens = 512
+    sampling.reserve_sampling_workspace(worker)
+    assert worker.peak_activation_memory == 512 * runner.vocab_size * 40
+    worker.peak_activation_memory = 0
+    monkeypatch.setattr(sampling, "_sort_chunk_limit", lambda vocab: 300)
+    sampling.reserve_sampling_workspace(worker)
+    assert worker.peak_activation_memory == 300 * runner.vocab_size * 40
+
+
+@pytest.mark.parametrize("case", ["off", "disabled", "fixed", "legacy", "pooling", "pp",
+                                 "no_draft", "triton", "small", "larger_profile"])
+def test_sampling_budget_preserves_upstream_paths(monkeypatch, case):
+    from hcu_adapter.bridges import vllm_sampling as sampling
+
+    worker = _sampling_worker()
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if case == "off" else "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_sampling" if case == "disabled" else "")
+    if case == "fixed":
+        worker.cache_config.kv_cache_memory_bytes = 1 << 30
+    if case == "legacy":
+        worker.cache_config.enable_extensible_kv_cache = False
+    if case == "pooling":
+        worker.model_runner.is_pooling_model = True
+    if case == "pp":
+        worker.model_runner.is_last_pp_rank = False
+    if case == "no_draft":
+        worker.vllm_config.num_scheduled_spec_tokens = 0
+    if case == "small":
+        worker.model_runner.max_num_reqs = 64
+    if case == "larger_profile":
+        worker.peak_activation_memory = 12 << 30
+    old = worker.peak_activation_memory
+
+    def limit(vocab):
+        assert case in ("small", "larger_profile", "triton")
+        return 0 if case == "triton" else 1081
+
+    monkeypatch.setattr(sampling, "_sort_chunk_limit", limit)
+    sampling.reserve_sampling_workspace(worker)
+    assert worker.peak_activation_memory == old
+
+
 def test_owner_registration_is_atomic_and_idempotent():
     pick = lambda config: 'extension.Builder'
     transform = lambda config, cache: cache
