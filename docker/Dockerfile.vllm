@@ -70,7 +70,7 @@ ARG ADAPTER_VERSION=
 COPY packaging/hcu-adapter/VERSION /tmp/hcu-adapter-version
 COPY ci/line_card.json /tmp/line_card.json
 
-# 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
+# 1) 先装多媒体 aux 组（torchvision、torchaudio、torchcodec），torch/triton 与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
 #    版本钉死（PEP 440 的 ==<VERSION 公共版本> 会匹配 <版本>+dtk... 构建并取最新）；
 #    后续层也钉同一公共版本，避免依赖冲突时 resolver 回退到其他线路的旧 hcu-adapter。
