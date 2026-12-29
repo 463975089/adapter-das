@@ -388,6 +388,25 @@ class LongSuffixTests(unittest.TestCase):
             with self.subTest(raw=wrong), self.assertRaises(ValueError):
                 probe._dcp_launch(wrong, "r1", 8000, 2, "aiter")
 
+    def test_long_suffix_normalizes_only_the_cli_attention_backend(self):
+        for actual in ("FLASHMLA", "TRITON_MLA"):
+            for requested in ("auto", "AuTo", actual.lower(), actual.title()):
+                with self.subTest(requested=requested, actual=actual):
+                    log = self.startup(attention=actual, attention_backend=requested)
+                    launch = probe._dcp_launch(log, "r1", 8000, 2, "aiter")
+                    self.assertEqual(launch["attention"], actual)
+
+        auto = self.startup(attention="FLASHMLA", attention_backend="auto")
+        for wrong in (
+            self.startup(attention="FLASHMLA", attention_backend="flash_mla"),
+            self.startup(attention="FLASHMLA", attention_backend="triton_mla"),
+            self.startup(attention="flashmla", attention_backend="flashmla"),
+            self.startup(attention="FLASHMLA_SPARSE", attention_backend="auto"),
+            auto.replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+        ):
+            with self.subTest(log=wrong), self.assertRaises(ValueError):
+                probe._dcp_launch(wrong, "r1", 8000, 2, "aiter")
+
     def test_long_suffix_decode_budget(self):
         # The prefill yields one token. The last verification can be trimmed,
         # and a pending async dispatch need not yield a completed draft.

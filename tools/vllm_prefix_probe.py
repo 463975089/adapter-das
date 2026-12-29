@@ -215,10 +215,13 @@ def _dcp_launch(log, model, port, tp, backend):
     kv = re.findall(r"\bkv_cache_dtype=([^,\s)]+)", config)
     if kv not in (["auto"], ["bfloat16"]) or options.get("kv_cache_dtype", "auto") not in ("auto", "bfloat16"):
         raise ValueError("DCP dense MLA probe requires auto or BF16 KV")
-    # Resolve automatic selection from the actual target and MTP layer table.
-    # An explicit CLI request must agree with both rows, including the draft.
+    # Startup logs the raw CLI string before AttentionConfig validates it.
+    # Normalize only that request. Both worker rows must retain Core's names.
+    requested_attention = options.get("attention_backend")
+    if isinstance(requested_attention, str):
+        requested_attention = None if requested_attention.lower() == "auto" else requested_attention.upper()
     attention = suite._attention_evidence(
-        text, options.get("attention_backend"), mtp=True, dense_mla=True,
+        text, requested_attention, mtp=True, dense_mla=True,
         worker_pids=groups["worker_pids"],
     )
     return dict(vllm=version, tp=tp, ep=tp, dcp=2, workers=len(groups["worker_pids"]),
