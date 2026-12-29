@@ -69,6 +69,13 @@ MANYLINUX_EXCLUDES = (
     "libibverbs*",
     "libnl*",
 )
+# auditwheel only needs the build/runtime search path, not the caller's full
+# environment (which may contain CI tokens or other credentials).
+_AUDITWHEEL_ENV_KEYS = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+    "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+)
 
 
 def auditwheel_environment(env):
@@ -114,7 +121,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("wheels", nargs="+", type=Path)
     args = parser.parse_args(argv)
-    env = os.environ.copy()
+    env = {}
+    for key in _AUDITWHEEL_ENV_KEYS:
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
     for wheel in args.wheels:
         repaired = repair(wheel, env)
         print(f"Repaired {repaired}", flush=True)
