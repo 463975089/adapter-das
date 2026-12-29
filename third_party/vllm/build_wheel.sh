@@ -68,14 +68,14 @@ export CARGO_HOME="$HOME/.cargo"
 export RUSTUP_HOME="$HOME/.rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.95.0
+export RUSTUP_DIST_SERVER=https://rsproxy.cn
 if [[ ! -x "$CARGO_HOME/bin/rustup" ]]; then
-  # Tuna mirrors the rustup-init binary; use static.rust-lang.org for the
-  # toolchain itself.
+  # Tuna mirrors the rustup-init binary; rsproxy.cn carries the versioned
+  # channel files (Tuna only has stable/beta/nightly aliases).
   wget -q -O /tmp/rustup-init \
     "https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
   chmod +x /tmp/rustup-init
-  RUSTUP_DIST_SERVER=https://static.rust-lang.org \
-    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0
+  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0
 fi
 rustup toolchain install 1.95.0 --profile minimal
 rustc --version
