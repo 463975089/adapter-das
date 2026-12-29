@@ -219,6 +219,7 @@ def _dcp_launch(log, model, port, tp, backend):
     # An explicit CLI request must agree with both rows, including the draft.
     attention = suite._attention_evidence(
         text, options.get("attention_backend"), mtp=True, dense_mla=True,
+        worker_pids=groups["worker_pids"],
     )
     return dict(vllm=version, tp=tp, ep=tp, dcp=2, workers=len(groups["worker_pids"]),
                 dcp_comm_backend=groups["dcp_comm_backend"], max_seq_len=int(limit[1]),
@@ -344,18 +345,18 @@ def _dcp_long_suffix(base, model, port, log, tp, backend, generate):
         ok = block == new_block and delta == dict(completed=1, queries=len(tokens), hits=hit, device=hit,
                                                  computed=len(tokens) - hit, external=0, preemptions=0)
         item = dict(delta=delta, expected_hits=hit)
+        drafts = int(metrics.speculative_deltas(stats, current, 3)[metrics.DRAFTS])
+        item["mtp"] = dict(drafts=drafts, **metrics.draft_position_deltas(
+            stats, current, 3, require_all_accepted=False))
+        # Each request samples its first token during prefill. Core counts
+        # accepts before trimming the final step, so only its accepted prefix
+        # can exceed the remaining output budget.
+        budget = traffic["output_tokens"] - 1
+        accepted = item["mtp"]["accepted_by_position"]
+        ok &= budget <= drafts + sum(accepted) <= budget + sum(n > 0 for n in accepted)
         if index == 1:
             window = item["graph_window"] = suite.probe_graph_window(before, previous)
             _dcp_log(before, previous, model, tp, 1, window)
-            drafts = int(metrics.speculative_deltas(stats, current, 3)[metrics.DRAFTS])
-            item["mtp"] = dict(drafts=drafts, **metrics.draft_position_deltas(
-                stats, current, 3, require_all_accepted=False))
-            # Prefill samples the first token. Each completed MTP step produces
-            # one token plus accepts. Core counts accepts before truncating the
-            # final step, which cannot discard more than its accepted prefix.
-            budget = traffic["output_tokens"] - 1
-            accepted = item["mtp"]["accepted_by_position"]
-            ok &= budget <= drafts + sum(accepted) <= budget + sum(n > 0 for n in accepted)
             # Async can dispatch ahead of the last settled draft. Core reserves
             # at least one output token per outstanding step, even on rejection.
             max_full = min(budget, drafts + launch["max_in_flight"] - 1)

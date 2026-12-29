@@ -1143,6 +1143,13 @@ PyNCCL 的实际调用、上下界数值及改变输入后的图重放。前两�
    所有模型的默认图组均由 Core 解析模式，Python 仅追加 `--cudagraph-metrics` 采集统计，Rust 另接 Worker 观测。普通 MTP 沿用主干配置，保留用户显式覆盖。对照 `FULL_AND_PIECEWISE` 时，核对同一请求窗口内的 FULL、PIECEWISE 和 NONE 次数，单列后端降级。新增模型清单须通过 `test_graph_observation_preserves_core_defaults_across_model_manifests`，硬件验收另跑 G5。
 3. 每个主要模型族先走默认图模式，再用相同权重、输入、预算、并行度做 eager 对照。Adapter 仓库运行 `python -m tools.vllm_model_suite --compare-graphs --manifest tests/manifests/vllm_frontends_v036.json --model-root /llm-models-2 --out results/graphs`。默认进程仅加官方 `--cudagraph-metrics` 采集证据。短预填充、解码、变更输入和长请求都要测。核对捕获完成、实际运行模式、FULL/PIECEWISE 调度计数和输出。降级、仅完成捕获、超时或缺少指标均须单列，不得计为双模式通过。统计反映调度次数，不能当作底层 HIP 图 launch 次数。
 4. MR 分开列出实际运行命令、硬件、两仓提交、对应结果与限制。HumanEval 32 题保留题号级记录，分数变化必须回查。算子图重放、模型图调度、端到端精度是三种独立证据。
+- DCP2 长后缀的 8 次请求各自按输出预算、草稿步数与各位置接受量核对 MTP。
+  只对两次同盐追加检查图调度，异步提前调度不能计入已接受草稿。主干和草稿的
+  注意力层表必须来自本轮 TP 和 EP 进程组中同名、同 PID 的同一个 Worker。
+  生成 64 个 token 却记录接受 339 个、借用其他 PID 或 EngineCore 的表都要拒绝。
+- 整模精度按同一版本、同一服务的 EvalScope HumanEval/0–31 单独记录。启动探针
+  和重复问答只计为冒烟测试。多机 mp 关停逐节点核对 Worker 退出、日志与显存，
+  任一节点升级到 SIGKILL 即判退出失败，即使各节点主进程都返回 0。
 5. `--max-model-len -1` 和 `auto` 由官方做容量适配。普通启动可省略长度。专项验证分别覆盖完整上下文可容纳、受限 KV 池缩短、可扩展 KV 预热后二次计算。核对引擎决策、`/v1/models` 的最终正整数和长请求。用 Adapter 的 `python -m tools.vllm_model_suite --manifest tests/manifests/vllm_autofit_v036.json --model-root /models --out results/autofit`，只在缩短用例中单独施加 2 GiB KV 上限。
 
 6. 运行 L2 前同时核对 CLI 路径、脚本实际使用的 Python 和 wheel 来源。复制虚拟环境会留下旧解释器路径。将不匹配的结果单独记录并重跑。

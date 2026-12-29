@@ -528,7 +528,8 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
-def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False):
+def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False,
+                        worker_pids=None):
     """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
         r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
@@ -541,6 +542,7 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
         r"(mtp_block\.)?self_attn(?:\.attn|\.mla_attn(?:\.mla_attn)?)?(?=\s*(?:,|$))"
     )
     workers = {}
+    identities = {f"{name} pid={pid}" for name, pid in (worker_pids or {}).items()}
     tagged = False
     packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
@@ -556,6 +558,8 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
             hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
             role = "draft" if match[2] or hybrid_draft else "target"
             if dense_mla:
+                if worker not in identities:
+                    raise SuiteError("DCP attention requires a worker from this engine's TP+EP groups")
                 if backend not in ("FLASHMLA", "TRITON_MLA") or dtype not in ("", "bfloat16"):
                     raise SuiteError("DCP requires dense BF16 MLA on target and draft")
                 if expected is None:

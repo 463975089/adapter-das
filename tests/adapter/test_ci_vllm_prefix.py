@@ -273,7 +273,8 @@ class LongSuffixTests(unittest.TestCase):
                 "(Worker_TP1_DCP1_EP1 pid=14) INFO model loaded\n"
                 "Graph capturing finished in 2 secs\nINFO:     Started server process [11]\n")
 
-    def replay(self, fault="", *, tp=2, backend=None, full=2, steps=2, accepted=None, startup=None):
+    def replay(self, fault="", *, tp=2, backend=None, full=2, steps=2, accepted=None, startup=None,
+               extra_drafts=None):
         log = Mock()
         raw = self.startup(**(startup or {})).replace("DCP1_EP1", "DCP0_EP1" if fault == "worker" else "DCP1_EP1")
         log.read_bytes.side_effect = lambda: raw.encode()
@@ -288,7 +289,13 @@ class LongSuffixTests(unittest.TestCase):
             snapshots += 1
             # A foreign final scrape can preserve all prefix and request totals.
             drafts = steps * n + int(fault == "final" and snapshots == 10)
+            if extra_drafts and n >= extra_drafts[0]:
+                drafts += extra_drafts[1]
             positions = [drafts] * 3 if accepted is None else [count * n for count in accepted]
+            if fault == "positions" and n == 3:
+                # A bad cold replay followed by a compensating one. Totals are unchanged.
+                positions[0] -= 1
+                positions[2] += 1
             counters = dict(prefix_cache_hits_total=hits, prefix_cache_queries_total=queries,
                             request_generation_tokens_count=n, request_generation_tokens_sum=8 * n,
                             request_prefill_kv_computed_tokens_count=n,
@@ -346,6 +353,9 @@ class LongSuffixTests(unittest.TestCase):
         self.assertEqual(result["traffic"]["requests"], 8)
         for row, replay in zip(result["rounds"], (640, 768), strict=True):
             self.assertEqual(row["prefix"]["hits"], [0, 512, 0, replay])
+            for index, req in enumerate(row["requests"]):
+                self.assertEqual(req["mtp"]["accepted_by_position"], [2, 2, 2])
+                self.assertEqual("graph_window" in req, index == 1)
             window = row["requests"][1]["graph_window"]
             self.assertEqual(suite.recheck_probe_window(raw, window), window)
         for fault in ("none", "padding", "decode", "computed"):
@@ -393,6 +403,29 @@ class LongSuffixTests(unittest.TestCase):
                      dict(full=3, steps=3), dict(full=6, steps=6, accepted=[3, 0, 0])):
             with self.subTest(opts=opts):
                 self.assertEqual(self.replay(**opts)[0]["verdict"], "FAIL")
+
+    def test_long_suffix_checks_mtp_outside_both_graph_windows(self):
+        # Each round has a primer, warm append, new salt and original-salt replay.
+        for request, extra in [(1, 97), *((n, 1) for n in (1, 3, 4, 5, 7, 8))]:
+            with self.subTest(request=request, extra=extra):
+                result, _ = self.replay(extra_drafts=(request, extra))
+                self.assertEqual(result["traffic"]["output_tokens"], 64)
+                self.assertEqual(result["mtp"]["accepted_tokens"], 48 + 3 * extra)
+                self.assertEqual(result["verdict"], "FAIL")
+                rows = [r for row in result["rounds"] for r in row["requests"]]
+                self.assertEqual([i for i, r in enumerate(rows, 1) if r["verdict"] == "FAIL"], [request])
+        with self.assertRaisesRegex(ValueError, "inconsistent draft counters"):
+            self.replay("positions")
+
+    def test_long_suffix_attention_requires_the_dcp_worker_identity(self):
+        worker = "Worker_TP0_DCP0_EP0 pid=13"
+        raw = self.startup() + f"({worker}) INFO model loaded\n"
+        second = raw.replace(f"({worker}) INFO attention", "(Worker_TP1_DCP1_EP1 pid=14) INFO attention")
+        self.assertEqual(probe._dcp_launch(second, "r1", 8000, 2, "aiter")["attention"], "TRITON_MLA")
+        for foreign in ("Worker pid=19", "Worker pid=13", "EngineCore pid=12"):
+            with self.subTest(foreign=foreign), self.assertRaises(ValueError):
+                probe._dcp_launch(raw.replace(f"({worker}) INFO attention", f"({foreign}) INFO attention"),
+                                  "r1", 8000, 2, "aiter")
 
     def test_long_suffix_rejects_unrelated_evidence_and_mixed_modes(self):
         for opts in (dict(fault="pid"), dict(fault="worker"), dict(fault="final"), dict(tp=8), dict(backend="triton"),
