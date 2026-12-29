@@ -9,7 +9,7 @@ other nonempty inputs retain native CT apply. Empty rows remain local.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, wraps
 from math import prod
 from types import MethodType
 
@@ -23,6 +23,7 @@ from vllm.model_executor.kernels.linear.int8.aiter import (
 from vllm.model_executor.kernels.linear.int8.triton import (
     TritonInt8LinearKernel,
 )
+from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -58,15 +59,29 @@ def _apply_int8_flattened(fn, x):
 
 @lru_cache(maxsize=3)
 def _empty_safe_forward(forward):
-    return bind_native(forward, {"apply_flattened": _apply_int8_flattened})
+    native = bind_native(forward, {"apply_flattened": _apply_int8_flattened})
+
+    @wraps(forward)
+    def dispatch(self, *args, **kwargs):
+        # A later class-level wrapper must still see calls to finalized layers.
+        current = type(self).forward
+        return (native if current is forward else current)(self, *args, **kwargs)
+
+    return dispatch
 
 
 def _bind_empty_rows(layer):
     # Preserve Core's bias, TP collectives and return protocol. Do not replace
     # class methods, external wrappers or a previous binding on reload.
     forward = getattr(getattr(layer, "forward", None), "__func__", None)
-    if forward in (ReplicatedLinear.forward, ColumnParallelLinear.forward, RowParallelLinear.forward):
-        layer.forward = MethodType(_empty_safe_forward(forward), layer)
+    # Class attributes may already point at a wrapper. functools.wraps copies
+    # the name and module, but not the function's defining namespace.
+    if (getattr(forward, "__globals__", None) is not vars(linear)
+            or hasattr(forward, "__wrapped__")
+            or forward not in (ReplicatedLinear.forward, ColumnParallelLinear.forward,
+                               RowParallelLinear.forward)):
+        return
+    layer.forward = MethodType(_empty_safe_forward(forward), layer)
 
 
 @dataclass(frozen=True)

@@ -3,15 +3,18 @@
 import argparse
 import hashlib
 import json
+import re
+import secrets
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from tools.vllm_evalscope import inspect_speculative
+from tools.vllm_evalscope import _chat_window, _check_frontend, inspect_speculative
+from tools.vllm_metric_window import snapshot, verify_pair
 from tools.vllm_model_suite import graph_evidence, http_json
-from tools.vllm_parallel_profile import PROFILES, check_layout, resolve_graph_mode
+from tools.vllm_parallel_profile import PROFILES, _startup, check_layout, resolve_graph_mode
 
 
 def log_checkpoint(text):
@@ -31,6 +34,24 @@ def _receipt(index, result):
 
 def _indices(engines):
     return range(51, 51 + 2 * engines), range(max(4, engines * 3))
+
+
+def _check_port(log, port):
+    if type(port) is not int or not 1 <= port <= 65535 or _startup(log).get("port", 8000) != port:
+        raise ValueError("probe port does not match server startup")
+
+
+def _check_requests(prefix, delta, run, engines):
+    warmup, measured = _indices(engines)
+    window = _chat_window(delta, len(measured), check_source=True)
+    if window["verdict"] != "PASS":
+        raise ValueError("unexpected requests in probe window")
+    for log, indices in ((prefix, warmup), (delta, measured)):
+        tags = re.findall(r'"POST /v1/chat/completions\?hcu_probe=' + run
+                          + r'\.([0-9]+) HTTP/[\d.]+" 200\b', log)
+        if sorted(tags) != sorted(map(str, indices)):
+            raise ValueError("missing, duplicate or foreign probe request")
+    return window
 
 
 def _verify_answers(answers, start, engines):
@@ -77,6 +98,12 @@ def verify(log, out, model, layout, size, width):
     if answers.get("metrics_sha256") != {k: hashlib.sha256(v).hexdigest() for k, v in scrapes.items()}:
         raise ValueError("missing or changed metric receipts; repeat the measurement in a fresh directory")
     verified = _verify_answers(answers, start, engines)
+    _check_port(prefix, answers.get("port"))
+    run = verify_pair(prefix, log, scrapes["before"], scrapes["after"])
+    if answers.get("metric_round") != run:
+        raise ValueError("answer receipts do not match the metric round")
+    delta = log[len(prefix):]
+    window = _check_requests(prefix, delta, run, engines)
     spec = inspect_speculative(
         scrapes.values(), model=model, draft_width=width,
         expected_decode_engines=engines, require_active_decode_engines=True,
@@ -86,27 +113,32 @@ def verify(log, out, model, layout, size, width):
     graph = graph_evidence(log, previous_log=prefix, expected_mode=mode)
     if graph["verdict"] != "PASS":
         raise ValueError("missing measured graph dispatch")
-    return dict(layout=layout, size=size, model=model, spec=spec, graphs=graph,
+    _check_frontend("python", prefix, delta, window, graph)
+    return dict(layout=layout, size=size, model=model, spec=spec, graphs=graph, metric_round=run,
                 core_pcp_restriction=override, **verified)
 
 
 def measure(base, server_log, out, model, engines):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    port = urlsplit(base).port
+    _check_port(server_log.read_text(encoding="utf-8", errors="replace"), port)
+    run = secrets.token_hex(16)
 
-    def snapshot(name):
-        with opener.open(base + "/metrics", timeout=30) as response:
-            data = response.read()
+    def capture(name):
+        data, log = snapshot(base, server_log, name, run)
         (out / name).write_bytes(data)
-        return hashlib.sha256(data).hexdigest()
+        answers["metrics_sha256"][name] = hashlib.sha256(data).hexdigest()
+        return log_checkpoint(log)
 
     def request(i):
         value = str(316782 + i)
         prompt = ("无关内容。" * (2048 if i == 0 else i % 15)
                   + f"本次核验编号是 {value}。只输出该六位核验编号，不要解释。")
         try:
-            result = http_json(base, "/v1/chat/completions", dict(
+            result = http_json(base, f"/v1/chat/completions?hcu_probe={run}.{i}", dict(
                 model=model, messages=[dict(role="user", content=prompt)], max_tokens=2048,
                 seed=42 + i, chat_template_kwargs={"enable_thinking": True}), timeout=420)
+            if result.get("model") != model:
+                raise ValueError("unexpected response model")
             return _receipt(i, result)
         except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             # A failed future would stop pool.map and discard adjacent receipts.
@@ -116,17 +148,15 @@ def measure(base, server_log, out, model, engines):
     with ThreadPoolExecutor(max_workers=min(16, 2 * engines + 2)) as pool:
         # Initialize all engine counters, then separate warmup and measured tables.
         warmup, measured = _indices(engines)
-        answers = dict(warmup=list(pool.map(request, warmup)), metrics_sha256={})
+        answers = dict(port=port, metric_round=run, warmup=list(pool.map(request, warmup)), metrics_sha256={})
         try:
             time.sleep(16)
-            answers["metrics_sha256"]["before"] = snapshot("before")
-            start = log_checkpoint(server_log.read_text(encoding="utf-8", errors="replace"))
+            start = capture("before")
             (out / "checkpoint.json").write_text(json.dumps(start), encoding="utf-8")
             answers["checkpoint"] = start
             answers["measured"] = list(pool.map(request, measured))
             time.sleep(18)
-            answers["metrics_sha256"]["after"] = snapshot("after")
-            answers["end"] = log_checkpoint(server_log.read_text(encoding="utf-8", errors="replace"))
+            answers["end"] = capture("after")
         finally:
             (out / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
 

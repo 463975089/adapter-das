@@ -63,8 +63,20 @@ EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅�
 没有结束位置的旧记录不能用于新版回放，保留原始在线结果并重新采样。
 每次采样由探针把 `before` 和 `after` 原始字节的 SHA-256 写入同一份
 `answers.json` 的 `metrics_sha256`。缺失或不匹配须重新采集，不得事后补摘要。
+同时对照访问日志的同轮标记、实际端口、预热与正式请求编号、前端和图表进程。
+即使模型、引擎数、输出长度一致，混用其他服务或另一轮的日志和指标也必须失败。
+EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server-log "$LOG" --out "$WINDOW"`，
+只提交该轮请求，等图表和指标刷新后用同样参数执行 `after`。保留访问日志。
+下面示例的日志和指标均指工具生成的 `evalgraph.before/after`、`eval.before/after`。
+普通 Mooncake 联合验收加 `--prefill-logs P_BEFORE P_AFTER`，分层 MTP 用
+`--layerwise-mtp`。P 和 D 的 before 使用同一轮号，第二端用 `--round` 指定第一端
+输出的轮号。各自留存独立证据，不得把一端的快照重复用于另一端。
+只有 curl 抓取的独立指标可供预检，不能替代联合验收的原始快照。
 单个请求超时应保留其他编号、结束指标和可用日志边界，失败项只记编号和错误类型。
 禁止删掉失败项后重算通过率。GSM8K 的独立观测失败与 L2 结果分开报告。
+INT8 空行修复只绑定 Core 原始 Linear 实现。覆盖类级 `forward` 在层构造前后
+被包装及恢复的情况，包含带或不带 `functools.wraps` 的包装、继承和重复加载。
+保留外部包装的调用路径，并以 `test_int8_empty_layer_contract.py` 验证。
 图统计必须逐行检查模式、正整数计数和填充关系。Rust 每条记录只含一个批次，
 同一 DP 的输出 rank 和进程须稳定。合法双图记录后混入一行坏数据也必须失败。
 区分截断、空答和编号错误。缺少输出证据的旧记录须重测，不得用 HTTP 200 代替。

@@ -30,6 +30,33 @@ DeepEP 管理器或 Mooncake 初始化 rank 不符都会失败。此处只验证
 `tools.vllm_mooncake_probe` 对照代理和直连请求，并核对两端 RDMA 计数、传输结果和图分派。
 这一检查不适用于 DSpark 的分层连接器或独立单机 HumanEval。
 
+### 同一服务的日志和指标
+
+联合验收从同一端口读取 Prometheus 原始字节，再用一次只读的
+`GET /v1/models` 把阶段、轮号和摘要写入该服务的访问日志。保持访问日志开启。
+不改模型提示、采样参数或服务启动选项。工具只向本机回环端口采集。
+如服务端口为 8000，可省略 `--port`。每轮使用新目录。日志与指标应保留在受信环境内。
+
+在预热完成、服务空闲且统计刷新后执行。设置 `SERVER_LOG` 为该服务从启动开始的完整日志。
+
+```bash
+WINDOW=$(mktemp -d)
+python -m tools.vllm_metric_window before --server-log "$SERVER_LOG" --out "$WINDOW"
+```
+
+仅在这个窗口中发起计分请求。等待请求结束、指标和图表刷新后执行。
+
+```bash
+python -m tools.vllm_metric_window after --server-log "$SERVER_LOG" --out "$WINDOW"
+```
+
+生成的 `eval.before`、`eval.after` 对应 `evalgraph.before`、`evalgraph.after`。
+双节点时在首端记录第一条命令打印的轮号，在另一端的 before 命令增加
+`--round "$ROUND"`，两端各用自己的目录、端口和服务日志。两端都完成 before
+再开始评测。下文用 `p.before` 和 `pgraph.before` 表示 P 端两类文件，
+D 端和 after 同理。只有原始抓取、没有访问标记的旧记录须重新采集。
+这些检查用于防止混用历史数据，不能对抗能改写全部日志与原始记录的操作者。
+
 ### 分层 MTP 的双节点评测
 
 在不接收其他请求的服务上，先给每个 D 引擎做预热，确认草稿位置指标齐全。
@@ -72,12 +99,13 @@ python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
   --rdma-tx-counters tx.before tx.after --rdma-rx-counters rdma.before rdma.after
 ```
 
-两端分开归档时，保留各自的图报告。对已有两端计数和 D 端日志的评测目录，
+两端分开归档时，保留各自的图报告。对已有两端计数和两端日志的评测目录，
 将上述命令的 `--layerwise-mtp` 和 `--rdma-devices` 两行换成下列参数。
 缺少引擎、无外部 KV、草稿位置缺失或任意位置全程未被接受都会失败。
 
 ```text
 --graph-logs dgraph.before dgraph.after --expected-graph-mode FULL_AND_PIECEWISE \
+--prefill-logs pgraph.before pgraph.after \
 --verify-chat-window --expected-frontend python --expected-decode-engines 8 \
 --require-active-decode-engines --draft-width 3 --require-all-draft-positions \
 ```
@@ -170,13 +198,14 @@ token，汇总时逐项重算。缺文件、次序错、返回不全或进程失
 HumanEval 前 32 题，待服务空闲且指标刷新后再保存一次。下例适用于
 DeepSeek V4.1 Flash 的 PCP8 + Layer Split 与 DP8 + DSpark5 组合。这个严格用例
 预期每题 8 次独立提交。其他连接器按实际传输协议设置，不能从 DP 数推导。
-在评分前后分别将同一份 D 端完整服务日志复制到 `graph.before` 和 `graph.after`。
+用前文的采集命令保存两端的测量窗口。此处 D 端日志分别记作 `graph.before` 和 `graph.after`。
 日志要含启动时的 worker 与缓存组记录。下例要求在评分期间实际使用两种图。
 
 ```bash
 python -m tools.vllm_evalscope "$RUN" --model "$SERVED_MODEL" \
   --minimum-passed 32 --require-thinking --require-reasoning-content \
   --mooncake-metrics "$RUN/p.before" "$RUN/p.after" "$RUN/d.before" "$RUN/d.after" \
+  --prefill-logs "$RUN/pgraph.before" "$RUN/pgraph.after" \
   --transfers-per-task 8 --draft-width 5 --expected-decode-engines 8 \
   --require-active-decode-engines \
   --graph-logs "$RUN/graph.before" "$RUN/graph.after" \
@@ -494,7 +523,8 @@ MTP3 时，在 Adapter 仓库中运行下面的命令。将 `RUN` 和 `MODEL` �
 ```bash
 python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
   --mtp-layout pcp --parallel-size 8 --draft-width 3 \
-  --graph-logs start.log end.log --speculative-metrics start.metrics end.metrics \
+  --graph-logs "$WINDOW/evalgraph.before" "$WINDOW/evalgraph.after" \
+  --speculative-metrics "$WINDOW/eval.before" "$WINDOW/eval.after" \
   --require-thinking --require-reasoning-content --minimum-passed 32
 ```
 
@@ -525,6 +555,8 @@ python -m tools.vllm_parallel_probe --model "$MODEL" --layout tp --size 2 --widt
 ```
 
 探针将两次指标快照的 SHA-256 与日志边界、请求记录一同保存在 `answers.json`。
+它会自动完成前述访问标记，无须另行截取快照。非默认端口采集时请加 `--port`。
+原始运行与回放均核对启动端口、同一轮号、预热及正式请求编号、API 进程与图表来源。
 替换快照或缺少摘要会阻止回放，旧记录须重新采集。单个请求超时仍保存其他结果，
 失败项保留编号和异常类型。图统计按完整行验收，错误行不能被有效行抵消。
 

@@ -5,7 +5,7 @@
 Only hardware admission and nonempty quantization/GEMM use explicit doubles.
 Empty inputs must never reach either compute double. No plugin is required.
 """
-from functools import partial
+from functools import partial, wraps
 
 import pytest
 
@@ -214,6 +214,46 @@ def test_empty_binding_is_local_and_preserves_batched_nonempty():
     out, _ = obj(x)
     expected = ((x.float() @ weight.float().t()) * scales.t()).to(x.dtype)
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("kind,owner", [
+    ("replicated", linear.ReplicatedLinear),
+    ("merged", linear.ColumnParallelLinear),
+    ("row", linear.RowParallelLinear),
+])
+@pytest.mark.parametrize("wrap_first", [True, False])
+@pytest.mark.parametrize("copy_metadata", [True, False])
+def test_class_forward_wrapper_survives_int8_binding(
+    monkeypatch, kind, owner, wrap_first, copy_metadata,
+):
+    original = owner.forward
+    calls = []
+
+    def instrumented(self, *args, **kwargs):
+        calls.append(self)
+        return original(self, *args, **kwargs)
+
+    if copy_metadata:
+        instrumented = wraps(original)(instrumented)
+    with monkeypatch.context() as patch:
+        if wrap_first:
+            patch.setattr(owner, "forward", instrumented)
+        obj, weight, scales = build(kind)
+        if wrap_first:
+            assert obj.forward.__func__ is instrumented
+        else:
+            patch.setattr(owner, "forward", instrumented)
+        x = torch.ones((2, 3, K), dtype=torch.bfloat16)
+        before = len(CALLS)
+        out, _ = obj(x)
+        assert calls == [obj]
+        assert CALLS[before:] == ["quant", "gemm"]
+        assert torch.equal(out, ((x.float() @ weight.float().t()) * scales.t()).to(x.dtype))
+
+    if not wrap_first:
+        out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
+        assert out.shape == (2, 0, N)
+        assert calls == [obj]
 
 
 @pytest.mark.parametrize('static', [False, True])

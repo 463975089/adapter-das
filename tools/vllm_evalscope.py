@@ -326,6 +326,10 @@ def _decode_activity(before, after, *, mooncake, speculative):
     return activity
 
 
+def _metric_text(snapshot):
+    return snapshot.decode("utf-8") if isinstance(snapshot, bytes) else snapshot.read_text(encoding="utf-8")
+
+
 def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
                         require_active_decode_engines=False, require_all_draft_positions=False,
                         output_lengths=None):
@@ -337,7 +341,7 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
     if type(expected_decode_engines) is not int or expected_decode_engines < 1:
         raise ValueError("expected_decode_engines must be a positive integer")
     width = draft_width if require_all_draft_positions else None
-    before, after = (probe.metrics(path.decode() if isinstance(path, bytes) else path.read_text(encoding="utf-8"),
+    before, after = (probe.metrics(_metric_text(path),
                                    position_width=width, request_window=output_lengths is not None)
                      for path in paths)
     probe.check_engines(before, after, expected_engines=expected_decode_engines,
@@ -387,7 +391,7 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         raise ValueError("Mooncake position checks require a draft width and a decode engine count")
     width = draft_width if require_all_draft_positions else None
     verify_window = output_lengths is not None
-    p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8"), request_window=verify_window,
+    p0, p1, d0, d1 = (probe.metrics(_metric_text(path), request_window=verify_window,
                                     position_width=width if i >= 2 else None)
                       for i, path in enumerate(paths))
     # Legacy aggregate scrapes can still be inspected, but cannot attest to
@@ -474,6 +478,9 @@ def parse_args(argv=None):
                              "require every draft position to have acceptance in the window")
     parser.add_argument("--graph-logs", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="Snapshots of one server log around the isolated requests")
+    parser.add_argument("--prefill-logs", nargs=2, type=Path, metavar=("P_BEFORE", "P_AFTER"),
+                        help="Bind the producer metrics to the same round as the decode --graph-logs. "
+                             "For layerwise MTP use --layerwise-mtp instead.")
     parser.add_argument("--verify-chat-window", action="store_true",
                         help="Require one logged HTTP 200 chat request per task and "
                              "no extra generation requests in the graph window")
@@ -532,6 +539,10 @@ def parse_args(argv=None):
                                           and args.draft_width and args.expected_decode_engines):
         parser.error("--verify-dspark-receipts requires --verify-chat-window, --mooncake-metrics, "
                      "--draft-width and --expected-decode-engines")
+    if args.prefill_logs and (args.layerwise_mtp or not args.graph_logs or not args.mooncake_metrics):
+        parser.error("--prefill-logs requires --graph-logs and --mooncake-metrics without --layerwise-mtp")
+    if args.graph_logs and args.mooncake_metrics and not (args.layerwise_mtp or args.prefill_logs):
+        parser.error("Mooncake graph validation requires --prefill-logs or --layerwise-mtp")
     has_metrics = args.mooncake_metrics or args.speculative_metrics
     if args.speculative_metrics and args.draft_width is None:
         parser.error("--speculative-metrics requires --draft-width")
@@ -604,6 +615,10 @@ def _check_graph_rows(delta):
         parse_graph_row(row)
 
 
+def _log_pair(paths):
+    return tuple(path.read_text(encoding="utf-8", errors="replace") for path in paths)
+
+
 def validate(args):
     """Read a single window. Keep the report available even when a gate fails."""
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
@@ -611,9 +626,22 @@ def validate(args):
                          expected_generation=args.expected_generation)
     engines = args.expected_decode_engines
     mode = args.expected_graph_mode
+    metrics = args.mooncake_metrics or args.speculative_metrics
     if args.graph_logs:
-        before, after = (path.read_text(encoding="utf-8", errors="replace")
-                         for path in args.graph_logs)
+        before, after = _log_pair(args.graph_logs)
+        if metrics:
+            # Verify the same bytes that feed the counters. In PD the last
+            # two snapshots belong to the decode endpoint.
+            from tools.vllm_metric_window import verify_pair
+
+            metrics = tuple(path.read_bytes() for path in metrics)
+            result["metric_round"] = verify_pair(before, after, *metrics[-2:])
+            if args.mooncake_metrics:
+                start, end = _log_pair(args.layerwise_mtp or args.prefill_logs)
+                if metrics[:2] == metrics[2:] or (start, end) == (before, after):
+                    raise ValueError("prefill and decode require distinct endpoint captures")
+                if verify_pair(start, end, *metrics[:2]) != result["metric_round"]:
+                    raise ValueError("prefill and decode metric rounds differ")
     if args.mtp_layout:
         engines = check_layout(before, args.model, args.mtp_layout, args.parallel_size,
                                args.draft_width)
@@ -625,7 +653,7 @@ def validate(args):
                                   core_pcp_restriction=override)
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(
-            args.mooncake_metrics, draft_width=args.draft_width,
+            metrics, draft_width=args.draft_width,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
             expected_model=args.model,
@@ -638,14 +666,13 @@ def validate(args):
             result["unverified_metrics"] = "Missing model and engine labels on Mooncake metrics"
     elif args.speculative_metrics:
         result["speculative"] = inspect_speculative(
-            args.speculative_metrics, model=args.model, draft_width=args.draft_width,
+            metrics, model=args.model, draft_width=args.draft_width,
             output_lengths=[row["output_tokens"] for row in result["results"]],
             expected_decode_engines=engines or 1,
             require_active_decode_engines=args.require_active_decode_engines,
             require_all_draft_positions=args.require_all_draft_positions,
         )
     if args.layerwise_mtp:
-        start, end = (path.read_text(encoding="utf-8", errors="replace") for path in args.layerwise_mtp)
         config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width)
         p = inspect_layerwise_endpoint(start, end, side="prefill", device=args.rdma_devices[0], **config)
         d = inspect_layerwise_endpoint(before, after, side="decode", device=args.rdma_devices[1], **config)

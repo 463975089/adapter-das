@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 import hashlib
-import io
 import json
 
 import pytest
 
 from tools import vllm_parallel_probe as probe
+from tools import vllm_metric_window as metrics
 from tools.vllm_parallel_profile import check_layerwise_startup
 
 
@@ -13,6 +13,100 @@ def startup(**args):
     base = dict(model="m", speculative_config=dict(method="mtp", num_speculative_tokens=3),
                 cudagraph_metrics=True)
     return "[startup.py:96] non-default args: " + repr({**base, **args}) + "\n"
+
+
+ROUND = "a" * 32
+
+
+def access(target, method="GET"):
+    return f'INFO:     127.0.0.1:43122 - "{method} {target} HTTP/1.1" 200 OK\n'
+
+
+def marker(phase, data, run=ROUND):
+    return access(f"/v1/models?hcu_metric={phase}.{run}.{hashlib.sha256(data).hexdigest()}")
+
+
+def post(i):
+    return access(f"/v1/chat/completions?hcu_probe={ROUND}.{i}", "POST")
+
+
+def test_capture_and_replay_use_log_markers(monkeypatch, tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text("startup\n")
+    out = tmp_path / "window"
+    args = ["--server-log", str(log), "--out", str(out)]
+    samples = iter([b"before\n", b"after\n"])
+
+    class Response:
+        status = 200
+
+        def open(self, url, timeout):
+            self.url = url
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def geturl(self):
+            return self.url
+
+        def read(self):
+            if self.url.endswith("/metrics"):
+                return next(samples)
+            target = self.url.removeprefix("http://127.0.0.1:8000")
+            log.write_text(log.read_text() + access(target) + "later message\n")
+            return b"{}"
+
+    monkeypatch.setattr(metrics.urllib.request, "build_opener", lambda _: Response())
+    metrics.main(["before", *args, "--round", ROUND])
+    log.write_text(log.read_text() + post(0))
+    metrics.main(["after", *args])
+    start = (out / "evalgraph.before").read_text()
+    end = (out / "evalgraph.after").read_text()
+    assert start == "startup\n" + marker("before", b"before\n")
+    assert end == start + "later message\n" + post(0) + marker("after", b"after\n")
+    assert metrics.verify_pair(start, end, (out / "eval.before").read_bytes(),
+                               (out / "eval.after").read_bytes()) == ROUND
+    with pytest.raises(ValueError, match="new directory"):
+        metrics.main(["before", *args])
+
+
+@pytest.mark.parametrize("fault", [
+    "reused", "missing", "cross-round", "wrong-source", "mixed-pid", "duplicate",
+    "redirect", "foreign-metrics", "restarted", "graph-after", "foreign-port",
+])
+def test_reject_mixed_metric_windows(fault):
+    first, last = marker("before", b"start"), marker("after", b"end")
+    request = post(0)
+    if fault == "foreign-port":
+        with pytest.raises(ValueError, match="port"):
+            probe._check_port(startup(port=8100), 8000)
+        return
+    if fault == "reused":
+        first *= 2
+    if fault == "missing":
+        first = "no access record\n"
+    if fault == "cross-round":
+        last = last.replace(ROUND, "b" * 32)
+    if fault == "wrong-source":
+        request = 'method=POST uri="/v1/chat/completions" status=200\n'
+    if fault == "mixed-pid":
+        request = "(APIServer pid=43) " + request
+    if fault == "duplicate":
+        last *= 2
+    if fault == "redirect":
+        last = last.replace("200 OK", "307 Temporary Redirect")
+    if fault == "foreign-metrics":
+        first = marker("before", b"other")
+    if fault == "restarted":
+        request = startup() + request
+    if fault == "graph-after":
+        last += "**CUDAGraph Stats:**\n"
+    with pytest.raises(ValueError):
+        metrics.verify_pair(first, first + request + last, b"start", b"end")
 
 
 @pytest.mark.parametrize("layout,axis,backend,manager,engines", [
@@ -68,7 +162,11 @@ def test_ifb_rejects_explicit_deepep_even_with_agrs_log(backend):
 
 
 def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
-    log = startup(tensor_parallel_size=8)
+    samples = {"before": b"metrics before\n", "after": b"metrics after\n"}
+    log = (startup(tensor_parallel_size=8)
+           + "(MainProcess pid=42) INFO 12-28 01:30:13 [frontend_selection.py:266] "
+           "Frontend selection: frontend=python mode=forced\nINFO:     Started server process [42]\n"
+           + post(51) + post(52) + marker("before", samples["before"]))
     (tmp_path / "checkpoint.json").write_text(json.dumps(probe.log_checkpoint(log)))
     path = tmp_path / "answers.json"
 
@@ -76,11 +174,15 @@ def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
         return [dict(index=i, output=probe.log_checkpoint(str(316782 + i)), finish="stop",
                      prompt_tokens=10 + i, completion_tokens=12) for i in indices]
 
-    measured_log = log + "dispatch"
-    samples = {"before": b"metrics before\n", "after": b"metrics after\n"}
+    logger = "(APIServer pid=42) INFO 12-27 23:48:52 [cuda_graph.py:122] "
+    table = "".join(logger + line + "\n" for line in (
+        "- Mode: FULL_AND_PIECEWISE", "**CUDAGraph Stats:**",
+        "| 8 | 8 | 0 | FULL | 20 |", "| 10 | 16 | 6 | PIECEWISE | 2 |"))
+    measured_log = log + table + "".join(post(i) for i in range(4)) + marker("after", samples["after"])
     for key, value in samples.items():
         (tmp_path / key).write_bytes(value)
     answers = dict(checkpoint=probe.log_checkpoint(log), end=probe.log_checkpoint(measured_log),
+                   port=8000, metric_round=ROUND,
                    metrics_sha256={k: hashlib.sha256(v).hexdigest() for k, v in samples.items()},
                    warmup=rows([51, 52]),
                    measured=rows(range(4)))
@@ -98,6 +200,26 @@ def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
     assert windows == [(log, measured_log)]
     assert report["requests"] == 4 and report["longest_prompt"] == 13
     assert calls[0]["require_all_draft_positions"] and calls[0]["require_active_decode_engines"]
+    # Hashing an unrelated /metrics response at capture time is internally
+    # consistent. Only the access records from the actual endpoint expose it.
+    foreign = b"another valid service\n"
+    (tmp_path / "after").write_bytes(foreign)
+    path.write_text(json.dumps(dict(answers, metrics_sha256=dict(
+        answers["metrics_sha256"], after=hashlib.sha256(foreign).hexdigest()))))
+    with pytest.raises(ValueError, match="metric"):
+        probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
+    (tmp_path / "after").write_bytes(samples["after"])
+    for bad in (measured_log.replace(post(2), post(0)), measured_log.replace(post(1), ""),
+                measured_log.replace("APIServer pid=42", "APIServer pid=43"),
+                measured_log.replace(post(3), post(3).replace(ROUND, "b" * 32)),
+                measured_log + access("/v1/completions", "POST")):
+        path.write_text(json.dumps(dict(answers, end=probe.log_checkpoint(bad))))
+        with pytest.raises(ValueError):
+            probe.verify(bad, tmp_path, "m", "tp", 8, 3)
+    path.write_text(json.dumps(dict(answers, port=9001)))
+    with pytest.raises(ValueError, match="port"):
+        probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
+    path.write_text(json.dumps(answers))
     for name, data in samples.items():
         (tmp_path / name).write_bytes(data.replace(b"\n", b"\r\n"))
         with pytest.raises(ValueError, match="metric"):
@@ -136,31 +258,31 @@ def test_wrong_dp_answer_keeps_evidence_and_fails_replay(monkeypatch, tmp_path, 
         i = body["seed"] - 42
         answer = "wrong" if i in (14, 52) else f" {316782 + i}\n"
         message = dict(content=answer, reasoning="private trace")
-        return dict(choices=[dict(finish_reason="stop", message=message)],
+        return dict(model="m", choices=[dict(finish_reason="stop", message=message)],
                     usage=dict(prompt_tokens=100, completion_tokens=13))
 
-    class Opener:
-        def open(self, url, timeout):
-            if (tmp_path / "before").exists():
-                if missing_metrics:
-                    raise TimeoutError("final metrics")
-                log.write_text("prefix dispatch")
-            return io.BytesIO(b"metrics")
+    def snapshot(base, path, phase, run):
+        if phase == "after":
+            if missing_metrics:
+                raise TimeoutError("final metrics")
+            log.write_text("prefix dispatch")
+        return b"metrics", log.read_text()
 
     log = tmp_path / "log"
-    log.write_text("prefix")
+    prefix = startup(data_parallel_size=8)
+    log.write_text(prefix)
     monkeypatch.setattr(probe, "http_json", reply)
     monkeypatch.setattr(probe.time, "sleep", lambda _: None)
-    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda _: Opener())
+    monkeypatch.setattr(probe, "snapshot", snapshot)
     if missing_metrics:
         with pytest.raises(TimeoutError, match="final metrics"):
-            probe.measure("test", log, tmp_path, "m", 8)
+            probe.measure("http://127.0.0.1:8000", log, tmp_path, "m", 8)
         answers = json.loads((tmp_path / "answers.json").read_text())
         assert len(answers["measured"]) == 24 and "end" not in answers
         with pytest.raises(ValueError, match="boundaries"):
             probe.verify("prefix dispatch", tmp_path, "m", "dp", 8, 3)
         return
-    probe.measure("test", log, tmp_path, "m", 8)
+    probe.measure("http://127.0.0.1:8000", log, tmp_path, "m", 8)
     raw = (tmp_path / "answers.json").read_text()
     assert json.loads(raw)["end"] == probe.log_checkpoint("prefix dispatch")
     assert json.loads(raw)["metrics_sha256"] == {
@@ -171,7 +293,7 @@ def test_wrong_dp_answer_keeps_evidence_and_fails_replay(monkeypatch, tmp_path, 
     for name in ("before", "after"):
         assert (tmp_path / name).read_bytes() == b"metrics"
     with pytest.raises(ValueError, match=r"probes \[52, 14\]"):
-        probe._verify_answers(json.loads(raw), probe.log_checkpoint("prefix"), 8)
+        probe._verify_answers(json.loads(raw), probe.log_checkpoint(prefix), 8)
 
 
 @pytest.mark.parametrize("side,axis,rank,backend,manager,role", [
@@ -216,30 +338,29 @@ def test_timeout_saves_other_receipts_and_rejects_replay(monkeypatch, tmp_path, 
         calls.append(i)
         if i == failed:
             raise TimeoutError("private request details")
-        return dict(choices=[dict(finish_reason="stop", message=dict(content=str(316782 + i)))],
+        return dict(model="m", choices=[dict(finish_reason="stop", message=dict(content=str(316782 + i)))],
                     usage=dict(prompt_tokens=10, completion_tokens=2))
 
-    class Opener:
-        def open(self, url, timeout):
-            if failed == "before":
-                raise TimeoutError("initial metrics")
-            if (tmp_path / "before").exists():
-                log.write_text(prefix + "dispatch")
-                return io.BytesIO(b"end")
-            return io.BytesIO(b"start")
+    def snapshot(base, path, phase, run):
+        if failed == "before":
+            raise TimeoutError("initial metrics")
+        if phase == "after":
+            log.write_text(prefix + "dispatch")
+            return b"end", log.read_text()
+        return b"start", log.read_text()
 
     monkeypatch.setattr(probe, "http_json", reply)
     monkeypatch.setattr(probe.time, "sleep", lambda _: None)
-    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda _: Opener())
+    monkeypatch.setattr(probe, "snapshot", snapshot)
     if failed == "before":
         with pytest.raises(TimeoutError, match="initial metrics"):
-            probe.measure("test", log, tmp_path, "m", 1)
+            probe.measure("http://127.0.0.1:8000", log, tmp_path, "m", 1)
         answers = json.loads((tmp_path / "answers.json").read_text())
         assert [row["index"] for row in answers["warmup"]] == [51, 52]
         assert sorted(calls) == [51, 52] and not answers.get("measured")
         assert "end" not in answers and not (tmp_path / "checkpoint.json").exists()
         return
-    probe.measure("test", log, tmp_path, "m", 1)
+    probe.measure("http://127.0.0.1:8000", log, tmp_path, "m", 1)
     raw = (tmp_path / "answers.json").read_text()
     answers = json.loads(raw)
     assert "private" not in raw and sorted(calls) == [0, 1, 2, 3, 51, 52]
