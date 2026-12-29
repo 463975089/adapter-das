@@ -631,6 +631,40 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 验证。请预先分配两张可见卡，并将 `MODEL` 设为本地权重目录。
 同一执行模式内混批一致，不能替代默认图与 eager 的逐 token 对照。
 
+含 GDN 层的模型在上游 v0.36.0 有额外限制。开启批次不变时，GDN 不允许
+推测解码或 ReplaySSM。依据引擎实际层表和 Core 版本选择对照，避免按模型名推断。
+先用正常模式跑 MTP3，另用不启用 MTP 和 ReplaySSM 的同一组参数分别开关批次不变。
+上述三个组合各自进行 eager 和默认图配对。若上游拒绝某项配置，保留启动错误，
+不把其他组合的成功计入该项。批次不变与普通模式的结果需分开报告。
+
+使用 `--compare-graphs --probe-logprobs` 时，在 Adapter 根目录指定一个模型的
+配对报告（含 eager 和 default 两个子目录的那一级）。下面只比较共同前缀后的
+首次分叉。差值是各自所选 token 相对另一侧所选 token 的对数概率优势。
+零表示同分，缺少候选表示无法从前五名求差，均不改变 G5 结论。
+
+```bash
+read -r -p '配对目录中的 result.json 路径 ' REPORT
+python - "$REPORT" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+report = json.loads(Path(sys.argv[1]).read_bytes())
+print("G5", report["gates"]["G5-graph"])
+for item in report["token_differences"]:
+    a, b = item["eager"], item["default"]
+    print(item["prompt"], item["first_diff_token"])
+    if a is None or b is None:
+        print("different completion lengths")
+        continue
+    for mode, left, right in [("eager", a, b), ("default", b, a)]:
+        scores = left["top_logprobs"]
+        other = scores.get(right["token"])
+        gap = "outside top 5" if other is None else scores[left["token"]] - other
+        print(mode, repr(left["token"]), gap)
+PY
+```
+
 `--compare-graphs` 在 `summary.json` 的 `graph_policies` 中按模型和启动目录
 汇总引擎日志中的策略。对比 `eager`、`default` 或单独诊断的 `graph-eager`
 时，除编译后端外还要检查 `ir_enable_torch_wrap`、`custom_ops` 和
