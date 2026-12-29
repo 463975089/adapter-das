@@ -407,6 +407,36 @@ class LongSuffixTests(unittest.TestCase):
             with self.subTest(log=wrong), self.assertRaises(ValueError):
                 probe._dcp_launch(wrong, "r1", 8000, 2, "aiter")
 
+    def test_long_suffix_checks_mtp_and_nested_attention_overrides(self):
+        def launch(draft=None, **options):
+            spec = dict(method="mtp", num_speculative_tokens=3)
+            spec.update(draft or {})
+            log = self.startup(attention="FLASHMLA", speculative_config=spec, **options)
+            return probe._dcp_launch(log, "r1", 8000, 2, "aiter")["attention"]
+
+        for backend, kv in ((None, None), ("AuTo", "auto"), ("flashmla", "bfloat16")):
+            with self.subTest(backend=backend, kv=kv):
+                draft = {"attention-backend": backend, "kv-cache-dtype": kv}
+                self.assertEqual(launch(draft, attention_config={"backend": "FlashMLA"}), "FLASHMLA")
+        # Core applies the group-specific setting after target and draft overrides.
+        self.assertEqual(launch({"attention_backend": "TRITON_MLA"}, attention_config={
+            "backend": "TRITON_MLA", "backend_per_kind": {"mla_attention": "flashmla"},
+        }), "FLASHMLA")
+
+        for wrong in (
+            dict(draft={"attention_backend": "triton_mla"}),
+            dict(draft={"attention-backend": "TRITON_MLA"}),
+            dict(draft={"kv_cache_dtype": "fp8_e5m2"}),
+            dict(draft={"kv-cache-dtype": "fp8_ds_mla"}),
+            dict(attention_config={"backend": "TRITON_MLA"}),
+            dict(attention_backend="auto", attention_config={"backend": "FLASHMLA"}),
+            dict(attention_config={"backend_per_kind": {"mla_attention": "TRITON_MLA"}}),
+            dict(attention_config={"backend_per_kind": {"mla_attention": "auto"}}),
+            dict(attention_config={"backend_per_kind": []}),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                launch(**wrong)
+
     def test_long_suffix_decode_budget(self):
         # The prefill yields one token. The last verification can be trimmed,
         # and a pending async dispatch need not yield a completed draft.

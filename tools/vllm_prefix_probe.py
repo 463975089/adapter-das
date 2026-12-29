@@ -188,6 +188,35 @@ def sweep_suffixes(fetch, generate, tokens, tail, unit):
                 verdict="PASS" if all(r["verdict"] == "PASS" for r in rows) else "FAIL")
 
 
+def _dcp_attention_requests(options, spec):
+    """Resolve Core's dense MLA target and draft requests before checking worker rows."""
+    def backend(value):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("invalid attention backend")
+        return None if value.lower() == "auto" else value.upper()
+
+    config = options.get("attention_config", {})
+    if not isinstance(config, dict) or not isinstance(config.get("backend_per_kind", {}), dict):
+        raise ValueError("invalid attention configuration")
+    target = backend(config.get("backend"))
+    if options.get("attention_backend") is not None:
+        if target is not None:
+            raise ValueError("attention_backend and attention_config.backend are mutually exclusive")
+        target = backend(options["attention_backend"])
+    draft = backend(spec.get("attention_backend"))
+    # The draft replaces only the global backend. Core's group selector runs
+    # afterwards on both models and accepts concrete enum names, not 'auto'.
+    kinds = config.get("backend_per_kind", {})
+    if "mla_attention" in kinds:
+        mla = backend(kinds["mla_attention"])
+        if mla is None:
+            raise ValueError("expected a concrete MLA backend override")
+        return mla, mla
+    return target, draft
+
+
 def _dcp_launch(log, model, port, tp, backend):
     """Require a single homogeneous dense MLA engine before sending any requests."""
     from tools import vllm_model_suite as suite, vllm_parallel_profile as profile
@@ -196,6 +225,7 @@ def _dcp_launch(log, model, port, tp, backend):
     text = re.sub(r"\x1b\[[0-9;]*m", "", log)
     groups = profile.check_tp_ep_layout(text, text, model, "dcp", 2, tp, 3)
     options = profile._startup(text)
+    _, spec = profile._tp_ep_request(options, model)
     config = next(line for line in text.splitlines() if "Initializing a V1 LLM engine" in line)
     version = re.search(r"Initializing a V1 LLM engine \(v([^)]+)\)", config)[1]
     check_versions({"vllm": version}, require_plugin=False)
@@ -213,17 +243,17 @@ def _dcp_launch(log, model, port, tp, backend):
         raise ValueError("invalid async scheduling depth")
     suite.runtime_evidence(dict(expected_dtype="bfloat16", rust=False), text, {})
     kv = re.findall(r"\bkv_cache_dtype=([^,\s)]+)", config)
-    if kv not in (["auto"], ["bfloat16"]) or options.get("kv_cache_dtype", "auto") not in ("auto", "bfloat16"):
+    if (kv not in (["auto"], ["bfloat16"])
+            or options.get("kv_cache_dtype", "auto") not in ("auto", "bfloat16")
+            or spec.get("kv_cache_dtype") not in (None, "auto", "bfloat16")):
         raise ValueError("DCP dense MLA probe requires auto or BF16 KV")
-    # Startup logs the raw CLI string before AttentionConfig validates it.
-    # Normalize only that request. Both worker rows must retain Core's names.
-    requested_attention = options.get("attention_backend")
-    if isinstance(requested_attention, str):
-        requested_attention = None if requested_attention.lower() == "auto" else requested_attention.upper()
+    requested_attention, requested_draft = _dcp_attention_requests(options, spec)
     attention = suite._attention_evidence(
         text, requested_attention, mtp=True, dense_mla=True,
         worker_pids=groups["worker_pids"],
     )
+    if requested_draft is not None and requested_draft != attention["draft"]:
+        raise ValueError("MTP attention override does not match the draft worker layer")
     return dict(vllm=version, tp=tp, ep=tp, dcp=2, workers=len(groups["worker_pids"]),
                 dcp_comm_backend=groups["dcp_comm_backend"], max_seq_len=int(limit[1]),
                 max_in_flight=1 if options.get("async_scheduling") is False else depth,

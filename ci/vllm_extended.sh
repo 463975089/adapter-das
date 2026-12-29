@@ -37,7 +37,12 @@ case "${2:-}" in
   *) exit 2 ;;
 esac
 export HIP_VISIBLE_DEVICES="$HCU_GPU_IDS" CUDA_VISIBLE_DEVICES="$HCU_GPU_IDS"
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1
+export HF_HUB_OFFLINE=1
+# Only source probes need the checkout in child interpreters. The service
+# controllers run via python -m from this directory and launch installed CLIs.
+case "$1" in
+  vllm-comm|vllm-readiness|vllm-numerics) export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" ;;
+esac
 export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter
 rc=0
 model_args=()

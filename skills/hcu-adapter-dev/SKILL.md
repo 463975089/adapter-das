@@ -7,6 +7,12 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- **服务验收必须使用指定的安装包**。Rust 默认图只提供图统计模块，不把仓库根目录
+  注入服务搜索路径。分别验证普通 CLI、Mooncake 与 Preload 客户端，保留外部 SDK。
+  以实际 Worker 和 EngineCore 的导入位置核对版本。区分引擎启动超时、退出时强杀、
+  残留进程和 nanobind 引用告警。仅凭主进程返回 0 或显存恢复不可判为正常退出。
+  检查原始 stderr，禁止过滤告警。诊断回调与无插桩复测分别保留记录。
+
 - **按 TP 组的普通 AllReduce 判断 AITER 资格**。沿用 Core 的通信组和后备链。
   禁止根据 `-tp` 的数值、模型名或 `--moe-backend aiter` 全局打开 AITER。
   仅限有实际归约的本机多卡 TP 组。核对 IPC 拓扑、数据类型、布局及本地包判断，
@@ -27,7 +33,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 - 检查同一服务、同一 Worker 的主干及启用的 MTP 层表，核对实际后端与显式请求。
   DCP2 探针按 Core 的 AttentionConfig 解析命令行参数。省略或任意大小写的
   `auto` 均从实际层表取值。只有命令行名称可以忽略大小写，实际层表仍须完整、
-  规范且主干与草稿一致。拼写错误、借用其他 Worker 的层表或混用稀疏后端均应失败。
+  规范且主干与草稿一致。核对草稿显式覆盖、KV 格式与分组后端优先级。
+  拼写错误、借用其他 Worker 的层表或混用稀疏后端均应失败。
   保持官方自动选择与总控语义。不得按模型名强制切换。预填充显示 `FLASH_ATTN`、
   仅导入本地包或仅捕获图均不足以证明解码命中。另验真实请求和图调度。
   稀疏 MLA 独立验证 `--attention-backend FLASHMLA_SPARSE`，不得混用两类 KV 布局。

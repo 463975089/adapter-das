@@ -6,6 +6,7 @@ import argparse
 import ast
 from bisect import bisect_left
 from collections import Counter
+from contextlib import ExitStack
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
 import tokenize
 import urllib.error
@@ -261,49 +263,80 @@ _CI_WORKER_SECONDS = 90
 _CI_SERVER_SECONDS = 150
 
 
-def _shutdown_escalation(path):
-    # Core tracks EngineCore and the Rust frontend with separate managers.
-    # Either can kill a child while the launcher still returns zero.
+def _shutdown_diagnostics(path):
+    # A child can be killed or report retained native objects even if the
+    # launcher exits with zero. Keep the two outcomes independent.
+    escalation = None
+    leaked = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
-            if "[shutdown] Subprocess manager: force killing remaining processes" in line:
-                return "frontend"
-            if "[shutdown] Process manager: force killing remaining process" in line:
-                return "engine"
-            if "[shutdown] Executor: workers still running after" in line:
-                return "worker"
-    return None
+            if not escalation:
+                if "[shutdown] Subprocess manager: force killing remaining processes" in line:
+                    escalation = "frontend"
+                elif "[shutdown] Process manager: force killing remaining process" in line:
+                    escalation = "engine"
+                elif "[shutdown] Executor: workers still running after" in line:
+                    escalation = "worker"
+            if "nanobind: leaked" in line and re.fullmatch(
+                r"(?:\([^)]*pid=\d+\)\s*)?nanobind: leaked [1-9]\d* (?:instances?|types?|functions?)!",
+                line.strip(),
+            ):
+                leaked = True
+    return escalation, leaked
+
+
+def isolate_service_path(env: dict[str, str]) -> None:
+    """Keep external library paths without putting this checkout ahead of wheels."""
+    paths = env.pop("PYTHONPATH", "").split(os.pathsep)
+    external = [p for p in paths if p and Path(p).resolve() != ROOT]
+    if external:
+        env["PYTHONPATH"] = os.pathsep.join(external)
+
+
+MODULE_SERVE = (sys.executable, "-P", "-m", "vllm.entrypoints.cli.main", "serve")
 
 
 class OwnedServer:
     """Never discover/terminate processes by name or port."""
-    def __init__(self, command, log_path, env):
-        self.command, self.log_path, self.env = command, Path(log_path), {**os.environ, **env}
+    def __init__(self, command, log_path, env, *, inherit_env=True):
+        self.command, self.log_path = command, Path(log_path)
+        self.env = {**os.environ, **env} if inherit_env else dict(env)
+        self._serving = tuple(command[:2]) == ("vllm", "serve") or tuple(command[:5]) == MODULE_SERVE
         self.shutdown = {}
-        if list(command[:2]) == ["vllm", "serve"]:
+        self._observe = False
+        if self._serving:
             self.env.setdefault(_WORKER_TIMEOUT, str(_CI_WORKER_SECONDS))
             # The parent pytest/CI job can carry isolation settings. Exercise
             # installed entry points exactly as a clean CLI invocation would.
             self.env.pop("HCU_ADAPTER_HOST", None)
             self.env.pop("VLLM_PLUGINS", None)
+            isolate_service_path(self.env)
             if "--worker-extension-cls" in command:
                 idx = command.index("--worker-extension-cls") + 1
-                if list(command[idx:idx + 1]) == ["tools.vllm_graph_worker.GraphDispatchWorker"]:
-                    # A standalone CLI subprocess does not inherit python -m's sys.path.
-                    root = str(Path(__file__).resolve().parents[1])
-                    paths = self.env.get("PYTHONPATH", "").split(os.pathsep)
-                    self.env["PYTHONPATH"] = os.pathsep.join([root, *(p for p in paths if p and p != root)])
+                self._observe = list(command[idx:idx + 1]) == ["tools.vllm_graph_worker.GraphDispatchWorker"]
         self.process = None
         self.log = None
+        self._resources = ExitStack()
 
     def __enter__(self):
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log = self.log_path.open("w", encoding="utf-8")
         try:
+            self.log = self._resources.enter_context(self.log_path.open("w", encoding="utf-8"))
+            if self._observe:
+                # Expose only the observer. Adding ROOT here shadows the installed
+                # adapter and sitecustomize on every spawned worker.
+                directory = self._resources.enter_context(tempfile.TemporaryDirectory(
+                    prefix="graph-worker-", dir=self.log_path.parent.resolve()))
+                package = Path(directory) / "tools"
+                package.mkdir()
+                (package / "__init__.py").touch()
+                shutil.copyfile(ROOT / "tools/vllm_graph_worker.py", package / "vllm_graph_worker.py")
+                paths = [directory, self.env.get("PYTHONPATH")]
+                self.env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
             self.process = subprocess.Popen(self.command, env=self.env, stdout=self.log,
                                             stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
         except BaseException:
-            self.log.close()
+            self._resources.close()
             raise
         return self
 
@@ -336,20 +369,19 @@ class OwnedServer:
         finally:
             evidence.update(returncode=process.returncode,
                             elapsed_seconds=round(time.monotonic() - started, 3))
-        evidence["escalation"] = _shutdown_escalation(self.log_path)
-        if process.returncode != 0 or evidence["escalation"]:
+        evidence["escalation"], evidence["nanobind_leak"] = _shutdown_diagnostics(self.log_path)
+        if process.returncode != 0 or evidence["escalation"] or evidence["nanobind_leak"]:
             raise SuiteError(f"server shutdown failed: {evidence}")
 
     def __exit__(self, exc_type, *_):
         try:
             if self.process is not None:
-                if exc_type is None and list(self.command[:2]) == ["vllm", "serve"]:
+                if exc_type is None and self._serving:
                     self._stop_service()
                 else:
                     terminate_owned_group(self.process)
         finally:
-            if self.log:
-                self.log.close()
+            self._resources.close()
 
 
 def http_json(base, path, payload=None, timeout=120):
@@ -1757,11 +1789,13 @@ def has_fp8_weights(path, *, expected=None):
 
 def _device_arches(env):
     # Match the serving process's device remapping and check every rank.
+    child = {**os.environ, **env}
+    isolate_service_path(child)
     probe = subprocess.run(
-        [sys.executable, "-c",
+        [sys.executable, "-P", "-c",
          "import json, torch; print(json.dumps([torch.cuda.get_device_properties(i)"
          ".gcnArchName.split(':')[0] for i in range(torch.cuda.device_count())]))"],
-        env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
+        env=child, capture_output=True, text=True, timeout=120,
     )
     if probe.returncode or not probe.stdout.strip():
         raise SuiteError(f"cannot verify HCU placement: {probe.stderr[-500:]}")

@@ -256,6 +256,28 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertEqual(server.shutdown["worker_timeout"], "47")
                     self.assertEqual(server.shutdown["escalation"], role)
 
+    def test_zero_parent_cannot_mask_nanobind_leaks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for message, role in [
+                ("nanobind: leaked 4 instances!", None),
+                ("(EngineCore pid=123) nanobind: leaked 1 type!", None),
+                ("nanobind: leaked 565 functions!\n"
+                 "[shutdown] Process manager: force killing remaining process EngineCore", "engine"),
+            ]:
+                with self.subTest(message=message):
+                    log.write_text(message)
+                    server = suite.OwnedServer(["vllm", "serve", "test"], log, {})
+                    server.process = MagicMock(pid=98765, returncode=0)
+                    server.process.poll.return_value = None
+                    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                        with self.assertRaisesRegex(suite.SuiteError, "nanobind_leak"):
+                            server.__exit__(None, None, None)
+                    self.assertEqual(server.shutdown["escalation"], role)
+                    self.assertTrue(server.shutdown["nanobind_leak"])
+            log.write_text("prompt='nanobind: leaked 4 instances!'\nnanobind: leaked 0 instances!")
+            self.assertEqual(suite._shutdown_diagnostics(log), (None, False))
+
     def test_shutdown_failure_reaps_owned_group(self):
         for reason in ("premature_exit", "controller_timeout", "remaining_group"):
             if reason == "remaining_group" and os.name != "posix":
@@ -836,20 +858,55 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_pp_mtp_standalone_rust_worker_can_import_probe(self):
         observer = ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
-        root = str(Path(suite.__file__).resolve().parents[1])
-        for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
-            command = ["vllm", "serve", "checkpoint", *extension]
-            for original in ("", "vendor", os.pathsep.join([root, "vendor"])):
-                server = suite.OwnedServer(command, "unused", {"PYTHONPATH": original})
-                paths = server.env["PYTHONPATH"].split(os.pathsep)
+        with tempfile.TemporaryDirectory() as tmp:
+            vendor = Path(tmp) / "vendor"
+            vendor.mkdir()
+            (vendor / "hcu_adapter.py").write_text("installed = True")
+            inherited = os.pathsep.join(["", str(suite.ROOT / "tools" / ".."), str(vendor)])
+            for extension in ([], observer, ["--worker-extension-cls", "other.Worker"]):
+                command = ["vllm", "serve", "checkpoint", *extension]
+                server = suite.OwnedServer(command, Path(tmp) / "log", {"PYTHONPATH": inherited})
+                with patch.object(suite.subprocess, "Popen") as launch:
+                    server.__enter__()
+                try:
+                    child = launch.call_args.kwargs["env"]
+                    paths = child["PYTHONPATH"].split(os.pathsep)
+                    if extension == observer:
+                        probe = Path(paths[0])
+                        self.assertEqual(paths[1:], [str(vendor)])
+                        subprocess.run(
+                            [sys.executable, "-BS", "-c",
+                             "from tools.vllm_graph_worker import GraphDispatchWorker; "
+                             "from hcu_adapter import installed; assert installed"],
+                            cwd=tmp, env=child, check=True,
+                        )
+                    else:
+                        self.assertEqual(paths, [str(vendor)])
+                finally:
+                    with patch.object(server, "_stop_service"):
+                        server.__exit__(None, None, None)
                 if extension == observer:
-                    self.assertEqual(paths[0], root)
-                    self.assertEqual(paths.count(root), 1)
-                    self.assertNotIn("", paths)
-                    if original:
-                        self.assertIn("vendor", paths)
-                else:
-                    self.assertEqual(server.env["PYTHONPATH"], original)
+                    self.assertFalse(probe.exists())
+
+    def test_placement_uses_the_same_import_paths_as_serve(self):
+        original = os.pathsep.join(["", str(suite.ROOT), "vendor-sdk"])
+        with patch.dict(os.environ, {"PYTHONPATH": original}), patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, '["gfx936"]')
+            self.assertEqual(suite._device_arches({"HIP_VISIBLE_DEVICES": "3"}), ["gfx936"])
+            self.assertEqual(run.call_args.args[0][:3], [sys.executable, "-P", "-c"])
+            self.assertEqual(run.call_args.kwargs["env"]["PYTHONPATH"], "vendor-sdk")
+            self.assertEqual(run.call_args.kwargs["env"]["HIP_VISIBLE_DEVICES"], "3")
+            self.assertEqual(os.environ["PYTHONPATH"], original)
+
+    def test_rust_observer_cleanup_on_spawn_failure(self):
+        cmd = ["vllm", "serve", "checkpoint", "--worker-extension-cls",
+               "tools.vllm_graph_worker.GraphDispatchWorker"]
+        with tempfile.TemporaryDirectory() as tmp:
+            server = suite.OwnedServer(cmd, Path(tmp) / "log", {"PYTHONPATH": ""})
+            with patch.object(suite.subprocess, "Popen", side_effect=OSError), self.assertRaises(OSError):
+                server.__enter__()
+            self.assertTrue(server.log.closed)
+            self.assertEqual(list(Path(tmp).iterdir()), [server.log_path])
 
     def test_pp_mtp_graph_observer_only_on_measured_rust_run(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_pp_mtp_v036.json"))

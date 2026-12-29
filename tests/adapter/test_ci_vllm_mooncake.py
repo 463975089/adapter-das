@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """A successful HTTP request alone cannot qualify Mooncake."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -568,6 +573,78 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
             store.run("fixture", 8000, 8001, timeout=0 if fault == "timeout" else 5)
         assert len(chats) == (0 if fault == "initial" else 1)
         assert not sleeps
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires Bash")
+def test_extended_mooncake_does_not_prepend_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, PYTHONPATH="vendor-sdk", HCU_GPU_IDS="5,2",
+               OUTPUT_DIR=(tmp_path / "run").as_posix(), UPSTREAM_TREE="upstream")
+    script = """
+    python3() {
+        if [[ $2 == tools.vllm_mooncake_ci ]]; then printf '%s' "$PYTHONPATH"; fi
+    }
+    source "$0" vllm-mooncake
+    """
+    assert subprocess.check_output(["bash", "-ec", script, "ci/vllm_extended.sh"], cwd=root, env=env,
+                                   text=True, timeout=10) == "vendor-sdk"
+
+
+@pytest.mark.parametrize("outcome", ["normal", "timeout", "nonzero", "leak"])
+def test_mooncake_engine_requires_graceful_exit(tmp_path, monkeypatch, outcome):
+    from unittest.mock import MagicMock
+    from tools import vllm_mooncake_ci as lane
+
+    proc = MagicMock(pid=8123, returncode=1 if outcome == "nonzero" else 0)
+    proc.poll.return_value = None
+    if outcome == "timeout":
+        proc.wait.side_effect = [subprocess.TimeoutExpired("serve", 150), -9]
+    popen = MagicMock(return_value=proc)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=ProcessLookupError), raising=False)
+    monkeypatch.setattr(lane.suite, "terminate_owned_group", MagicMock())
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "parent-only")
+    log = tmp_path / "engine.log"
+    command = [sys.executable, "-P", "-m", "vllm.entrypoints.cli.main", "serve", "model"]
+    expected = (nullcontext() if outcome == "normal" else
+                pytest.raises(subprocess.TimeoutExpired if outcome == "timeout" else lane.suite.SuiteError))
+    with expected, lane.service(log, command, {}) as engine:
+        assert engine is proc
+        if outcome == "leak":
+            log.write_text("nanobind: leaked 4 instances!\n")
+    proc.terminate.assert_called_once_with()
+    assert "MOONCAKE_CONFIG_PATH" not in popen.call_args.kwargs["env"]
+
+
+@pytest.mark.parametrize("mode,vendor", [("pd", "vendor-sdk"), ("store", "")])
+def test_mooncake_servers_do_not_import_the_checkout(tmp_path, monkeypatch, mode, vendor):
+    from types import SimpleNamespace
+    from tools import vllm_mooncake_ci as lane
+
+    root = Path(lane.__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+    original = os.pathsep.join([str(root), ".", vendor, ""])
+    monkeypatch.setenv("PYTHONPATH", original)
+    args = SimpleNamespace(model="relative/model", out=tmp_path, devices=["5", "2"],
+                           upstream=tmp_path, device="")
+    engines = []
+
+    def start(log, command, env):
+        if log.stem.startswith("engine-"):
+            engines.append((command, env))
+        return nullcontext(object())
+
+    monkeypatch.setattr(lane, "service", start)
+    monkeypatch.setattr(lane, "free_ports", lambda n: range(8000, 8000 + n))
+    monkeypatch.setattr(lane, "ready", lambda *a, **kw: None)
+    monkeypatch.setattr(lane, "store_probe", lambda *a: {})
+    monkeypatch.setattr(lane.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="{}"))
+    lane.phase(args, mode)
+    assert len(engines) == 2
+    for command, env in engines:
+        assert command[:6] == [sys.executable, "-P", "-m", "vllm.entrypoints.cli.main", "serve", args.model]
+        assert env.get("PYTHONPATH") == (vendor or None)
+    assert os.environ["PYTHONPATH"] == original
 
 
 @pytest.fixture
