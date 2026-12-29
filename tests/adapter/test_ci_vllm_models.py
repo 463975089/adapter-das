@@ -1556,6 +1556,47 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     graphs=suite.graph_evidence(log.decode()),
                     probe_graph_window=suite.probe_graph_window(start, log), **overrides)
 
+    def test_original_prefill_must_use_first_compatible_capture_size(self):
+        key = suite.PREFILL_SIZES
+        for rust in (False, True):
+            run = self._graph_run({"gates": {}, "rust_requested": rust})
+            if rust:
+                for view in ("graphs", "probe_graph_window"):
+                    run[view]["source"] = "worker_dispatch"
+            for sizes, padded, ok in (([1, 2, 8], 8, True), ([1, 2, 5, 8], 5, True),
+                                      ([1, 2, 4, 8], 6, False), ([1, 2, 5, 8], 8, False),
+                                      ([1, 2, 4], 8, False), ([True, 8], 8, False),
+                                      ([8, 8], 8, False), ([], 8, False), (None, 8, False)):
+                with self.subTest(rust=rust, sizes=sizes, padded=padded):
+                    # FULL uses a separate decode grid. Its size 4 need not occur here.
+                    for view in ("graphs", "probe_graph_window"):
+                        for row in run[view]["batches"]:
+                            if row["mode"] == "PIECEWISE":
+                                row["padded"] = padded
+                    run["runtime"] = {key: sizes}
+                    self.assertIs(suite._probe_window_passed(run), ok)
+            run["runtime"] = {}
+            for option in (["--performance-mode", "interactivity"],
+                           ["--compilation-config", json.dumps({key: [1, 2, 8]})]):
+                self.assertFalse(suite._probe_window_passed(dict(run, command=option)))
+            run["runtime"] = {key: [1, 2, 8]}
+            for option in (["--compilation-config"], ["--compilation-config", "broken"],
+                           ["--compilation-config", json.dumps({key: [1, 2, 4, 8]})]):
+                self.assertFalse(suite._probe_window_passed(dict(run, command=option)))
+
+    def test_recheck_uses_actual_engine_grid_even_on_default_runs(self):
+        start = (b"Initializing a V1 LLM engine: compilation_config={'prefill_cudagraph_capture_token_sizes': "
+                 b"[1, 2, 4, 8]}\nGraph capturing finished in 2 secs\n")
+        log = (start + b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+               b"| 5 | 8 | 3 | PIECEWISE | 2 |\n| 4 | 4 | 0 | FULL | 2 |\n")
+        window = suite.probe_graph_window(start, log)
+        self.assertEqual(window["verdict"], "PASS")
+        self.assertEqual(suite.recheck_probe_window(log, window), window)
+        # Keep window bytes and offsets identical. Only the engine's grid changes.
+        for wrong in (b"1, 2, 5, 8", b"1, 2, 4, 7", b"1, 2, 4, 4"):
+            with self.subTest(wrong=wrong), self.assertRaises(suite.SuiteError):
+                suite.recheck_probe_window(log.replace(b"1, 2, 4, 8", wrong), window)
+
     def test_compiler_diagnostic_is_separate_from_default_and_eager(self):
         case = {"id": "demo", "tp": 1}
         record = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from bisect import bisect_left
 from collections import Counter
 import hashlib
 import importlib.metadata
@@ -448,6 +449,14 @@ def _compilation_field(line, field):
     return None
 
 
+def _engine_prefill_sizes(configs, target=None):
+    sizes = [_compilation_field(line, PREFILL_SIZES) for line in configs]
+    if (not sizes or any(not _valid_prefill_sizes(row) or row != sizes[0] for row in sizes)
+            or (target is not None and target != sizes[0])):
+        raise SuiteError("engine did not confirm prefill capture sizes")
+    return sizes[0]
+
+
 def _observed_priority(text):
     """Parse Core's dataclass repr without executing logged expressions."""
     if not re.fullmatch(r"IrOpPriorityConfig\([^()]*\)", text):
@@ -598,11 +607,7 @@ def runtime_evidence(case, log, model_config):
                 raise SuiteError("engine did not confirm " + ", ".join(requested))
             evidence["custom_ops"] = ops[0]
         if (compiler and PREFILL_SIZES in compiler) or (performance and not case.get("eager")):
-            sizes = [_compilation_field(line, PREFILL_SIZES) for line in configs]
-            target = (compiler or {}).get(PREFILL_SIZES, sizes[0])
-            if any(not _valid_prefill_sizes(row) or row != target for row in sizes):
-                raise SuiteError("engine did not confirm prefill capture sizes")
-            evidence[PREFILL_SIZES] = sizes[0]
+            evidence[PREFILL_SIZES] = _engine_prefill_sizes(configs, (compiler or {}).get(PREFILL_SIZES))
         elif compiler and not paired:
             # Ignore frontend arguments and backends from nested configs.
             pattern = re.compile(r"""\bcompilation_config=\{[^{}]*?["']backend["']\s*:\s*["']([^"']+)["']""")
@@ -1107,12 +1112,28 @@ def _probe_snapshot(log_file, *, worker_dispatch):
     return log_file.read_bytes()
 
 
+def _prefill_padding_matches(rows, sizes):
+    # These short, sequential suite probes use one DP rank and fixed speculation.
+    # Core takes the first compatible prefill bucket. FULL has its own decode grid.
+    for row in rows:
+        if row["mode"] == "PIECEWISE":
+            index = bisect_left(sizes, row["tokens"])
+            if index == len(sizes) or sizes[index] != row["padded"]:
+                return False
+    return True
+
+
 def probe_graph_window(before, after, *, output_rank=0):
     """Keep only batches logged between the original probes' two snapshots."""
     if not before or not after.startswith(before):
         raise SuiteError("probe window requires an append-only server log")
+    startup = before.decode(errors="replace")
     evidence = graph_evidence(after.decode(errors="replace"), output_rank=output_rank,
-                              previous_log=before.decode(errors="replace"))
+                              previous_log=startup)
+    configs = [line for line in startup.splitlines() if "Initializing a V1 LLM engine" in line]
+    if evidence["verdict"] == "PASS" and any(PREFILL_SIZES in line for line in configs):
+        if not _prefill_padding_matches(evidence["batches"], _engine_prefill_sizes(configs)):
+            evidence["verdict"] = "FAIL"
     # Keep the replay receipt independent of human-readable diagnostics.
     evidence.pop("coverage_issues", None)
     evidence.update(start_byte=len(before), end_byte=len(after),
@@ -1318,6 +1339,23 @@ def _probe_window_passed(run):
             counts[mode] += count
         if not counts["FULL"] or not counts["PIECEWISE"] or counts != data.get("dispatches"):
             return False
+    runtime, command = run.get("runtime", {}), run.get("command", [])
+    if not isinstance(runtime, dict) or not isinstance(command, list):
+        return False
+    sizes = runtime.get(PREFILL_SIZES)
+    if "--compilation-config" in command:
+        try:
+            config = json.loads(command[command.index("--compilation-config") + 1])
+        except (IndexError, TypeError, ValueError):
+            return False
+        if not isinstance(config, dict) or (PREFILL_SIZES in config and (
+                not _valid_prefill_sizes(config[PREFILL_SIZES]) or sizes != config[PREFILL_SIZES])):
+            return False
+    if PREFILL_SIZES in runtime:
+        if not _valid_prefill_sizes(sizes) or not _prefill_padding_matches(window["batches"], sizes):
+            return False
+    elif "performance_mode" in runtime or "--performance-mode" in command:
+        return False
     return all(n >= 0 for n in available.values())
 
 

@@ -1472,17 +1472,115 @@ def _frontend_logs(frontend):
     return startup, access, graph
 
 
+def _tp_ep_startup(model, layout, tp=2, *, aliases=None, spec=None):
+    pp, dcp = (2, 1) if layout == "pp" else (1, 2)
+    options = dict(model=model, tensor_parallel_size=tp, enable_expert_parallel=True, cudagraph_metrics=True)
+    options.update(spec or dict(speculative_config=dict(method="mtp", num_speculative_tokens=3)))
+    if aliases is not None:
+        options["served_model_name"] = aliases
+    served = aliases[0] if isinstance(aliases, list) and aliases else aliases or model
+    options["pipeline_parallel_size" if layout == "pp" else "decode_context_parallel_size"] = 2
+    log = (f"[startup.py:96] non-default args: {options!r}\n"
+           "(EngineCore pid=60) INFO 12-27 18:11:19 [core.py:162] Initializing a V1 LLM engine "
+           f"(v0.36.0) with config: model={model!r}, speculative_config=SpeculativeConfig(method='mtp', "
+           f"model={model!r}, num_spec_tokens=3), tensor_parallel_size={tp}, pipeline_parallel_size={pp}, "
+           f"data_parallel_size=1, decode_context_parallel_size={dcp}, dcp_comm_backend=ag_rs, "
+           f"enforce_eager=False, served_model_name={served}, enable_prefix_caching=True\n"
+           "(Worker pid=63) INFO 12-27 18:12:01 [parallel_state.py:2510] "
+           f"rank 0 in world size {tp * pp} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+           "TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n")
+    names = (["PP0_TP0_EP0", "PP0_TP1_EP1", "PP1_TP0_EP0", "PP1_TP1_EP1"] if layout == "pp" else
+             ["TP0_DCP0_EP0", "TP1_DCP1_EP1", "TP2_DCP0_EP2", "TP3_DCP1_EP3"][:tp])
+    return log + "".join(f"(Worker_{name} pid={i}) INFO Loading model\n" for i, name in enumerate(names, 63))
+
+
+@pytest.mark.parametrize("layout,old,new", [
+    ("pp", "'pipeline_parallel_size': 2", "'pipeline_parallel_size': 3"),
+    ("pp", "'tensor_parallel_size': 2", "'tensor_parallel_size': 4"),
+    ("pp", "'enable_expert_parallel': True", "'enable_expert_parallel': False"),
+    ("pp", "'cudagraph_metrics': True", "'cudagraph_metrics': True, 'kv_transfer_config': {'x': 1}"),
+    ("pp", "num_spec_tokens=3", "num_spec_tokens=1"),
+    ("pp", "world size 4", "world size 8"),
+    ("pp", "Worker pid=63", "Worker pid=64"),
+    ("pp", "PP1_TP1_EP1", "PP1_TP1_EP3"),
+    ("pp", "pid=66", "pid=65"),
+    ("pp", "Worker_PP1_TP0_EP0", "Worker"),
+    ("pp", "pipeline_parallel_size=2", "pipeline_parallel_size=1"),
+    ("pp", "enforce_eager=False", "enforce_eager=True"),
+    ("pp", "enforce_eager=False, ", ""),
+    ("pp", "enforce_eager=False", "enforce_eager=False, enforce_eager=True"),
+    ("pp", "served_model_name=m", "served_model_name=another"),
+    ("pp", "config: model='m'", "config: model='other'"),
+    ("dcp", "'model': 'm'", "'model': 'm', 'model_tag': 'another'"),
+    ("dcp", "'method': 'mtp'", "'method': 'mtp', 'num-speculative-tokens': 3"),
+    ("dcp", "'speculative_config':", "'spec_method': 'mtp', 'speculative_config':"),
+    ("pp", "'speculative_config':", "'spec_tokens': 4, 'speculative_config':"),
+    ("pp", "'speculative_config':", "'spec_model': 'another', 'speculative_config':"),
+    ("dcp", "'speculative_config': {", "'spec_model': 'm', 'speculative_config': {'model': 'm', "),
+    ("dcp", "'decode_context_parallel_size': 2", "'decode_context_parallel_size': 1"),
+    ("dcp", "decode_context_parallel_size=2", "decode_context_parallel_size=1"),
+    ("dcp", "dcp_comm_backend=ag_rs", "dcp_comm_backend=unknown"),
+    ("dcp", "TP1_DCP1_EP1", "TP1_DCP0_EP1"),
+    ("dcp", "world size 2", "world size 4"),
+    ("dcp", "'cudagraph_metrics': True", "'cudagraph_metrics': True, 'dcp_comm_backend': 'a2a'"),
+])
+def test_tp_ep_layout_binds_core_groups(layout, old, new):
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", layout)
+    assert old in log
+    bad = log.replace(old, new)
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(bad, bad, "m", layout, 2, 2, 3)
+
+
+@pytest.mark.parametrize("aliases", ["ci-m", ["ci-m", "secondary"], "", [], None])
+@pytest.mark.parametrize("spec", [
+    dict(spec_method="mtp", spec_tokens=3),
+    dict(spec_method="mtp", spec_tokens=3, spec_model="/model/m"),
+    dict(spec_method="mtp", speculative_config={"num-speculative-tokens": 3}),
+    dict(spec_tokens=3, speculative_config={"method": "mtp"}),
+])
+def test_tp_ep_layout_accepts_official_shorthand_and_binds_first_name(aliases, spec):
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("/model/m", "pp", aliases=aliases, spec=spec)
+    served = "ci-m" if aliases else "/model/m"
+    result = check_tp_ep_layout(log, log, served, "pp", 2, 2, 3)
+    assert result["served_model_name"] == served
+    assert result["model_path"] == "/model/m"
+    with pytest.raises(ValueError):
+        check_tp_ep_layout(log, log, "secondary", "pp", 2, 2, 3)
+
+
+def test_dcp_reuses_tp_ranks_and_rejects_changed_workers():
+    from tools.vllm_parallel_profile import check_tp_ep_layout
+
+    log = _tp_ep_startup("m", "dcp", tp=4).replace("dcp_comm_backend=ag_rs", "dcp_comm_backend=a2a")
+    more = "(Worker_TP2_DCP0_EP2 pid=65) INFO decode\n"
+    result = check_tp_ep_layout(log, log + more, "m", "dcp", 2, 4, 3)
+    assert result["world_size"] == 4 and result["dcp_comm_backend"] == "a2a"
+    for change in (more.replace("pid=65", "pid=92"), more.replace("DCP0", "DCP1"),
+                   "(EngineCore pid=96) INFO restart\n", "Using DeepEPHTAll2AllManager all2all manager.\n"):
+        with pytest.raises(ValueError):
+            check_tp_ep_layout(log, log + change, "m", "dcp", 2, 4, 3)
+
+
 @pytest.mark.parametrize("layout,fault", [
     ("tp", None), ("dp", None), ("pcp", None), ("pcp", "no_warning"),
     ("pcp", "late_warning"), ("pcp", "other_pid"), ("pcp", "no_manager"),
     ("dp", "missing_engine"), ("tp", "restart"), ("tp", "missing_chat"), ("tp", "unmarked"),
     ("ifb", None), ("ifb", "missing_engine"), ("ifb", "no_manager"),
+    ("pp", None), ("dcp", None), ("pp", "missing_engine"), ("dcp", "extra_engine"),
+    ("pp", "wrong_alias_metrics"),
 ])
 def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     from tools import vllm_evalscope as single
 
     monkeypatch.chdir(tmp_path)
     samples = SpeculativeWindowTests()
+    if layout == "pp":
+        samples.model = "ci-m"
     make_run(tmp_path, model=samples.model, complete=True)
     start, access, graph = _frontend_logs("python")
     options = dict(model=samples.model, cudagraph_metrics=True,
@@ -1493,7 +1591,7 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
         options.update(data_parallel_size=8, enable_expert_parallel=True)
         if fault != "no_manager":
             start += "Using AgRsAll2AllManager all2all manager.\n"
-    else:
+    elif layout in ("pcp", "dp"):
         pcp = layout == "pcp"
         options.update(enable_expert_parallel=True, prefill_context_parallel_size=8 if pcp else 1,
                        data_parallel_size=1 if pcp else 8,
@@ -1501,6 +1599,13 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
         if fault != "no_manager":
             start += f"Using DeepEP{'HT' if pcp else 'LL'}All2AllManager all2all manager.\n"
     entry = f"[startup.py:96] non-default args: {options!r}\n"
+    composite = layout in ("pp", "dcp")
+    if composite:
+        name = "PP0_TP0_EP0" if layout == "pp" else "TP0_DCP0_EP0"
+        start = start.replace("Worker_TP0_EP0", f"Worker_{name}")
+        entry = (_tp_ep_startup("/model/m", layout, aliases=[samples.model, "secondary"],
+                                spec=dict(spec_method="mtp", spec_tokens=3))
+                 if layout == "pp" else _tp_ep_startup(samples.model, layout))
     start += entry
     if layout == "pcp":
         warning = ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
@@ -1514,11 +1619,14 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
             start += warning.replace("pid=42", "pid=94") if fault == "other_pid" else warning
     delta = access * (31 if fault == "missing_chat" else 32) + graph + (entry if fault == "restart" else "")
     engines = 8 if layout in ("dp", "ifb") else 1
-    ranks = range(engines - int(fault == "missing_engine"))
+    ranks = range(engines - int(fault == "missing_engine") + int(fault == "extra_engine"))
     Path("before").write_text("".join(samples.positions(i, 1, (0, 0, 0)) + _finished(samples.model, i, 0)
                                       for i in ranks))
     Path("after").write_text("".join(samples.positions(i, 5) + _finished(samples.model, i, 32 // engines)
                                      for i in ranks))
+    if fault == "wrong_alias_metrics":
+        for path in (Path("before"), Path("after")):
+            path.write_text(path.read_text().replace("ci-m", "/model/m"))
     if fault == "unmarked":
         end = start + delta
     else:
@@ -1526,7 +1634,8 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     Path("start").write_text(start)
     Path("end").write_text(end)
     args = single.parse_args([".", "--model", samples.model, "--mtp-layout", layout,
-                              "--parallel-size", "8", "--draft-width", "3",
+                              "--parallel-size", "2" if composite else "8", "--draft-width", "3",
+                              *(["--tensor-parallel-size", "2"] if composite else []),
                               "--graph-logs", "start", "end",
                               "--speculative-metrics", "before", "after"])
     if fault:
@@ -1537,6 +1646,13 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     assert single.passed(args, result)
     assert result["metric_round"] == "a" * 32
     assert result["parallel"]["decode_engines"] == result["speculative"]["engines_checked"] == engines
+    if composite:
+        assert result["parallel"]["tensor_parallel_size"] == 2
+        world = 4 if layout == "pp" else 2
+        assert result["parallel"]["world_size"] == len(result["parallel"]["worker_pids"]) == world
+        assert result["parallel"]["engine_pid"] == 60
+        if layout == "dcp":
+            assert result["parallel"]["dcp_comm_backend"] == "ag_rs"
     assert result["parallel"]["expected_graph_mode"] == (
         "PIECEWISE" if layout == "pcp" else "FULL_AND_PIECEWISE")
     assert result["chat_window"]["frontend"] == "python"
@@ -1546,6 +1662,11 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
     ["--parallel-size", "8"], ["--mtp-layout", "tp"],
     ["--mtp-layout", "tp", "--parallel-size", "8", "--expected-graph-mode", "PIECEWISE"],
     ["--mtp-layout", "tp", "--parallel-size", "8", "--expected-frontend", "rust"],
+    ["--mtp-layout", "pp", "--parallel-size", "2"],
+    ["--mtp-layout", "pp", "--parallel-size", "2", "--tensor-parallel-size", "1"],
+    ["--mtp-layout", "dcp", "--parallel-size", "2", "--tensor-parallel-size", "3"],
+    ["--mtp-layout", "tp", "--parallel-size", "2", "--tensor-parallel-size", "2"],
+    ["--tensor-parallel-size", "2"],
 ])
 def test_eval_rejects_invalid_mtp_profile(options):
     from tools.vllm_evalscope import parse_args

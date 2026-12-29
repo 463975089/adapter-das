@@ -553,6 +553,19 @@ allgather_reducescatter。后两项都要检查每个解码引擎。指标中每
 只有同一服务在窗口开始前明确记录 Core 的 PCP 限制，才按 PIECEWISE 验收。
 此时无需再传 `--expected-graph-mode`。该检查不用于分离的 P/D 服务。
 
+单机 Python 还可以检查 PP 或 DCP 与 TP、EP、MTP3 的组合。保留上面的
+日志、指标和评测参数，只替换 `--mtp-layout` 所在行。例如四卡的两种布局如下。
+
+| 实际分组 | EvalScope 验收参数 |
+|---|---|
+| PP2 × TP2，每个流水线阶段各有一个 EP2 组 | `--mtp-layout pp --parallel-size 2 --tensor-parallel-size 2 --draft-width 3` |
+| TP4 内两个 DCP2 组，EP4 | `--mtp-layout dcp --parallel-size 2 --tensor-parallel-size 4 --draft-width 3` |
+
+两种布局都只启动一个 DP 引擎。用 `--model` 传首个服务别名，未设别名时传权重路径。
+验收分别核对 CLI 与引擎里的权重路径、服务名、图模式和实际 worker 分组。
+保留原始进程前缀与 rank 日志。窗口内重启、缺少 rank、混入其他进程或使用
+其他服务的指标均失败。布局验收不代表所选模型或注意力实现支持对应的并行方式。
+
 单机 IFB 基准可省略 `--all2all-backend`，也可显式选择 `auto` 或
 `allgather_reducescatter`。用 `python -m tools.vllm_parallel_probe --layout ifb`
 做短请求检查时，和 EvalScope 一样，启动日志必须已有 `AgRsAll2AllManager`。
@@ -890,6 +903,10 @@ top-5 候选及对数概率差异用于定位。HumanEval 32 仍需独立评测�
 同长度的两条请求不能靠汇总行区分先后。请保留原始字节格式的 `server.log`。
 汇总按 `[start_byte, end_byte)` 重新解析日志，验证 SHA256、统计来源、实际双图，
 并检查 PIECEWISE 的未补齐长度及次数与原请求回执一一匹配。
+对这组单 DP、固定推测宽度的短请求，引擎日志给出预填充捕获尺寸时，
+还要检查每条 PIECEWISE 的 `padded` 是否等于不小于 `tokens` 的最小捕获尺寸。
+例如输入长度为 5 时，`[1,2,4,8]` 要求补到 8，`[1,2,5,8]` 则要求保持 5。
+重放会从日志重新读取这组尺寸。FULL 使用独立解码尺寸，不套用此规则。
 
 Python 在两次取样前各等一个 Core 日志周期再加一秒，默认共增加约 22 秒。
 Rust 从输出 rank 直接记录每个批次。两者都先截取窗口再重放 logprobs。

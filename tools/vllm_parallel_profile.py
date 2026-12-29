@@ -13,6 +13,8 @@ PROFILES = {
     "dp": ("data_parallel_size", "deepep_low_latency", "DeepEPLL"),
     "ifb": ("data_parallel_size", "allgather_reducescatter", "AgRs"),
 }
+# EvalScope-only profiles have a second, independently specified TP axis.
+TP_EP_AXES = {"pp": "pipeline_parallel_size", "dcp": "decode_context_parallel_size"}
 _MANAGER = re.compile(r"\bUsing (\w+) all2all manager\.")
 
 
@@ -52,15 +54,20 @@ def check_layout(log, model, layout, size, width):
     return _check_axes(log, args, model, layout, size, width)
 
 
-def _check_axes(log, args, model, layout, size, width):
-    axis, backend, manager = PROFILES[layout]
+def _check_axes(log, args, model, layout, size, width, *, tp=None):
+    composite = layout in TP_EP_AXES
+    axis, backend, manager = (TP_EP_AXES[layout], None, None) if composite else PROFILES[layout]
     if args.get("model") != model or args.get("nnodes", 1) != 1:
         raise ValueError("unexpected model or node count")
-    axes = {entry[0] for entry in PROFILES.values()}
-    axes.update(("pipeline_parallel_size", "decode_context_parallel_size"))
-    if size < 2 or any(args.get(key, 1) != (size if key == axis else 1) for key in axes):
+    axes = {entry[0] for entry in PROFILES.values()} | set(TP_EP_AXES.values())
+    expected = {axis: size}
+    if composite:
+        if not tp or tp < 2 or size < 2 or (layout == "dcp" and tp % size):
+            raise ValueError("invalid TP or DCP group size")
+        expected["tensor_parallel_size"] = tp
+    if size < 2 or any(args.get(key, 1) != expected.get(key, 1) for key in axes):
         raise ValueError("parallel sizes do not match the selected profile")
-    if args.get("enable_expert_parallel", False) != bool(backend):
+    if args.get("enable_expert_parallel", False) != (composite or bool(backend)):
         raise ValueError("unexpected expert parallel setting")
     if backend:
         # Core omits default options from startup. Only the IFB reference
@@ -77,6 +84,103 @@ def _check_axes(log, args, model, layout, size, width):
     if not args.get("cudagraph_metrics") or args.get("enforce_eager"):
         raise ValueError("graph dispatch metrics required")
     return size if axis == "data_parallel_size" else 1
+
+
+def _tp_ep_request(args, model):
+    """Resolve the pre-engine CLI log using Core's public serving options."""
+    checkpoint = args.get("model")
+    if not isinstance(checkpoint, str) or not checkpoint or args.get("model_tag") not in (None, checkpoint):
+        raise ValueError("missing or conflicting model path")
+    # ModelConfig and the Prometheus model_name label use only the first alias.
+    alias = args.get("served_model_name")
+    if isinstance(alias, list):
+        if not all(isinstance(name, str) and name for name in alias):
+            raise ValueError("invalid served model names")
+        alias = alias[0] if alias else None
+    if (alias is not None and not isinstance(alias, str)) or (alias or checkpoint) != model:
+        raise ValueError("expected the first served model name or the default model path")
+
+    # startup.py runs before EngineArgs.create_speculative_config merges CLI
+    # shortcuts. Reject duplicates even if one spelling uses a hyphen.
+    raw = args.get("speculative_config")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict) or not all(isinstance(key, str) for key in raw):
+        raise ValueError("invalid speculative configuration")
+    spec = {key.replace("-", "_"): value for key, value in raw.items()}
+    if len(spec) != len(raw):
+        raise ValueError("duplicate speculative option")
+    for flag, key in (("spec_method", "method"), ("spec_model", "model"),
+                      ("spec_tokens", "num_speculative_tokens")):
+        if args.get(flag) is not None:
+            if key in spec:
+                raise ValueError(f"conflicting speculative option {flag}")
+            spec[key] = args[flag]
+    return checkpoint, spec
+
+
+def check_tp_ep_layout(before, after, model, layout, size, tp, width):
+    """Verify a single engine with PP x TP or DCP subgroups inside TP."""
+    if layout not in TP_EP_AXES or not after.startswith(before):
+        raise ValueError("expected a PP or DCP layout with an append-only server log")
+    args = _startup(before)
+    if args.get("kv_transfer_config"):
+        raise ValueError("expected a single-node model without KV transfer")
+    checkpoint, spec = _tp_ep_request(args, model)
+    _check_axes(before, dict(args, speculative_config=spec), checkpoint, layout, size, width, tp=tp)
+    pp, dcp = (size, 1) if layout == "pp" else (1, size)
+    world = tp * pp
+    # ParallelConfig.use_all2all is false at DP=PCP=1, even with EP enabled.
+    if _MANAGER.search(after):
+        raise ValueError("unexpected all2all manager for TP+EP")
+    start, delta = (re.sub(r"\x1b\[[0-9;]*m", "", text) for text in (before, after[len(before):]))
+    init = "Initializing a V1 LLM engine"
+    if init in delta or " is assigned as DP rank " in delta:
+        raise ValueError("engine or process group restarted in parallel window")
+    engines = re.findall(r"^\(EngineCore pid=([1-9]\d*)\) INFO [^\n]*\[core\.py:\d+\] "
+                         r"Initializing a V1 LLM engine \(v[^)]+\) with config: (.*)$", start, re.M)
+    if len(engines) != 1 or start.count(init) != 1:
+        raise ValueError("expected one EngineCore initialization")
+    engine_pid, config = engines[0]
+    expected = (f"tensor_parallel_size={tp}, pipeline_parallel_size={pp}, data_parallel_size=1, "
+                f"decode_context_parallel_size={dcp}, dcp_comm_backend=")
+    backend = re.findall(re.escape(expected) + r"(ag_rs|a2a)\b", config)
+    prefix = f"model={checkpoint!r}, speculative_config=SpeculativeConfig(method='mtp', model="
+    if (not config.startswith(prefix)
+            or ("model" in spec and not config.startswith(f"{prefix}{spec['model']!r}, "))
+            or re.findall(r", enforce_eager=([^,]+)", config) != ["False"]
+            or config.count(", served_model_name=") != 1
+            or not re.search(rf", served_model_name={re.escape(model)}(?=, |$)", config)
+            or re.findall(r"\bnum_spec_tokens=(\d+)\)", config) != [str(width)]
+            or len(backend) != 1 or args.get("dcp_comm_backend", backend[0]) != backend[0]):
+        raise ValueError("resolved engine configuration does not match the requested MTP layout")
+
+    # Core logs the group assignment only on local rank zero, before changing
+    # the generic Worker name to its PP, TP, DCP and EP coordinates.
+    root = re.findall(r"^\(Worker pid=([1-9]\d*)\) INFO [^\n]*\[parallel_state\.py:\d+\] "
+                      rf"rank 0 in world size {world} is assigned as DP rank 0, PP rank 0, PCP rank 0, "
+                      r"TP rank 0, ETP rank 0, EP rank 0, EPLB rank (?:N/A|0)\s*$", start, re.M)
+    if len(root) != 1 or start.count(" is assigned as DP rank ") != 1:
+        raise ValueError("missing or conflicting Core rank assignment")
+    proc = re.compile(r"^\((EngineCore\w*|Worker_\w+) pid=([1-9]\d*)\)", re.M)
+    observed = set(proc.findall(start))
+    workers = {name: pid for name, pid in observed if name != "EngineCore"}
+    if (len(observed) != world + 1 or len(workers) != world
+            or len({pid for _, pid in observed}) != len(observed)
+            or not set(proc.findall(delta)) <= observed):
+        raise ValueError("missing, duplicate or changed TP+EP process")
+    for rank in range(world):
+        stage, shard = divmod(rank, tp)
+        name = (f"Worker_PP{stage}_TP{shard}_EP{shard}" if layout == "pp" else
+                f"Worker_TP{shard}_DCP{shard % dcp}_EP{shard}")
+        if name not in workers or (rank == 0 and workers[name] != root[0]):
+            raise ValueError("worker ranks do not match the Core groups")
+    evidence = dict(model_path=checkpoint, served_model_name=model,
+                    tensor_parallel_size=tp, world_size=world, engine_pid=int(engine_pid),
+                    worker_pids={name: int(workers[name]) for name in sorted(workers)})
+    if layout == "dcp":
+        evidence["dcp_comm_backend"] = backend[0]
+    return evidence
 
 
 def check_layerwise_startup(log, model, side, size, width, device):
@@ -128,7 +232,7 @@ def resolve_graph_mode(before, after, layout, size):
     delta = after[len(before):]
     if re.search(r"\[startup\.py:\d+\] non-default args:", delta):
         raise ValueError("unexpected server startup in parallel window")
-    manager = PROFILES[layout][2]
+    manager = None if layout in TP_EP_AXES else PROFILES[layout][2]
     if manager and set(_MANAGER.findall(delta)) - {f"{manager}All2AllManager"}:
         raise ValueError("conflicting all2all manager in parallel window")
     if layout == "pcp":

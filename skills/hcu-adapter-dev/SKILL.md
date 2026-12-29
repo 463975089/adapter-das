@@ -85,6 +85,11 @@ PCP+EP 使用高吞吐，并与 DP 的低延时分开。独占服务可在启动
 EvalScope 对应用 `--mtp-layout ifb`。优先省略 `--all2all-backend`，仅在日志确认
 `AgRsAll2AllManager` 时认定为 allgather_reducescatter。单独核对 MoE 后端。
 不得用 IFB 结果替代 DeepEP 低延时或 PD 分离测试。
+单机 Python 的 PP 或 DCP 叠加 TP、EP 和 MTP3 时，用 EvalScope 的
+`--mtp-layout pp` 或 `--mtp-layout dcp`，同时传布局轴大小和 `--tensor-parallel-size`。
+PP 的总卡数等于 PP × TP，DCP 在 TP 内分组，DCP 大小必须整除 TP。
+核对独立的权重路径、首个服务别名、引擎生效配置和所有 worker 分组。
+两种布局均为单个 DP 引擎，不能借用 DP 或 PCP 服务的通信记录。
 复核时保留原服务日志、前后指标、`checkpoint.json`
 和 `answers.json`。原始运行和 `--replay` 都要核对全部预热和正式请求的序号、
 结束原因、输出长度和摘要。出现错误答案时收齐其他请求与结束指标，仍须判失败。
@@ -380,6 +385,10 @@ NONE 调度次数和 `graphs.coverage_issues`。NONE 表示该批没有走图。
 `--compilation-config '{"prefill_cudagraph_capture_token_sizes":[1,2,3,4,5,6,7,8,16,24,32]}'`，
 核对引擎生效配置和实际 PIECEWISE 输入行数、补齐行数。该对照不修改解码捕获，
 也不将某道题的长度写入日常服务默认值。
+单 DP、固定推测宽度的短探针对每条 PIECEWISE 记录检查实际档位。
+从引擎记录取不小于输入长度的最小预填充尺寸，缺档、越界或跳档均失败。
+例如 5 个 token 遇到 `[1,2,4,8]` 应补到 8，有 5 这个档位时就用 5。
+FULL 使用独立的解码尺寸。多 DP 同步补齐、动态推测与 PD 窗口需按各自调度方式验证。
 
 测量 W8A8 的算子影响时，每个前端先跑默认组，再把以下参数单独或一起加到
 `tools.vllm_model_suite --compare-graphs --probe-logprobs`。eager 和图组使用相同设置。

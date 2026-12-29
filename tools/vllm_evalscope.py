@@ -9,10 +9,14 @@ from pathlib import Path
 
 if __package__:
     from tools.vllm_output_diagnostics import repeated_tail
-    from tools.vllm_parallel_profile import PROFILES, check_layout, resolve_graph_mode
+    from tools.vllm_parallel_profile import (
+        PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode,
+    )
 else:
     from vllm_output_diagnostics import repeated_tail
-    from vllm_parallel_profile import PROFILES, check_layout, resolve_graph_mode
+    from vllm_parallel_profile import (
+        PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode,
+    )
 
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
@@ -535,16 +539,25 @@ def parse_args(argv=None):
                              "its startup records and the expected graph source")
     parser.add_argument("--expected-graph-mode",
                         choices=("FULL_AND_PIECEWISE", "PIECEWISE", "FULL"))
-    parser.add_argument("--mtp-layout", choices=PROFILES,
+    parser.add_argument("--mtp-layout", choices=(*PROFILES, *TP_EP_AXES),
                         help="Verify the single-node Python MTP layout and derive graph "
                              "coverage from the same service's Core startup records")
     parser.add_argument("--parallel-size", type=int, help="Expected size of the MTP layout axis")
+    parser.add_argument("--tensor-parallel-size", type=int,
+                        help="Required TP size for --mtp-layout pp or dcp, both with EP")
     parser.add_argument("--layerwise-mtp", nargs=2, type=Path, metavar=("P_BEFORE", "P_AFTER"),
                         help="Pair producer logs with the decode --graph-logs for layerwise "
                              "Mooncake PCP+EP and DP+EP. Preserve strict decode graph coverage.")
     parser.add_argument("--rdma-devices", nargs=2, metavar=("P_DEVICE", "D_DEVICE"),
                         help="Expected producer and consumer HCAs for --layerwise-mtp")
     args = parser.parse_args(argv)
+    if args.mtp_layout in TP_EP_AXES:
+        if not args.tensor_parallel_size or args.tensor_parallel_size < 2:
+            parser.error("--mtp-layout pp and dcp require --tensor-parallel-size >= 2")
+        if args.mtp_layout == "dcp" and args.parallel_size and args.tensor_parallel_size % args.parallel_size:
+            parser.error("DCP size must divide --tensor-parallel-size")
+    elif args.tensor_parallel_size is not None:
+        parser.error("--tensor-parallel-size requires --mtp-layout pp or dcp")
     if args.rdma_devices and not args.layerwise_mtp:
         parser.error("--rdma-devices requires --layerwise-mtp")
     if args.layerwise_mtp:
@@ -686,14 +699,20 @@ def validate(args):
                 if verify_pair(start, end, *metrics[:2]) != result["metric_round"]:
                     raise ValueError("prefill and decode metric rounds differ")
     if args.mtp_layout:
-        engines = check_layout(before, args.model, args.mtp_layout, args.parallel_size,
-                               args.draft_width)
+        groups = {}
+        if args.mtp_layout in TP_EP_AXES:
+            groups = check_tp_ep_layout(before, after, args.model, args.mtp_layout, args.parallel_size,
+                                        args.tensor_parallel_size, args.draft_width)
+            engines = 1
+        else:
+            engines = check_layout(before, args.model, args.mtp_layout, args.parallel_size,
+                                   args.draft_width)
         if args.expected_decode_engines not in (None, engines):
             raise ValueError("decode engine count conflicts with the verified MTP layout")
         mode, override = resolve_graph_mode(before, after, args.mtp_layout, args.parallel_size)
         result["parallel"] = dict(layout=args.mtp_layout, size=args.parallel_size,
                                   decode_engines=engines, expected_graph_mode=mode,
-                                  core_pcp_restriction=override)
+                                  core_pcp_restriction=override, **groups)
     decode_window = None
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(
