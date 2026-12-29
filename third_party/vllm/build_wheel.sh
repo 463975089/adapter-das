@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #
-# Run INSIDE the Rocky 8 / glibc 2.28 DTK container, from an adapter-das checkout
-# whose build.py has the stamp + auditwheel changes:
+# Generic Linux build helper: run inside a DTK container from an adapter-das
+# checkout. It builds the raw vLLM wheel; manylinux repair is intentionally a
+# separate OS/glibc-specific step (`repair_manylinux.py`).
 #   cd <adapter-das checkout>
-#   bash third_party/vllm/build_manylinux_rocky8.sh
+#   bash third_party/vllm/build_wheel.sh
 #
 # Optional:
 #   REPO_ROOT=/path/to/adapter-das
@@ -13,16 +14,12 @@
 #   DAS_BUILD_STAMP=2612291530.g52efa2         (fixed stamp; default time + HEAD)
 #
 # Result:
-#   dist/vllm-0.36.0+dtk2610.torch2130.<stamp>-cp312-cp312-manylinux_2_28_x86_64.whl
+#   dist/vllm-0.36.0+dtk2610.torch2130.<stamp>-cp312-cp312-linux_x86_64.whl
+# Then run third_party/vllm/repair_manylinux.py on a glibc 2.28 host (Rocky8).
 set -euo pipefail
 
 REPO_ROOT="${REPO_ROOT:-$PWD}"
 cd "$REPO_ROOT"
-
-if ! ldd --version | head -n1 | grep -q '2\.28'; then
-  echo "ERROR: run this inside the Rocky 8 / glibc 2.28 DTK image; got: $(ldd --version | head -n1)" >&2
-  exit 1
-fi
 
 source /opt/dtk/env.sh
 export ROCM_PATH=/opt/dtk
@@ -36,7 +33,7 @@ TRUSTED="10.16.1.201"
 python3 -m pip install --no-cache-dir -i "$INDEX" --trusted-host "$TRUSTED" \
   "torch==2.13.0" \
   "setuptools>=78.1.1,<81" "wheel==0.45.1" \
-  setuptools-scm setuptools-rust auditwheel patchelf
+  setuptools-scm setuptools-rust
 
 # --- AICC / AI LLVM 22 ---
 if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
@@ -45,20 +42,14 @@ if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
   rm -f /tmp/hcu_llvm_installer.sh
 fi
 
-# OpenSSL (vendored by vLLM Rust frontend) needs Perl IPC::Cmd. Rocky8's
-# minimal perl does not include it by default.
-if ! perl -MIPC::Cmd -e1 >/dev/null 2>&1; then
-  dnf install -y perl-IPC-Cmd
-fi
-
-# --- Rust 1.95.0: install rustup/toolchain inside this Rocky8 container ---
+# --- Rust 1.95.0: install rustup/toolchain inside this container ---
 export CARGO_HOME="$HOME/.cargo"
 export RUSTUP_HOME="$HOME/.rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.95.0
 if [[ ! -x "$CARGO_HOME/bin/rustup" ]]; then
-  # Tuna mirrors the rustup-init binary; its Rust 1.95 dist is absent, so use
-  # static.rust-lang.org for the toolchain itself.
+  # Tuna mirrors the rustup-init binary; use static.rust-lang.org for the
+  # toolchain itself.
   wget -q -O /tmp/rustup-init \
     "https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
   chmod +x /tmp/rustup-init
@@ -105,7 +96,7 @@ export DAS_PLATFORM_TAG="dtk${DAS_DTK_TAG#dtk}.${TORCH_TAG}"
 echo "DAS_PLATFORM_TAG=$DAS_PLATFORM_TAG"
 echo "DAS_BUILD_STAMP=$DAS_BUILD_STAMP"
 
-# --- Build vLLM source -> auditwheel manylinux_2_28 repair ---
+# --- Build vLLM source (raw linux wheel; repair manylinux separately) ---
 args=()
 if [[ -n "${VLLM_MIRROR:-}" ]]; then
   args+=(--mirror "$VLLM_MIRROR")

@@ -4,7 +4,6 @@
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,53 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM = "https://github.com/vllm-project/vllm.git"
 PATCH = Path(__file__).with_name("hcu.patch")
 LOCK = Path(__file__).with_name("hcu.lock.json")
-MANYLINUX_PLATFORM = "manylinux_2_28_x86_64"
-# Runtime libraries provided by the HCU/DTK, host PyTorch/TorchAudio/ffmpeg,
-# NUMA/MPI/IB stacks are not vendored into the wheel.  This mirrors the
-# reviewed manylinux_repair script used for the torch/HCU wheels.
-MANYLINUX_EXCLUDES = (
-    "libgalaxyhip.so.*",
-    "libMIOpen.so.*",
-    "librccl.so.*",
-    "libhipblas.so.*",
-    "libhipfft.so*",
-    "libhiprand.so.*",
-    "libhipsolver.so.*",
-    "libhipsparse.so.*",
-    "libhipnn.so*",
-    "librocblas.so.*",
-    "librocsolver.so.*",
-    "librocfft.so.*",
-    "librocrand.so.*",
-    "librocsparse.so.*",
-    "librocm_smi64.so.*",
-    "libhipprof*",
-    "libroctracer64*",
-    "libroctx64*",
-    "librocfft-device-*.so.*",
-    "libc10.so",
-    "libc10_hip.so",
-    "libtorch_cpu.so",
-    "libtorch_hip.so",
-    "libtorch_python.so",
-    "libtorch.so",
-    "libtorchaudio*",
-    "_torchaudio*",
-    "libavcodec*",
-    "libavdevice*",
-    "libavfilter*",
-    "libavformat*",
-    "libavutil*",
-    "libsox*",
-    "libomp.so",
-    "libhipblaslt.so.*",
-    "libhyfile*",
-    "libnuma.so.*",
-    "libmpi*",
-    "libpmix*",
-    "libibverbs*",
-    "libnl*",
-)
 
 # Git authentication belongs to source acquisition only. Build tools and
 # wheel executables must not inherit arbitrary variables from a CI runner.
@@ -150,41 +102,6 @@ def build_environment(version):
     return env
 
 
-def auditwheel_environment(env):
-    lib_dirs = []
-    torch = importlib.util.find_spec("torch")
-    if torch is not None and torch.origin:
-        lib_dirs.append(Path(torch.origin).parent / "lib")
-    for path in ("/opt/intel/mkl/lib/intel64_lin",
-                 "/opt/intel/oneapi/mkl/2024.2/lib",
-                 "/opt/hyhal/lib"):
-        if Path(path).is_dir():
-            lib_dirs.append(Path(path))
-    if not lib_dirs:
-        return env
-    library_path = os.pathsep.join(str(path) for path in lib_dirs)
-    if env.get("LD_LIBRARY_PATH"):
-        library_path += os.pathsep + env["LD_LIBRARY_PATH"]
-    return {**env, "LD_LIBRARY_PATH": library_path}
-
-
-def repair_manylinux(wheel, env):
-    output = wheel.parent / "repaired"
-    output.mkdir()
-    command = [
-        sys.executable, "-m", "auditwheel", "repair",
-        "--plat", MANYLINUX_PLATFORM, "--only-plat",
-    ]
-    for pattern in MANYLINUX_EXCLUDES:
-        command += ["--exclude", pattern]
-    command += ["-w", str(output), str(wheel)]
-    subprocess.run(command, env=auditwheel_environment(env), check=True)
-    repaired, = output.glob("vllm-*.whl")
-    if not repaired.name.endswith(f"-{MANYLINUX_PLATFORM}.whl"):
-        raise ValueError(f"unexpected repaired wheel platform tag: {repaired.name}")
-    return repaired
-
-
 def verify(wheel, version, env):
     with ZipFile(wheel) as archive:
         for name in ("_C", "_C_stable_libtorch", "_moe_C_stable_libtorch", "_rocm_C"):
@@ -218,8 +135,6 @@ def main():
         with TemporaryDirectory(prefix="vllm-check-") as folder:
             prepare(Path(folder), target, mirror)
         return
-    if importlib.util.find_spec("auditwheel") is None:
-        raise RuntimeError("auditwheel is required; install auditwheel and patchelf")
     version = wheel_version(target)
     env = build_environment(version)
     dist = ROOT / "dist"
@@ -232,10 +147,9 @@ def main():
                     [sys.executable, "setup.py", "bdist_wheel"]):
             subprocess.run(cmd, cwd=src, env=env, check=True)
         wheel, = (src / "dist").glob(f"vllm-{version}-*.whl")
-        repaired = repair_manylinux(wheel, env)
-        verify(repaired, version, env)
-        shutil.move(repaired, dist / repaired.name)
-        print(f"Verified {repaired.name}", flush=True)
+        verify(wheel, version, env)
+        shutil.move(wheel, dist / wheel.name)
+        print(f"Verified {wheel.name}", flush=True)
 
 
 if __name__ == "__main__":
