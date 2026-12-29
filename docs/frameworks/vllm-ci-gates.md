@@ -688,6 +688,45 @@ Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 
 PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
 下列双卡 G5 和四卡 PP 任务仅在手动选择时运行，常规 PR 标签和夜测范围保持不变。
 
+### Qwen 的多卡 L2 和双前端图执行
+
+在 `hcu-nightly-test.yml` 手动运行时，选择包含 vLLM 的任务，`vllm_l2_models` 填下表中
+**一个** ID。四卡 runner 上先按清单检查所需卡的空闲状态，模型根目录由
+`HCU_VLLM_MODEL_ROOT` 指定。现有默认单卡列表和定时任务保持原样。
+
+| 模型 ID | 设备 | 主要检查 |
+|---|---|---|
+| `q38-27b-bf16`、`q38-27b-int8` | 0、1 | TP2、MTP3、前缀缓存 |
+| `q38-27b-prefix` | 0、1 | 另测 64 token 边界和共享检查点 |
+| `q4-ple-w4a8`、`q4-ple-w8a8` | 0、1 | TP2、EP、MTP3、工具调用和前缀缓存 |
+| `q38-next-int8` | 0–3 | TP4、EP、MTP3、工具调用和前缀缓存 |
+
+单填 ID 时对照 Python 的 eager 和默认图。加 `:rust` 时在 Rust 前端做同一对照。
+例如 `q4-ple-w8a8:rust`。加 `:frontends` 时对比 Python 与 Rust 的服务功能，
+该项不采集图执行统计。不要把仅有捕获日志的结果记作 G5 通过。
+
+在已安装配套 wheel 的独占环境下，也可从 Adapter 根目录逐项执行。以下两条命令分别
+验证同一清单的两种前端。将模型根目录改成实际挂载点，复测时使用新的结果目录。
+
+```bash
+python -m tools.vllm_model_suite q4-ple-w4a8 \
+  --manifest tests/manifests/vllm_qwen_mtp_v036.json \
+  --model-root /model --devices 0,1 --compare-graphs --graph-frontend python \
+  --probe-logprobs --out results/q4-w4a8-python
+
+python -m tools.vllm_model_suite q4-ple-w4a8 \
+  --manifest tests/manifests/vllm_qwen_mtp_v036.json \
+  --model-root /model --devices 0,1 --compare-graphs --graph-frontend rust \
+  --probe-logprobs --out results/q4-w4a8-rust
+```
+
+`--graph-frontend` 仅用于 `--compare-graphs`。清单已指定前端时，两者必须一致。
+在 `default/result.json` 分别检查 `graphs` 与 `probe_graph_window`。前者记录服务
+自启动到原始请求结束时的统计，后者仅包含两条短请求对应的日志区间。
+两份记录都要求 FULL 和 PIECEWISE 实际执行，且统计来源必须与前端一致。
+关闭 logprobs 回放时仍执行窗口检查。保留同目录的 `server.log`，方便通过
+`recheck_probe_window` 复算字节区间和摘要。
+
 ### 共享前缀检查点的相邻边界
 
 在独占的本地引擎上按顺序执行。以下示例使用 TP2、MTP3 和默认图策略。

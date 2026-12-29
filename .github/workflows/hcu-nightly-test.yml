@@ -12,7 +12,7 @@ on:
         options: [all, sglang, vllm]
         default: all
       vllm_l2_models:
-        description: 'vLLM L2 model IDs from tests/manifests/vllm_l2_models.json'
+        description: 'vLLM L2 model IDs or one Qwen TP2/TP4 case such as q4-ple-w4a8, q4-ple-w8a8:rust or q38-next-int8:frontends'
         default: 'q25-05b q3-32b q3-30b-a3b'
       l2_models:
         description: "L2 模型 id，空格分隔（见 tests/tools/run_model_suite.sh 的 MODELS；单卡池只能跑单卡模型）"

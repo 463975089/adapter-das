@@ -1124,18 +1124,12 @@ def recheck_probe_window(log, window):
     return window
 
 
-def wait_graph_metrics(log_file, process, timeout=30):
-    deadline = time.monotonic() + timeout
-    while True:
-        log = log_file.read_text(errors="replace")
-        evidence = graph_evidence(log)
-        if (evidence["verdict"] == "PASS" or time.monotonic() >= deadline
-                or process.poll() is not None):
-            restriction = _pcp_restriction(log, getattr(process, "args", None))
-            if restriction:
-                evidence["pcp_restriction"] = restriction
-            return evidence
-        time.sleep(1)
+def _service_graph_metrics(log, command):
+    evidence = graph_evidence(log)
+    restriction = _pcp_restriction(log, command)
+    if restriction:
+        evidence["pcp_restriction"] = restriction
+    return evidence
 
 
 def tool_start_id(path, marker):
@@ -1286,6 +1280,40 @@ def _probe_inputs(run):
     return [(row["prompt"], row["usage"]["prompt_tokens"]) for row in receipts["original"]]
 
 
+def _probe_window_passed(run):
+    """Check the original dispatches against the service snapshot, before any replay."""
+    window, service = run.get("probe_graph_window"), run.get("graphs")
+    if not isinstance(window, dict) or not isinstance(service, dict):
+        return False
+    start, end = window.get("start_byte"), window.get("end_byte")
+    digest = window.get("sha256")
+    if (type(start) is not int or type(end) is not int or not 0 < start < end
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return False
+    # recheck_probe_window verifies the raw bytes when the log is available.
+    # In a saved pair, each original batch must also occur in the service log.
+    source = "worker_dispatch" if run.get("rust_requested") else None
+    available = Counter()
+    for data, sign in ((service, 1), (window, -1)):
+        if (data.get("verdict") != "PASS" or data.get("captured") is not True
+                or data.get("modes") != ["FULL_AND_PIECEWISE"] or data.get("source") != source
+                or not isinstance(data.get("batches"), list)):
+            return False
+        counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
+        for row in data["batches"]:
+            if not isinstance(row, dict):
+                return False
+            mode, tokens, padded, count = (row.get(k) for k in ("mode", "tokens", "padded", "count"))
+            if (not isinstance(mode, str) or mode not in counts
+                    or not all(type(n) is int and n > 0 for n in (tokens, padded, count)) or padded < tokens):
+                return False
+            available[mode, tokens, padded] += sign * count
+            counts[mode] += count
+        if not counts["FULL"] or not counts["PIECEWISE"] or counts != data.get("dispatches"):
+            return False
+    return all(n >= 0 for n in available.values())
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
     gates = _paired_gates(eager, default)
@@ -1301,7 +1329,18 @@ def compare_graphs(eager, default):
         if not (type(tokens[0]) is int and tokens[0] > 0 and tokens[0] == tokens[1]):
             gates[gate] = "FAIL"
         matched[gate] = bool(pair[0].get("choices")) and pair[0]["choices"] == pair[1].get("choices")
-    gates["G5-graph"] = "PASS" if (same_config and parity and evidence.get("verdict") == "PASS") else "FAIL"
+    # The implicit Python default may omit runtime.frontend on both arms.
+    # Explicit selections have a launch receipt and must match on both arms.
+    rust = default.get("rust_requested")
+    runtimes = [run.get("runtime", {}) for run in (eager, default)]
+    same_frontend = (type(rust) is bool and eager.get("rust_requested") is rust
+                     and all(isinstance(runtime, dict) for runtime in runtimes))
+    if same_frontend and (rust or any("frontend" in runtime for runtime in runtimes)):
+        same_frontend = all(runtime.get("frontend") == ("rust" if rust else "python")
+                            for runtime in runtimes)
+    covered = (same_frontend and default["gates"].get("G5-graph") == "PASS"
+               and _probe_window_passed(default))
+    gates["G5-graph"] = "PASS" if same_config and parity and covered else "FAIL"
     report = {"gates": gates, "graphs": evidence,
               "same_model_config": same_config, "probe_parity": parity,
               "probe_differences": differences, "identical_choices": matched}
@@ -1698,17 +1737,20 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                 if case.get("probe_logprobs"):
                     result["gates"]["probe-logprobs"] = "FAIL"
                     receipts = result["probe_receipts"] = {}
-                window = receipts is not None and not case.get("eager")
+                window = not case.get("eager")
                 if window:
+                    result["gates"]["G5-graph"] = "FAIL"
                     worker_dispatch = "--worker-extension-cls" in command
                     before_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
                 result["graph_probes"] = exercise_graphs(base, name, receipts=receipts)
-                if not case.get("eager"):
-                    result["graphs"] = wait_graph_metrics(output/"server.log", server.process)
-                    result["gates"]["G5-graph"] = result["graphs"]["verdict"]
                 if window:
+                    # _probe_snapshot already drains the Core statistics interval.
+                    # Freeze both views from the same bytes before diagnostic traffic.
                     after_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
+                    result["graphs"] = _service_graph_metrics(after_probes.decode(errors="replace"), command)
                     result["probe_graph_window"] = probe_graph_window(before_probes, after_probes)
+                    if _probe_window_passed(result):
+                        result["gates"]["G5-graph"] = "PASS"
                 # Freeze the original G5 window before asking for any diagnostics.
                 if receipts is not None:
                     result["probe_logprobs"] = exercise_graphs(
@@ -1925,6 +1967,8 @@ def main(argv=None):
     pair = parser.add_mutually_exclusive_group()
     pair.add_argument("--compare-graphs", action="store_true",
                       help="compare eager with Core defaults and require FULL and PIECEWISE runtime dispatches")
+    parser.add_argument("--graph-frontend", choices=("python", "rust"),
+                        help="use one frontend for both graph comparison arms unless the manifest conflicts")
     parser.add_argument("--probe-logprobs", action="store_true",
                         help="repeat the two graph probes after measuring G5 and record top-5 logprobs")
     pair.add_argument("--compare-frontends", action="store_true",
@@ -1953,6 +1997,8 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path, help="previous observation output directory")
     parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if args.graph_frontend and not args.compare_graphs:
+        parser.error("--graph-frontend requires --compare-graphs")
     if args.probe_logprobs and not args.compare_graphs:
         parser.error("--probe-logprobs requires --compare-graphs")
     if hasattr(args, "hf_overrides"):
@@ -2000,12 +2046,19 @@ def main(argv=None):
         ids = select_models(cases, args.models)
     except SuiteError as exc:
         parser.error(str(exc))
+    if args.graph_frontend:
+        rust = args.graph_frontend == "rust"
+        for case in cases:
+            if case["id"] in ids and case.get("rust", rust) is not rust:
+                parser.error(f"--graph-frontend conflicts with the manifest for {case['id']}")
     if (not re.fullmatch(r"(?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*", args.devices)
             or len(set(args.devices.split(','))) != len(args.devices.split(','))):
         parser.error("devices must be unique explicit numeric IDs")
     devices = list(map(int, args.devices.split(',')))
     summary = {"framework": "vllm", "layer": "L2", "models": {}, "items": {}, "verdict": "FAIL"}
     summary["placements"] = {}
+    if args.graph_frontend:
+        summary["graph_frontend"] = args.graph_frontend
     summary["unselected_explicit"] = [c["id"] for c in cases if c.get("explicit_only") and c["id"] not in ids]
     try:
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
@@ -2022,6 +2075,8 @@ def main(argv=None):
             if args.compare_graphs:
                 reference_name, graph_name = "eager", "default"
                 overrides = {}
+                if args.graph_frontend:
+                    case = dict(case, rust=args.graph_frontend == "rust")
                 if args.probe_logprobs:
                     overrides["probe_logprobs"] = True
                 if args.performance_mode:

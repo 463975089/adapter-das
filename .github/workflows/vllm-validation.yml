@@ -91,10 +91,47 @@ jobs:
           # 由 pr-hcu-test.yml（pull_request_target）调用时会检出 fork PR 的 merge 提交；
           # 来自 nightly 等非 PR 上下文时该输入不起作用
           allow-unsafe-pr-checkout: true
+      - name: Select L2 manifest and devices before preflight
+        id: l2_plan
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'models'
+        env:
+          MODEL_IDS: ${{ inputs.models }}
+        # Manual vllm_l2_models accepts one Qwen ID with an optional
+        # :graphs, :rust or :frontends suffix. The scheduled list stays TP1.
+        run: |
+          python3 -I -S - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from pathlib import Path
+          root = Path("tests/manifests")
+          raw = os.environ["MODEL_IDS"].strip(" \t")
+          if not raw or any(c.isspace() and c not in " \t" for c in raw):
+              raise SystemExit("Expected space-separated model IDs")
+          model = raw.partition(":")[0]
+          if model in {"q38-27b-bf16", "q38-27b-prefix", "q38-27b-int8", "q38-next-int8",
+                       "q4-ple-w4a8", "q4-ple-w8a8"}:
+              if raw not in {model, model + ":graphs", model + ":rust", model + ":frontends"}:
+                  raise SystemExit("Select one manual Qwen model with optional :graphs, :rust or :frontends")
+              data = json.loads((root / "vllm_qwen_mtp_v036.json").read_bytes())
+              case, = [dict(data["defaults"], **row) for row in data["models"] if row["id"] == model]
+              if case["tp"] not in (2, 4) or case.get("pp", 1) != 1 or case.get("pcp", 1) != 1:
+                  raise SystemExit("Expected a TP2 or TP4 model on the reserved four-card runner")
+              devices = ",".join(map(str, range(case["tp"])))
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  print("HIP_VISIBLE_DEVICES=" + devices, file=env)
+                  print("CUDA_VISIBLE_DEVICES=" + devices, file=env)
+              print("devices=" + devices)
+          else:
+              data = json.loads((root / "vllm_l2_models.json").read_bytes())
+              ids = raw.split()
+              if len(ids) != len(set(ids)) or set(ids) - {row["id"] for row in data["models"]}:
+                  raise SystemExit("Unknown or duplicate L2 model ID")
+          PY
       - name: Validate suite and reserved device
         env:
           SUITE: ${{ inputs.suite }}
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
+          QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
         run: |
           case "$SUITE" in
             vllm-preload) [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$NIGHTLY" == 0 ]] || exit 2 ;;
@@ -104,6 +141,9 @@ jobs:
             upstream|models|parallel|vllm-mooncake|vllm-comm|vllm-readiness|vllm-observe|vllm-numerics) ;;
             *) exit 2 ;;
           esac
+          if [[ -n "${QWEN_DEVICES:-}" ]]; then
+            [[ "$HIP_VISIBLE_DEVICES" == "$QWEN_DEVICES" && "$CUDA_VISIBLE_DEVICES" == "$QWEN_DEVICES" ]] || exit 2
+          fi
           python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
       - name: Download the nightly build
         if: inputs.nightly && inputs.wheel-artifact != ''
@@ -206,10 +246,12 @@ jobs:
             python3 -m tools.vllm_upstream_gate "${args[@]}"
           fi
       - name: vLLM L2 real server suite
+        id: l2_models
         if: inputs.suite == 'models'
         env:
           WEIGHT_LOADING: ${{ inputs.weight-loading }}
           MODEL_IDS: ${{ inputs.models }}
+          QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
           COMPARE_GRAPHS: ${{ inputs.compare-graphs }}
           COMPARE_FRONTENDS: ${{ inputs.compare-frontends }}
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
@@ -217,6 +259,16 @@ jobs:
           read -r -a models <<< "$MODEL_IDS"
           [ "${#models[@]}" -gt 0 ]
           options=(--model-root "$HCU_VLLM_MODEL_ROOT")
+          if [[ -n "${QWEN_DEVICES:-}" ]]; then
+            [[ "$HIP_VISIBLE_DEVICES" == "$QWEN_DEVICES" && "$CUDA_VISIBLE_DEVICES" == "$QWEN_DEVICES" ]] || exit 2
+            options+=(--manifest tests/manifests/vllm_qwen_mtp_v036.json --startup-timeout 3600)
+            MODEL_IDS="${models[0]}"
+            case "$MODEL_IDS" in
+              *:frontends) COMPARE_FRONTENDS=true ;;
+              *) COMPARE_FRONTENDS=false; COMPARE_GRAPHS=true ;;
+            esac
+            models=("${MODEL_IDS%%:*}")
+          fi
           if [ -n "$WEIGHT_LOADING" ]; then
             options+=(--weight-loading "$WEIGHT_LOADING")
           fi
@@ -226,6 +278,11 @@ jobs:
             options+=(--compare-graphs)
             if [ "$NIGHTLY" = 1 ]; then
               options+=(--probe-logprobs)
+            fi
+            if [[ -n "${QWEN_DEVICES:-}" ]]; then
+              frontend=python
+              if [[ "$MODEL_IDS" == *:rust ]]; then frontend=rust; fi
+              options+=(--graph-frontend "$frontend")
             fi
           fi
           python3 -m tools.vllm_model_suite --devices "$HIP_VISIBLE_DEVICES" --out results/vllm-l2 "${options[@]}" "${models[@]}"
@@ -246,7 +303,9 @@ jobs:
         if: always()
         env:
           SUITE: ${{ inputs.suite }}
-          OUTCOME: ${{ inputs.suite == 'parallel' && steps.parallel.outcome || steps.extended.outcome }}
+          MODEL_IDS: ${{ inputs.models }}
+          QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
+          OUTCOME: ${{ inputs.suite == 'models' && steps.l2_models.outcome || inputs.suite == 'parallel' && steps.parallel.outcome || steps.extended.outcome }}
           UPSTREAM_CHECKOUT: ${{ steps.upstream_checkout.outcome }}
           UPSTREAM_DEPS: ${{ steps.upstream_deps.outcome }}
           UPSTREAM_GATE: ${{ steps.upstream_gate.outcome }}
@@ -314,11 +373,25 @@ jobs:
                   value['verdict'] = 'FAIL'
                   if 'FAIL' not in value.get('items', {}).values():
                       value.setdefault('items', {})['execution'] = 'FAIL'
-          if path and (suite in ('upstream', 'parallel') or suite.startswith('vllm-')):
+          if suite == 'models':
+              from ci.vllm_l2_report import check_summary
+              if os.environ['OUTCOME'] != 'success' or not check_summary(
+                      value, os.environ['MODEL_IDS'], os.environ.get('QWEN_DEVICES')):
+                  value['verdict'] = 'FAIL'
+          if path and (suite in ('models', 'upstream', 'parallel') or suite.startswith('vllm-')):
               path.parent.mkdir(parents=True, exist_ok=True)
               (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
           print('summary=' + json.dumps(value, separators=(',', ':')))
-          print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
+          models = value.get('models', {})
+          if suite == 'models' and os.environ.get('QWEN_DEVICES'):
+              # The notification indexes by dispatch input. Keep raw evidence keyed by manifest ID.
+              request = os.environ['MODEL_IDS'].strip()
+              mid = request.partition(':')[0]
+              if set(models) == {mid}:
+                  models = {request: models[mid]}
+          print('models=' + json.dumps(models, separators=(',', ':')))
+          if suite == 'models' and os.environ['OUTCOME'] == 'success' and value.get('verdict') != 'PASS':
+              raise SystemExit('Missing or mismatched L2 model evidence')
           if suite == 'vllm-preload' and value.get('verdict') != 'PASS':
               raise SystemExit('Missing or failed TP2 preload reuse evidence')
           if suite.startswith('vllm-pp-mtp-') and value.get('verdict') != 'PASS':

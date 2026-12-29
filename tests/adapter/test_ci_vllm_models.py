@@ -1456,9 +1456,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
         def observe(text, pcp=2, rust=False):
             command = suite.server_argv(dict(tp=1, pcp=pcp, rust=rust, verify_graphs=True), "/m", 1, "m")
-            source = MagicMock()
-            source.read_text.return_value = text
-            return suite.wait_graph_metrics(source, MagicMock(args=command), timeout=0)
+            return suite._service_graph_metrics(text, command)
 
         evidence = observe(log)
         diagnostic = evidence.pop("pcp_restriction")
@@ -1509,16 +1507,50 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         disabled = start.replace("mode=PIECEWISE", "mode=NONE")
         self.assertEqual(suite.graph_evidence(disabled + pw, expected_mode="PIECEWISE")["verdict"], "FAIL")
 
+    def test_graph_frontend_applies_to_both_arms_without_overriding_pinned_cases(self):
+        manifest = suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json")
+        for frontend in ("rust", "python"):
+            with self.subTest(frontend=frontend), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(suite.importlib.metadata, "version", return_value="test"), \
+                    patch.object(suite, "run_case", return_value={}) as launch, \
+                    patch.object(suite, "compare_graphs", return_value={"gates": {}, "verdict": "PASS"}):
+                self.assertEqual(suite.main(["q4-ple-w4a8", "--manifest", str(manifest), "--out", tmp,
+                                             "--devices", "0,1", "--graph-frontend", frontend,
+                                             "--compare-graphs", "--probe-logprobs"]), 0)
+                arms = [call.args[0] for call in launch.call_args_list]
+                self.assertEqual([arm["eager"] for arm in arms], [True, False])
+                for arm in arms:
+                    self.assertIs(arm["rust"], frontend == "rust")
+                    cmd = suite.server_argv(arm, "/m", 1234, "m")
+                    self.assertEqual("--worker-extension-cls" in cmd, arm["rust"] and not arm["eager"])
+                self.assertEqual(json.loads((Path(tmp)/"summary.json").read_text())["graph_frontend"], frontend)
+
+        cases = [{"id": "a"}, {"id": "b", "rust": False}]
+        with patch.object(suite, "load_models", return_value=cases), patch.object(suite, "run_case") as launch:
+            for args in ([], ["--compare-frontends"], ["--compare-graphs", "a", "b"]):
+                with self.assertRaises(SystemExit):
+                    suite.main(["--graph-frontend", "rust", *args])
+            launch.assert_not_called()
+
+    @staticmethod
+    def _graph_run(record, **overrides):
+        start = b"Graph capturing finished in 2 secs\n"
+        log = (start + b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+               b"| 5 | 8 | 3 | PIECEWISE | 2 |\n| 4 | 4 | 0 | FULL | 2 |\n")
+        return dict(record, gates={**record["gates"], "G5-graph": "PASS"},
+                    graphs=suite.graph_evidence(log.decode()),
+                    probe_graph_window=suite.probe_graph_window(start, log), **overrides)
+
     def test_compiler_diagnostic_is_separate_from_default_and_eager(self):
         case = {"id": "demo", "tp": 1}
         record = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
-                  "gates": dict.fromkeys(suite.GATES, "PASS"), "graphs": {"verdict": "PASS"},
+                  "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
                   "responses": {k: {"usage": {"prompt_tokens": 7}} for k in suite.GATES[1:]}}
         for backend in (None, "eager", "inductor"):
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(suite, "load_models", return_value=[case]), \
                     patch.object(suite.importlib.metadata, "version", return_value="test"), \
-                    patch.object(suite, "run_case", return_value=record) as run:
+                    patch.object(suite, "run_case", side_effect=[record, self._graph_run(record)]) as run:
                 args = ["--compare-graphs", "--out", tmp]
                 if backend:
                     args += ["--compilation-config", json.dumps({"backend": backend})]
@@ -1956,24 +1988,76 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with self.assertRaises(suite.SuiteError):
                 suite.runtime_evidence(case, bad, {})
 
+    def test_graph_gate_excludes_warmup_and_diagnostic_replay(self):
+        mode = b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+        prefill = b"| 5 | 8 | 3 | PIECEWISE | 2 |\n"
+        before = b"Graph capturing finished in 2 secs\n" + mode + prefill
+        for diagnostic in (False, True):
+            for original_prefill in (False, True):
+                with self.subTest(diagnostic=diagnostic, original_prefill=original_prefill), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "config.json").write_text("{}")
+                    log = root / "server.log"
+                    log.write_bytes(before)
+                    after = before + mode + b"| 4 | 4 | 0 | FULL | 2 |\n"
+                    if original_prefill:
+                        after += prefill
+
+                    def probe(*args, replay_of=None, **kwargs):
+                        log.write_bytes(after if replay_of is None else after + mode + prefill)
+                        return [" 3", " 9"]
+
+                    case = dict(id="fake", path=".", tp=1, verify_graphs=True, probe_logprobs=diagnostic)
+                    with patch.object(suite, "OwnedServer") as owned, patch.object(suite, "wait_ready"), \
+                            patch.object(suite, "require_free_port"), patch.object(suite.time, "sleep"), \
+                            patch.object(suite, "exercise_graphs", side_effect=probe), \
+                            patch.object(suite, "chat", return_value={"choices": [
+                                {"message": {"content": "okay"}, "finish_reason": "stop"}]}):
+                        process = owned.return_value.__enter__.return_value.process
+                        process.pid, process.args, process.poll.return_value = 1, ["mock"], None
+                        run = suite.run_case(case, root, root, devices=[0], port=1234,
+                                             _command_builder=lambda *args: ["mock"])
+                    self.assertNotIn("error", run)
+                    self.assertEqual(run["gates"]["G5-graph"], "PASS" if original_prefill else "FAIL")
+                    self.assertEqual(run["probe_graph_window"], suite.probe_graph_window(before, after))
+                    # Retain the service-wide counters for existing reports.
+                    self.assertEqual(run["graphs"], suite.graph_evidence(after.decode()))
+                    self.assertEqual(run["graphs"]["verdict"], "PASS")
+
     def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
         r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
-             "gates": dict.fromkeys(suite.GATES, "PASS"),
+             "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
              "responses": {k: {"usage": {"prompt_tokens": 7}, "choices": ["a"]}
                            for k in suite.GATES[1:]}}
-        default = dict(r, graphs={"verdict": "PASS"})
+        default = self._graph_run(r)
         self.assertEqual(suite.compare_graphs(r, default)["verdict"], "PASS")
+        python = dict(r, runtime={"frontend": "python"})
+        self.assertEqual(suite.compare_graphs(python, self._graph_run(python))["verdict"], "PASS")
+        no_window = dict(default)
+        del no_window["probe_graph_window"]
+        for other in (dict(r, graphs={"verdict": "PASS"}), dict(r, graphs=default["graphs"]),
+                      no_window, dict(default, gates=r["gates"])):
+            with self.subTest(other=other):
+                report = suite.compare_graphs(r, other)
+                self.assertEqual(report["verdict"], "FAIL")
+                self.assertEqual(report["gates"]["G5-graph"], "FAIL")
+                self.assertTrue(report["probe_parity"])
+        for eager in (python, dict(r, rust_requested=True), dict(r, runtime={"frontend": "rust"}),
+                      dict(r, rust_requested=None), {k: v for k, v in r.items() if k != "rust_requested"}):
+            with self.subTest(eager=eager):
+                self.assertEqual(suite.compare_graphs(eager, default)["gates"]["G5-graph"], "FAIL")
         for changed in (r, dict(default, model_config_sha256="b"), dict(default, responses={}),
                         dict(default, graph_probes=[" 4", " 9"]), dict(default, verdict="FAIL")):
             self.assertEqual(suite.compare_graphs(r, changed)["verdict"], "FAIL")
 
     def test_graph_probe_diagnostics_preserve_exact_parity(self):
         eager = {"verdict": "PASS", "model_config_sha256": "a",
-                 "gates": dict.fromkeys(suite.GATES, "PASS"),
+                 "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
                  "graph_probes": [" 3\n1", " 9\n9"],
                  "responses": {k: {"usage": {"prompt_tokens": 7}, "choices": ["ok"]}
                                for k in suite.GATES[1:]}}
-        default = dict(eager, graphs={"verdict": "PASS"})
+        default = self._graph_run(eager)
         self.assertEqual(suite.compare_graphs(eager, default)["probe_differences"], [])
         for value, offset in [(" 9, ", 2), (" 9", 2), (" 8\n9", 1), ("9\n9", 0)]:
             result = suite.compare_graphs(eager, dict(default, graph_probes=[" 3\n1", value]))
@@ -2088,15 +2172,33 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             with patch.object(suite, "http_json", side_effect=replies * 2):
                 original = suite.exercise_graphs("unused", model, receipts=receipts)
                 replay = suite.exercise_graphs("unused", model, replay_of=original, receipts=receipts)
-            return {"verdict": "PASS", "model_config_sha256": "a", "served_model_name": model,
-                    "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
-                    "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
-                    "graphs": {"verdict": "PASS"}, "graph_probes": original,
-                    "probe_logprobs": replay, "probe_receipts": receipts}
+            record = {"verdict": "PASS", "model_config_sha256": "a", "served_model_name": model,
+                      "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
+                      "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
+                      "rust_requested": False, "graph_probes": original,
+                      "probe_logprobs": replay, "probe_receipts": receipts}
+            return self._graph_run(record) if model == "graph-alias" else record
 
         eager = arm("eager-alias", [" 3"])
         graph = json.loads(json.dumps(arm("graph-alias", [" 3"])))
         self.assertEqual(suite.compare_graphs(eager, graph)["verdict"], "PASS")
+        window = graph["probe_graph_window"]
+        missing = dict(graph)
+        del missing["probe_graph_window"]
+        foreign = [dict(row, tokens=3) for row in window["batches"]]
+        for other in (missing, dict(graph, probe_graph_window=None),
+                      dict(graph, rust_requested=True),
+                      dict(graph, gates={**graph["gates"], "G5-graph": "FAIL"}),
+                      dict(graph, probe_graph_window=dict(window, batches=foreign)),
+                      dict(graph, probe_graph_window=dict(window, verdict="FAIL")),
+                      dict(graph, probe_graph_window=dict(window, source="worker_dispatch")),
+                      dict(graph, probe_graph_window=dict(window, end_byte=0)),
+                      dict(graph, probe_graph_window=dict(window, sha256="")),
+                      dict(graph, probe_graph_window=dict(window, batches=window["batches"][:1]))):
+            with self.subTest(window=other.get("probe_graph_window")):
+                result = suite.compare_graphs(eager, other)
+                self.assertEqual(result["gates"]["G5-graph"], "FAIL")
+                self.assertEqual(result["verdict"], "FAIL")
         wrong = arm("graph-alias", [" 3"])
         for rows in wrong["probe_receipts"].values():
             rows.reverse()
@@ -2125,22 +2227,22 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         gates = dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS")
         response = {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]}
         record = {"verdict": "PASS", "model_config_sha256": "a", "gates": gates,
-                  "responses": response, "graphs": {"verdict": "PASS"},
+                  "responses": response, "rust_requested": False,
                   "graph_probes": [" 3", " 9."],
                   "probe_logprobs": [[{"token": " 3"}], [{"token": " 9"}, {"token": "."}]]}
-        other = dict(record, graph_probes=[" 3", " 9\n"],
-                     probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}, {"token": "\n"}]])
+        other = self._graph_run(record, graph_probes=[" 3", " 9\n"],
+                                probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}, {"token": "\n"}]])
         result = suite.compare_graphs(record, other)
         self.assertEqual(result["probe_differences"][0]["first_diff_char"], 2)
         self.assertEqual(result["token_differences"][0]["first_diff_token"], 1)
         self.assertEqual(result["gates"]["G5-graph"], "FAIL")
         self.assertEqual(result["verdict"], "FAIL")
-        shorter = dict(record, graph_probes=[" 3", " 9"],
-                       probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}]])
+        shorter = self._graph_run(record, graph_probes=[" 3", " 9"],
+                                  probe_logprobs=[[{"token": " 3"}], [{"token": " 9"}]])
         diff = suite.compare_graphs(record, shorter)["token_differences"][0]
         self.assertEqual(diff["first_diff_token"], 1)
         self.assertIsNone(diff["default"])
-        missing = dict(record, gates=dict.fromkeys(suite.GATES, "PASS"))
+        missing = self._graph_run(dict(record, gates=dict.fromkeys(suite.GATES, "PASS")))
         missing.pop("probe_logprobs")
         result = suite.compare_graphs(record, missing)
         self.assertEqual(result["gates"]["G5-graph"], "PASS")
@@ -2155,13 +2257,12 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
 
     def test_top5_drift_is_independent_of_strict_g5(self):
         first, second = self._top5_step(" 3"), self._top5_step(" 9")
-        eager = {"verdict": "PASS", "model_config_sha256": "a",
+        eager = {"verdict": "PASS", "model_config_sha256": "a", "rust_requested": False,
                  "gates": dict.fromkeys((*suite.GATES, "probe-logprobs"), "PASS"),
                  "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
                  "graph_probes": [" 3", " 9"], "probe_logprobs": [[first], [second]]}
-        graph = dict(eager, graphs={"verdict": "PASS"},
-                     probe_logprobs=[[self._top5_step(" 3", tail="F")],
-                                     [self._top5_step(" 9", score=-6.25)]])
+        graph = self._graph_run(eager, probe_logprobs=[[self._top5_step(" 3", tail="F")],
+                                                       [self._top5_step(" 9", score=-6.25)]])
         eager["runtime"] = {"observed_config": {"custom_ops": ["all"], "ir_enable_torch_wrap": False}}
         graph["runtime"] = {"observed_config": {"custom_ops": ["none"], "ir_enable_torch_wrap": True}}
         result = suite.compare_graphs(eager, graph)

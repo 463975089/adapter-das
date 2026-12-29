@@ -95,7 +95,7 @@ class KVQualificationTests(unittest.TestCase):
             log = f"Initializing a V1 LLM engine dtype=torch.bfloat16, kv_cache_dtype={fmt}\n"
             row = (f"(EngineCore pid=17) INFO attention | 36 | FLASH_ATTN [kv_cache={fmt}] | "
                    "model.layers.[0-35].self_attn.attn\n")
-            record = dict(id=case["id"], devices=devices, architectures=[arch], fp8_weights=False,
+            record = dict(id=case["id"], devices=devices, architectures=[arch], fp8_weights=False, rust_requested=False,
                           requested_kv_cache_dtype="fp8", kv_cache_dtype=fmt, model_config_sha256="same",
                           runtime=dict(dtype="bfloat16", kv_cache_dtype=fmt), graph_probes=[" 3", " 9"],
                           command=suite.server_argv(case, root, 8000, "test"), verdict="PASS",
@@ -114,16 +114,36 @@ class KVQualificationTests(unittest.TestCase):
                     row = row.replace(fmt, "fp8_e4m3")
                 if fault == "wrong-default-config":
                     log = log.replace(fmt, "fp8_e4m3")
+                # Keep warmup and later diagnostic requests outside the original pair.
+                rows = GRAPH_LOG.split("\n", 1)[1]
+                before = (log + GRAPH_LOG).encode()
+                after = before + rows.encode()
+                record["graphs"] = suite.graph_evidence(after.decode())
+                record["probe_graph_window"] = suite.probe_graph_window(before, after)
+                record["gates"]["G5-graph"] = "PASS"
                 if fault != "no-graphs":
-                    log += GRAPH_LOG
-                record["graphs"] = suite.graph_evidence(GRAPH_LOG)
+                    log = after.decode() + rows
                 if fault == "wrong-device":
                     record["architectures"] = ["gfx938"]
                 if fault == "parity":
                     record["graph_probes"][1] += " "
             out.mkdir(parents=True)
-            (out / "server.log").write_text(log + row)
-            suite.write_json(out / "result.json", record)
+            (out / "server.log").write_bytes((log + row).encode())
+            # Alter only the persisted receipt to exercise the report's independent replay.
+            saved = dict(record)
+            if not case["eager"]:
+                window = record["probe_graph_window"]
+                if fault == "missing-window":
+                    saved.pop("probe_graph_window")
+                if fault == "offset":
+                    saved["probe_graph_window"] = dict(window, start_byte=window["start_byte"] + 1)
+                if fault == "digest":
+                    saved["probe_graph_window"] = dict(window, sha256="0" * 64)
+                if fault == "single-mode":
+                    saved["probe_graph_window"] = suite.probe_graph_window(before, after[:after.rindex(b"| 6")])
+                if fault == "missing-g5":
+                    saved["gates"] = dict.fromkeys(suite.GATES, "PASS")
+            suite.write_json(out / "result.json", saved)
             return record
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -141,6 +161,8 @@ class KVQualificationTests(unittest.TestCase):
             probe.assert_called_once_with({"HIP_VISIBLE_DEVICES": "7", "CUDA_VISIBLE_DEVICES": "7"})
             self.assertEqual(code, int(fault is not None))
             self.assertEqual(report["items"], {"q3-fp8": "FAIL" if fault else "PASS"})
+            if not fault:
+                self.assertEqual(report["dispatches"], {"FULL": 36, "PIECEWISE": 6, "NONE": 0})
             if fault in ("wrong-runner", "int8"):
                 run.assert_not_called()
                 self.assertEqual(report["status"], "MISSING_EVIDENCE")
@@ -156,6 +178,7 @@ class KVQualificationTests(unittest.TestCase):
 
     def test_reject_wrong_runner_weights_or_incomplete_pair(self):
         for fault in ("wrong-runner", "int8", "wrong-kv", "wrong-device", "no-graphs", "parity",
+                      "missing-window", "offset", "digest", "single-mode", "missing-g5",
                       "wrong-eager-backend", "no-eager-layer", "wrong-default-layer-kv", "wrong-default-config"):
             with self.subTest(fault=fault):
                 self.check_lane("gfx936", fault)

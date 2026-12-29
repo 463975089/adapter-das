@@ -34,12 +34,15 @@ def _verify_pair(root, arch, device, kv, case):
                 or ("--enforce-eager" in command) != (arm == "eager")
                 or ("--cudagraph-metrics" in command) != (arm == "default")):
             raise ValueError(f"{arm} device, precision or launch mismatch")
-        log = (root / arm / "server.log").read_text(errors="replace")
+        raw = (root / arm / "server.log").read_bytes()
+        log = raw.decode(errors="replace")
         config = dict(case, eager=arm == "eager", kv_cache_dtype=kv)
         if suite.runtime_evidence(config, log, {}) != run["runtime"]:
             raise ValueError(f"{arm} engine evidence mismatch")
         runs.append(run)
         if arm == "default":
+            # Preserve service-wide counts, but bind G5 to the two original requests.
+            suite.recheck_probe_window(raw, run.get("probe_graph_window"))
             graphs = suite.graph_evidence(log)
     pair = suite.compare_graphs(*runs)
     if pair["verdict"] != "PASS" or graphs["verdict"] != "PASS":

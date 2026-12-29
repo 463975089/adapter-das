@@ -99,6 +99,7 @@ def _tool_evidence(run, config):
 
 def validate_pp_mtp(report, root, suite):
     """Bind a paired L2 result to the requested weight format and both runs."""
+    from tools import vllm_model_suite as models
     from tools.vllm_mooncake_probe import check_mtp_receipt
 
     variant = suite.removeprefix("vllm-pp-mtp-")
@@ -119,8 +120,10 @@ def validate_pp_mtp(report, root, suite):
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
         identities, services = set(), set()
+        runs = []
         for mode in ("eager", "default"):
             run = json.loads((root / mid / mode / "result.json").read_text(encoding="utf-8"))
+            runs.append(run)
             command = run["command"]
             devices = tuple(run["devices"])
             identity = (run["model_path"], run["model_config_sha256"], devices)
@@ -156,12 +159,16 @@ def validate_pp_mtp(report, root, suite):
             if spec["pp_ranks"] != [0, 1]:
                 problems.append(f"{mode} MTP3")
             if mode == "default":
+                raw = (root / mid / mode / "server.log").read_bytes()
+                models.recheck_probe_window(raw, run.get("probe_graph_window"))
                 dispatches = run["graphs"]["dispatches"]
                 if (run["gates"]["G5-graph"] != "PASS"
                         or run["graphs"].get("source") != ("worker_dispatch" if rust else None)
                         or not all(type(dispatches[k]) is int and dispatches[k] > 0
                                    for k in ("FULL", "PIECEWISE"))):
                     problems.append("default graph dispatch")
+        if models.compare_graphs(*runs)["verdict"] != "PASS":
+            problems.append("eager/default probe mismatch or incomplete graph window")
         if len(identities) != 1 or len(services) != 2:
             problems.append("expected two launches with the same checkpoint and devices")
     except (KeyError, TypeError, ValueError, OSError) as exc:
