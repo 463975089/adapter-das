@@ -1306,7 +1306,11 @@ HCU_GPU_IDS=0,1 OUTPUT_DIR=results/vllm-preload bash ci/vllm_extended.sh vllm-pr
 ```
 
 通过官方 preload 检查同一个 daemon 和两次独立服务进程，使用 ipc_cache，关闭 fallback，
-核对两次映射数量和输出。卡号重映射后只把物理序号传给 SMI 一次。Rust 前端和 Python
+按版本清单检查 Core 和已安装的 Plugin。两轮 `--max-num-seqs 64` 的客户端分别核对服务 PID、
+端口、模型别名、EngineCore 实际配置、每个 rank 的映射数和输出。套接字目录与守护进程
+匹配，Core 只记录首次存储导出，存储数与张量数不要求相等。客户端退出码必须为 0，
+复核原始日志和退出记录。禁止借用其他轮次的成功结果，守护进程的 SIGTERM 例外不适用于客户端。
+卡号重映射后只把物理序号传给 SMI 一次。Rust 前端和 Python
 前端要使用同一模型、同一题序与生成参数，分别记录通过率和逐题差异。模型生成的程序只在隔离环境判分。
 Mooncake Store 在发请求前和采样结束时都必须检查所有引擎的运行、排队请求数。
 发请求后允许限时等待引擎空闲和外部 KV、回读计数先后到达。每次轮询都与上次快照核对，

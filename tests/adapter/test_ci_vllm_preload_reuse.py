@@ -15,6 +15,12 @@ def mapped(rank, pid, count=436):
             f"Mapped {count} tensors from the weight cache daemon via zero-copy sharing\n")
 
 
+@pytest.mark.parametrize("root, expected", [("/dev/shm/ci", "/dev/shm/ci"), ("/" + "长" * 23, "/tmp")])
+def test_socket_root_fits_encoded_path(monkeypatch, root, expected):
+    monkeypatch.setattr(probe.tempfile, "gettempdir", lambda: root)
+    assert probe.socket_root() == expected
+
+
 @pytest.mark.parametrize("rows", [
     "", mapped(0, 10), mapped(0, 10) * 2, mapped(0, 10) + mapped(1, 10),
     mapped(0, 10) + mapped(1, 11, 0), mapped(0, 10) + mapped(2, 11),
@@ -74,7 +80,7 @@ def test_preload_pythonpath_excludes_checkout(monkeypatch, external):
     None, "client-timeout", "daemon-exit", "wrong-rank", "socket-replaced", "no-ready",
     "wrong-answer", "unstable", "wrong-alias", "truncated", "reuse-pid", "wrong-count",
     "disk", "socket-left", "unclean-exit", "stop-timeout", "worker-kill", "nanobind",
-    "sigterm-exit",
+    "sigterm-exit", "wrong-engine", "wrong-api", "daemon-leak", "old-plugin",
 ])
 def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     model = tmp_path / "model"
@@ -91,6 +97,9 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     monkeypatch.setenv("HCU_ADAPTER_HOST", "none")
     monkeypatch.setenv("HCU_ADAPTER_VLLM_REQUIRED_EXTENSIONS", "other")
     monkeypatch.setattr(probe.suite, "serve_entrypoint", lambda: "vllm")
+    monkeypatch.setattr(probe.suite, "runtime_packages", lambda: {
+        "vllm": "0.36.0+dtk2610.build1",
+        "hcu-vllm-das-plugin": "0.33.0" if fault == "old-plugin" else "0.36.0"})
     monkeypatch.setattr(probe.suite, "check_placement", lambda *a, **kw: False)
     monkeypatch.setattr(probe, "placement", lambda *_: (["gfx936"] * 2, list(map(str, paths))))
     monkeypatch.setattr(Path, "is_socket", lambda p: p.is_file())
@@ -119,8 +128,14 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
                 path.touch()
                 index_in_log = 1 - rank if fault == "wrong-rank" else rank
                 print(f"Weight cache target daemon rank {index_in_log} serving on {path}", file=stdout)
+                print(f"Weight cache target daemon rank {rank} sent 436 storages (+35 aliases) to engine",
+                      file=stdout)
             if fault != "no-ready":
-                print("Weight cache daemon READY: node 0/1 serving 2 daemon(s)", file=stdout)
+                directory = command[command.index("--weight-cache-socket-dir") + 1]
+                print(f"(MainProcess pid=100) Weight cache daemon READY: node 0/1 serving 2 daemon(s) in {directory}",
+                      file=stdout)
+                if fault == "daemon-leak":
+                    print("nanobind: leaked 4 instances!", file=stdout)
             else:
                 proc.returncode = 1
         else:
@@ -130,6 +145,17 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
             directory = commands[0][commands[0].index("--weight-cache-socket-dir") + 1]
             assert json.loads(command[command.index("--model-loader-extra-config") + 1]) == {
                 "socket_dir": directory, "fallback": False}
+            assert command[command.index("--max-num-seqs") + 1] == "64"
+            name = command[command.index("--served-model-name") + 1]
+            args = dict(model_tag=str(model), model=str(model), served_model_name=[name], tensor_parallel_size=2,
+                        load_format="ipc_cache", model_loader_extra_config=dict(socket_dir=directory, fallback=False),
+                        host="127.0.0.1", port=8010 + index, dtype="bfloat16", max_num_seqs=64)
+            api = 999 if fault == "wrong-api" else proc.pid
+            print(f"(APIServer pid={api}) INFO [startup.py:96] non-default args: {args!r}", file=stdout)
+            engine = "old" if fault == "wrong-engine" else name
+            print(f"(EngineCore pid={200+index}) Initializing a V1 LLM engine (v0.36.0+dtk2610) with config: "
+                  f"model={str(model)!r}, dtype=torch.bfloat16, load_format=ipc_cache, tensor_parallel_size=2, "
+                  f"served_model_name={engine}, enable_prefix_caching=True", file=stdout)
             pid = 10 if fault == "reuse-pid" else 10 * index
             count = 435 if fault == "wrong-count" and index == 2 else 436
             print("\x1b[1m" + mapped(1, pid + 1) + "\x1b[0m" + mapped(0, pid, count), file=stdout)

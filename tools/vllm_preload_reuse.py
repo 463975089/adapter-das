@@ -17,6 +17,8 @@ from tools import vllm_model_suite as suite
 from tools.hcu_ci_preflight import _ids, check_devices
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_mooncake_ci import HOST, free_ports
+from tools.vllm_parallel_profile import _startup
+from tools.vllm_runtime_versions import check_versions
 from tools.vllm_upstream_gate import write_json
 
 
@@ -66,6 +68,8 @@ print(json.dumps([[torch.cuda.get_device_properties(i).gcnArchName.split(':')[0]
 
 
 def clean_log(path):
+    if any(suite._shutdown_diagnostics(path)):
+        raise ValueError(f"{path.name}: shutdown escalation, leaked bindings or device fault")
     text = re.sub(r"\x1b\[[0-9;]*m", "", path.read_text(errors="replace"))
     if re.search(r"falling back to disk loading|Weight cache unusable|WeightCacheKey mismatch|"
                  r"Cannot (?:query|watch)(?: the)? weight cache daemon|Weight cache daemon at .* exited|"
@@ -87,6 +91,63 @@ def mappings(log):
     if len({r["pid"] for r in ranks.values()}) != 2:
         raise ValueError("missing independent TP0 and TP1 mappings")
     return ranks
+
+
+def option(command, name):
+    if command.count(name) != 1 or command[-1] == name:
+        raise ValueError(f"missing or duplicate {name}")
+    return command[command.index(name) + 1]
+
+
+def verify_daemon(path, daemon, directory):
+    log = clean_log(path)
+    ready = [line for line in log.splitlines() if "Weight cache daemon READY:" in line]
+    if (len(ready) != 1 or not ready[0].startswith(f"(MainProcess pid={daemon['pid']}) ")
+            or not re.search(r"serving 2 daemon\(s\) in " + re.escape(directory) + r"(?: =+)?$", ready[0])):
+        raise ValueError("wrong preload daemon process or socket directory")
+    # Core logs the first export once per rank. Several tensors can share
+    # storage, so these counts need not equal the client's manifest size.
+    sent = re.findall(r"Weight cache target daemon rank (\d+) sent ([1-9]\d*) storages ", log)
+    if sorted(rank for rank, _ in sent) != ["0", "1"]:
+        raise ValueError("missing per-rank daemon export")
+    return log
+
+
+def client_mappings(path, client, directory, model):
+    """Bind a stopped client's zero-copy rows to the actual API and engine startup."""
+    log = clean_log(path)
+    command, shutdown = client["command"], client["shutdown"]
+    if (type(client["exit_code"]) is not int or client["exit_code"] != 0
+            or type(shutdown["returncode"]) is not int or shutdown["returncode"] != 0
+            or shutdown["escalation"] is not None or shutdown["nanobind_leak"] is not False
+            or shutdown["device_fault"] is not False):
+        raise ValueError("unclean IPC client shutdown")
+    options = _startup(log)
+    expected = dict(model_tag=model, model=model, served_model_name=[client["model"]],
+                    tensor_parallel_size=2, dtype="bfloat16", host=HOST, load_format="ipc_cache",
+                    model_loader_extra_config=dict(socket_dir=directory, fallback=False),
+                    max_num_seqs=64)
+    owners = re.findall(r"^\(APIServer pid=(\d+)\).*?\[startup\.py:\d+\] non-default args:", log, re.M)
+    if (owners != [str(client["pid"])] or option(command, "--host") != HOST
+            or option(command, "--port") != str(options.get("port", 8000))
+            or option(command, "--max-num-seqs") != str(expected["max_num_seqs"])
+            or any(options.get(key) != value for key, value in expected.items())
+            or options["model_loader_extra_config"]["fallback"] is not False):
+        raise ValueError("IPC startup does not match client command")
+    engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+    if len(engines) != 1:
+        raise ValueError("expected one IPC engine")
+    version = re.search(r"Initializing a V1 LLM engine \(v([^)]+)\) with config: ", engines[0])
+    if not version:
+        raise ValueError("missing IPC engine version")
+    check_versions({"vllm": version[1]}, require_plugin=False)
+    config = engines[0][version.end():]
+    if (not config.startswith(f"model={model!r}, ")
+            or any(config.count(f", {field}, ") != 1 for field in (
+                "dtype=torch.bfloat16", "load_format=ipc_cache", "tensor_parallel_size=2",
+                f"served_model_name={client['model']}"))):
+        raise ValueError("IPC engine configuration mismatch")
+    return mappings(log)
 
 
 def socket_snapshot(log, paths):
@@ -146,6 +207,8 @@ def run(args, directory, report):
     if not (args.model / "config.json").is_file():
         raise ValueError("local model config.json required")
     report["executable"] = suite.serve_entrypoint()
+    report["packages"] = suite.runtime_packages()
+    check_versions(report["packages"], require_plugin=False)
     table = subprocess.run(["rocm-smi"], capture_output=True, text=True, timeout=30, check=True)
     report["devices"] = check_devices(table.stdout, args.devices)
     arches, paths = placement(env, directory)
@@ -183,7 +246,7 @@ def run(args, directory, report):
             client = dict(model=name)
             report["clients"].append(client)
             command = ["vllm", "serve", *common, "--served-model-name", name,
-                       "--host", HOST, "--port", str(client_port), "--max-num-seqs", "8",
+                       "--host", HOST, "--port", str(client_port), "--max-num-seqs", "64",
                        "--kv-cache-memory-bytes", "1073741824", "--cudagraph-metrics",
                        "--load-format", "ipc_cache", "--model-loader-extra-config",
                        json.dumps({"socket_dir": directory, "fallback": False})]
@@ -198,10 +261,11 @@ def run(args, directory, report):
                     raise ValueError(f"{name}: incorrect model or arithmetic response")
                 client["answer"] = suite.completion_text(response)
                 check_daemon()
-            client["ranks"] = mappings(clean_log(log))
+            client["ranks"] = client_mappings(log, client, directory, report["model"])
             check_daemon()
             print(f"{name}: {client['ranks']}, answer={client['answer']}", flush=True)
         verify_reuse(*report["clients"])
+    verify_daemon(daemon_log, report["daemon"], directory)
     if any(Path(p).exists() for p in paths):
         raise RuntimeError("daemon left a socket after shutdown")
 
@@ -214,6 +278,13 @@ def verify_reuse(first, second):
     for rank in ("0", "1"):
         if first["ranks"][rank]["tensors"] != second["ranks"][rank]["tensors"]:
             raise ValueError(f"TP{rank} mapped tensor counts differ")
+
+
+def socket_root():
+    """Honor CI scratch space if the complete Linux socket name fits."""
+    root = tempfile.gettempdir()
+    suffix = "/pcXXXXXXXX/vllm_weight_cache_" + "0" * 32 + ".sock"
+    return root if len(os.fsencode(root + suffix)) < 108 else "/tmp"
 
 
 def main(argv=None):
@@ -229,7 +300,7 @@ def main(argv=None):
     report = dict(verdict="FAIL", tp=2, model=str(args.model))
     try:
         # Core adds a per-device digest to the AF_UNIX socket path.
-        with tempfile.TemporaryDirectory(prefix="pc", dir="/tmp") as directory:
+        with tempfile.TemporaryDirectory(prefix="pc", dir=socket_root()) as directory:
             run(args, directory, report)
         report["verdict"] = "PASS"
     except (Exception, KeyboardInterrupt) as error:

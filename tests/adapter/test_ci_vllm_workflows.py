@@ -422,17 +422,31 @@ class WorkflowTests(unittest.TestCase):
             daemon = dict(command=["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", "/tmp/pc"],
                           pid=100, exit_code=143, identities=[[1, 2, 3], [1, 3, 4]])
             report = dict(tp=2, model=model, devices=["0", "1"], architectures=["gfx936"] * 2,
+                          packages={"vllm": "0.36.0+dtk2610"},
                           verdict="PASS", sockets=sockets, daemon=daemon, clients=[])
-            (directory / "daemon.log").write_text("Weight cache daemon READY: node 0/1 serving 2 daemon(s)\n"
-                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets)))
+            daemon_log = directory / "daemon.log"
+            daemon_log.write_text("(MainProcess pid=100) Weight cache daemon READY: node 0/1 serving 2 daemon(s) in /tmp/pc\n"
+                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets))
+                + "".join(f"Weight cache target daemon rank {k} sent 430 storages (+35 aliases) to engine\n"
+                          for k in (0, 1)))
             for i in (1, 2):
                 name = f"ipc-pc-{i}"
                 ranks = {str(k): dict(pid=10*i+k, tensors=436) for k in (0, 1)}
                 command = ["vllm", "serve", *common, "--served-model-name", name, "--load-format", "ipc_cache",
+                           "--host", "127.0.0.1", "--port", str(8010 + i), "--max-num-seqs", "64",
                            "--model-loader-extra-config", json.dumps({"socket_dir": "/tmp/pc", "fallback": False})]
                 report["clients"].append(dict(model=name, command=command, pid=100+i, exit_code=0,
+                                               shutdown=dict(returncode=0, escalation=None, nanobind_leak=False,
+                                                             device_fault=False),
                                                ranks=ranks, answer="4"))
-                (directory / f"client{i}.log").write_text("".join(
+                args = dict(model_tag=model, model=model, served_model_name=[name], tensor_parallel_size=2,
+                            load_format="ipc_cache", model_loader_extra_config=json.loads(command[-1]),
+                            host="127.0.0.1", port=8010 + i, dtype="bfloat16", max_num_seqs=64)
+                (directory / f"client{i}.log").write_text(
+                    f"(APIServer pid={100+i}) INFO [startup.py:96] non-default args: {args!r}\n"
+                    f"(EngineCore pid={200+i}) Initializing a V1 LLM engine (v0.36.0+dtk2610) with config: "
+                    f"model={model!r}, dtype=torch.bfloat16, load_format=ipc_cache, tensor_parallel_size=2, "
+                    f"served_model_name={name}, enable_prefix_caching=True\n" + "".join(
                     f"(Worker_TP{k} pid={10*i+k}) INFO Mapped 436 tensors from the weight cache daemon "
                     "via zero-copy sharing\n" for k in (0, 1)))
             child = directory / "summary.json"
@@ -442,6 +456,7 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "failure", **env)
             for fault in ("fallback", "wrong-rank", "missing-client", "wrong-devices", "wrong-answer",
+                          "sigterm", "missing-shutdown", "old-core", "old-plugin", "shutdown-timeout",
                           "duplicate-daemon-socket", "bad-identity", "wrong-dtype", "failed-exit", "missing-summary"):
                 bad = json.loads(json.dumps(report))
                 second = bad["clients"][1]
@@ -463,12 +478,42 @@ class WorkflowTests(unittest.TestCase):
                     second["command"][second["command"].index("--dtype") + 1] = "float16"
                 elif fault == "failed-exit":
                     bad["daemon"]["exit_code"] = 1
+                elif fault == "sigterm":
+                    second["exit_code"] = second["shutdown"]["returncode"] = 143
+                elif fault == "missing-shutdown":
+                    del second["shutdown"]
+                elif fault == "old-core":
+                    bad["packages"]["vllm"] = "0.33.0"
+                elif fault == "old-plugin":
+                    bad["packages"]["hcu-vllm-das-plugin"] = "0.33.0"
+                elif fault == "shutdown-timeout":
+                    second["shutdown"]["escalation"] = "worker"
                 child.write_text(json.dumps(bad))
                 if fault == "missing-summary":
                     child.unlink()
                 with self.subTest(fault=fault):
                     self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
             child.write_text(json.dumps(report))
+            for filename, before, after in (
+                ("client2.log", "ipc-pc-2", "ipc-pc-1"),
+                ("client2.log", "pid=102", "pid=101"),
+                ("client2.log", "v0.36.0", "v0.33.0"),
+                ("client2.log", "8012", "8011"),
+                ("client2.log", "load_format=ipc_cache", "load_format=auto"),
+                ("client2.log", "False", "True"),
+                ("client2.log", "model='/models", "model='/other"),
+                ("client2.log", "dtype=torch.bfloat16", "dtype=torch.float16"),
+                ("client2.log", "sharing", "sharing\nnanobind: leaked 4 instances!"),
+                ("daemon.log", "sent 430", "sent 0"),
+                ("daemon.log", "pid=100", "pid=200"),
+            ):
+                path = directory / filename
+                good = path.read_text()
+                with self.subTest(filename=filename, before=before):
+                    self.assertIn(before, good)
+                    path.write_text(good.replace(before, after, 1))
+                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                path.write_text(good)
             (directory / "client2.log").unlink()
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "success", **env)

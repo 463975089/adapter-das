@@ -1430,10 +1430,15 @@ cat results/vllm-preload/reuse/summary.json
 `--model-loader-extra-config` 中设置 `"fallback":false`。完整启动命令在各进程的
 `command` 字段。按以下证据验收。
 
-- `daemon.log` 中两个 rank 都监听各自设备 UUID 对应的套接字。守护进程在两轮请求
-  与客户端退出后均保持健康，套接字标识不变。
+- 在启动和复核报告时均按版本清单检查 vLLM 和已安装的 Plugin。允许仅安装 Adapter。
+  客户端设置 `--max-num-seqs 64`，短答验证不代表实测了 64 路并发。
+- `daemon.log` 的 READY 进程和套接字目录与本次启动一致，两个 rank 分别监听设备 UUID
+  对应的套接字。守护进程在两轮请求与客户端退出后均保持健康，套接字标识不变。
+  Core 对每个 rank 只记录首次导出。多个张量可能共享一块存储，不能直接比较两种计数。
 - `client1.log`、`client2.log` 分别含 TP0 与 TP1 的 `via zero-copy sharing` 记录。
-  两轮 worker 进程独立，同一 rank 的张量数相等，短算术回答正确且一致。
+  两轮 worker 进程独立，同一 rank 的张量数相等，短算术回答正确且一致。核对服务 PID、
+  别名、端口、模型、精度、TP 和 IPC 配置。客户端须正常退出，检查原始日志中的强杀、
+  绑定泄漏与设备故障。只对守护进程允许预期的 SIGTERM 退出码。
 - Actions 在 `results/vllm-preload/workflow-summary.json` 写入复核结果。缺少日志、
   回退到磁盘、进程异常或汇总与日志不符均判失败。此项只验证权重复用与短答，
   模型精度和双图调度另按对应门槛验收。

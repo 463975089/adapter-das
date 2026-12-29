@@ -297,6 +297,15 @@ def _shutdown_diagnostics(path):
     return escalation, leaked, device_fault
 
 
+def runtime_packages():
+    packages = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
+    try:
+        packages["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
+    except importlib.metadata.PackageNotFoundError:
+        pass  # Adapter-only runs are supported.
+    return packages
+
+
 def isolate_service_path(env: dict[str, str]) -> None:
     """Keep external library paths without putting this checkout ahead of wheels."""
     paths = env.pop("PYTHONPATH", "").split(os.pathsep)
@@ -2404,11 +2413,7 @@ def main(argv=None):
         summary["graph_frontend"] = args.graph_frontend
     summary["unselected_explicit"] = [c["id"] for c in cases if c.get("explicit_only") and c["id"] not in ids]
     try:
-        summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
-        try:
-            summary["packages"]["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
-        except importlib.metadata.PackageNotFoundError:
-            pass  # Adapter-only runs are supported.
+        summary["packages"] = runtime_packages()
         if any("aiter_experts" in c for c in cases if c["id"] in ids):
             check_versions(summary["packages"], require_plugin=True)
         for mid in ids:
