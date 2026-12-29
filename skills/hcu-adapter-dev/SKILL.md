@@ -146,8 +146,11 @@ INT8 专家。逐层核对 gate、up、down 投影及其缩放，打包权重还
 CT 规则仍由 Core 和 Plugin 解析。预检通过后须独立验证服务启动及 MTP 接受情况。
 单独复测官方 `VLLM_BATCH_INVARIANT=1` 时，保留未开启的对照组。
 先按实际层类型核对上游准入。v0.36.0 的 `qwen_gdn_linear_attn.py` 在 GDN 层
-拒绝批次不变与推测解码或 ReplaySSM 的组合。普通 MTP3 图配对保留原参数，
-另在不带推测解码和 ReplaySSM 的相同配置上分别开关批次不变。
+拒绝批次不变与推测解码或 ReplaySSM 的组合。还须单独核对初始化 KV 时的
+逐层能力检查。该版 `QwenGDNAttentionBackend.supports_batch_invariance()`
+要求 `current_platform.is_cuda()`，HCU 上即使关闭 MTP 仍会被拒绝。
+本地 FA 的批次不变开关不覆盖 GDN。普通 MTP3 图配对保留原参数，
+另在不带推测解码和 ReplaySSM 的相同配置上分别开关批次不变并记录启动结果。
 禁止用移除 MTP 的结果替代原组合，禁止在适配层绕过 Core 的检查。
 升级时重新核对这一限制。G5 失败时从 `token_differences` 取相同前缀下的
 首次分叉，比较两个被选 token 在两侧的分数，保留同分及候选缺失的证据。

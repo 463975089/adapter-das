@@ -631,11 +631,17 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 验证。请预先分配两张可见卡，并将 `MODEL` 设为本地权重目录。
 同一执行模式内混批一致，不能替代默认图与 eager 的逐 token 对照。
 
-含 GDN 层的模型在上游 v0.36.0 有额外限制。开启批次不变时，GDN 不允许
-推测解码或 ReplaySSM。依据引擎实际层表和 Core 版本选择对照，避免按模型名推断。
-先用正常模式跑 MTP3，另用不启用 MTP 和 ReplaySSM 的同一组参数分别开关批次不变。
-上述三个组合各自进行 eager 和默认图配对。若上游拒绝某项配置，保留启动错误，
-不把其他组合的成功计入该项。批次不变与普通模式的结果需分开报告。
+含 GDN 层的模型在上游 v0.36.0 需要检查两处限制。
+`QwenGatedDeltaNetAttention` 在批次不变模式下拒绝推测解码和 ReplaySSM。
+去掉这两项后，初始化 KV 时仍会逐层检查 `supports_batch_invariance()`。
+该版本的 `QwenGDNAttentionBackend` 返回 `current_platform.is_cuda()`，
+HCU 不满足这一条件。设置 `FA_BATCH_INVARIANCE_ENABLE=1` 只影响本地 FA，
+不能让 GDN 通过检查。
+
+以实际层表和已安装的 Core 为准，先用普通模式验证 MTP3。去掉推测解码和
+ReplaySSM 后，分别记录普通模式与批次不变模式的结果。对能启动的组合比较
+eager 和默认图。若启动被拒绝，保留报错及检查所在的阶段，不计作图比较通过。
+升级后应复核这两处判断，不要按模型名或卡型跳过所有 GDN 测试。
 
 使用 `--compare-graphs --probe-logprobs` 时，在 Adapter 根目录指定一个模型的
 配对报告（含 eager 和 default 两个子目录的那一级）。下面只比较共同前缀后的
