@@ -38,3 +38,36 @@ def test_engine_cleanup_default(monkeypatch, args, drain, custom, worker, expect
     actual = os.environ.get(key)
     assert actual == expected
     assert config.shutdown_timeout == drain
+
+
+@pytest.mark.parametrize(
+    "command,custom,loaded,frozen,registered,thaw",
+    [
+        ("serve", "1", True, 10, True, True),
+        ("serve", "1", True, 0, True, False),
+        ("serve", "1", False, 10, True, False),
+        ("serve", "0", True, 10, False, False),
+        ("preload", "1", True, 10, False, False),
+    ],
+)
+def test_triton_cleanup_only_at_exit(
+    monkeypatch, command, custom, loaded, frozen, registered, thaw
+):
+    import atexit
+    import gc
+
+    monkeypatch.setattr(sys, "argv", ["vllm", command, "model"])
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", custom)
+    callbacks, calls = [], []
+    monkeypatch.setattr(atexit, "register", callbacks.append)
+    monkeypatch.setattr(gc, "unfreeze", lambda: calls.append("unfreeze"))
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: frozen)
+    monkeypatch.delitem(sys.modules, "triton._C.libtriton", raising=False)
+    bridge._register_serve_gc_cleanup()
+    assert len(callbacks) == int(registered)
+    assert not calls
+    if loaded:
+        monkeypatch.setitem(sys.modules, "triton._C.libtriton", object())
+    for callback in callbacks:
+        callback()
+    assert calls == (["unfreeze"] if thaw else [])

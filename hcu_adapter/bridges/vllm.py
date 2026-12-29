@@ -817,6 +817,27 @@ def _log_post_install_bindings() -> None:
             LOG.warning("HCU adapter install-done: dump refresh failed: %s", error)
 
 
+def _register_serve_gc_cleanup() -> None:
+    """Return vLLM's frozen heap to CPython only at process finalization."""
+    import atexit
+    import gc
+    import sys
+
+    from hcu_adapter.infra import hcu_env
+
+    if sys.argv[1:2] != ["serve"] or not hcu_env.vllm_custom_ops_allowed():
+        return
+
+    def thaw_triton_heap() -> None:
+        # v0.36 freezes the API heap and refreezes a clean EngineCore on
+        # immediate shutdown. Frozen cycles keep Triton IR attributes alive
+        # through nanobind finalization. Leave serving-time GC untouched.
+        if "triton._C.libtriton" in sys.modules and gc.get_freeze_count():
+            gc.unfreeze()
+
+    atexit.register(thaw_triton_heap)
+
+
 def hcu_runtime_plugin() -> None:
     """Apply the required vLLM runtime guards once in each HCU process."""
     # A healthy fork must first activate/adopt its inherited mHC registration;
@@ -844,6 +865,7 @@ def hcu_runtime_plugin() -> None:
             import sys
             from . import vllm_batch_invariant, vllm_gemm
 
+            _register_serve_gc_cleanup()
             vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:
