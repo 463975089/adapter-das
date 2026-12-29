@@ -312,6 +312,22 @@ fi
 # The dedicated hip_graph_leak segment owns this file; leaving it in the full
 # kernels inventory (nightly) would run the ~1 minute subprocess matrix twice.
 KERNELS_IGNORE+=(--ignore=tests/adapter/test_hip_graph_heap_leak.py)
+# vLLM-host modules/tests belong to the vLLM lane (ci/vllm_host_lane.sh). The
+# manifest keeps both sglang lanes on one list: tests/adapter/conftest.py only
+# skips a recognised file AFTER collection, and a module-level vllm import the
+# image's vllm cannot satisfy fails collection, which fails the whole segment
+# (2026-12-29 nightly: 6 collection errors, fresh_process gate RED).
+SGLANG_LANE_EXCLUSIONS=()
+EXCLUSIONS_MANIFEST="$ROOT/tests/manifests/sglang_lane_vllm_host_exclusions.txt"
+if [ -f "$EXCLUSIONS_MANIFEST" ]; then
+    while read -r kind target _rest; do
+        case "$kind" in
+            ignore)   SGLANG_LANE_EXCLUSIONS+=("--ignore=$target") ;;
+            deselect) SGLANG_LANE_EXCLUSIONS+=("--deselect" "$target") ;;
+        esac
+    done < <(grep -vE '^[[:space:]]*(#|$)' "$EXCLUSIONS_MANIFEST")
+    echo "L1: kernels excludes ${#SGLANG_LANE_EXCLUSIONS[@]} vLLM-host arg(s) from $EXCLUSIONS_MANIFEST"
+fi
 # L1_AFFECTED_FILE: the PR lane's selection (python -m tools.l1_affected select --out), one test path
 # per line, in place of the whole tests/kernels + tests/adapter inventory. Unset, missing or
 # empty: the full inventory, exactly as the nightly runs it. ${VAR:-} for the same reason as
@@ -326,7 +342,7 @@ if [ -n "${L1_AFFECTED_FILE:-}" ] && [ -s "$L1_AFFECTED_FILE" ]; then
 fi
 run_seg kernels 900  python3 -m pytest "${KERNELS_TARGETS[@]}" -vv --no-header -m "not emu_parity and not fresh_process" "${XDIST_FLAGS[@]}" \
     --tb=short -o faulthandler_timeout=120 --durations=60 \
-    "${FAMILY_DESELECT[@]}" "${KERNELS_IGNORE[@]}"
+    "${FAMILY_DESELECT[@]}" "${KERNELS_IGNORE[@]}" "${SGLANG_LANE_EXCLUSIONS[@]}"
 
 # L1.5: upstream attention-unittest selection (dsa + kda + dense + mla
 # dirs; mla extend subtests over flashinfer stubs -> legal skips, see

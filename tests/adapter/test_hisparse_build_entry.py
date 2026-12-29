@@ -94,9 +94,11 @@ except Exception as exc:
 else:
     assert len(setup_calls) == 1
     setup = setup_calls[0]
-    expected = (['sgl_kernel.hisparse_ops'] if mode == 'isolated' else
+    expected = (['sgl_kernel.hisparse_ops', 'sgl_kernel.hisparse_private']
+                if mode == 'isolated' else
                 ['sgl_kernel.cpu_metadata', 'sgl_kernel.native_ops',
-                 'sgl_kernel.hisparse_ops', 'sgl_kernel.dsv41_int8_ops'])
+                 'sgl_kernel.hisparse_ops', 'sgl_kernel.hisparse_private',
+                 'sgl_kernel.dsv41_int8_ops'])
     assert [v['name'] for v in setup['ext_modules']] == expected
     assert [v['name'] for v in calls] == expected
     extensions = {v['name']: v for v in setup['ext_modules']}
@@ -114,6 +116,14 @@ else:
         'cxx': ['-O2', '-std=c++17'],
         'nvcc': ['-O2', '-std=c++17', '-DUSE_ROCM=1']}
     assert hisparse['py_limited_api'] is False
+    # The private dispatcher ships next to the shared provider (dcc49dfc):
+    # same toolchain, its own source and module name.
+    private = extensions['sgl_kernel.hisparse_private']
+    assert private['sources'] == [str(root / 'csrc/hisparse/hisparse_private.cu')]
+    assert private['libraries'] == hisparse['libraries']
+    assert private['extra_link_args'] == hisparse['extra_link_args']
+    assert private['extra_compile_args'] == hisparse['extra_compile_args']
+    assert private['py_limited_api'] is False
     assert setup['name'] == 'sgl-kernel'
     assert setup['version'] == version
     assert setup['cmdclass'] == {'build_ext': 'recorded-build-extension'}
@@ -146,7 +156,8 @@ def _run(tmp_path, mode, scenario, kernel_version=None):
     build = tmp_path / 'checkout with spaces'
     for name in ('setup_hip.py', 'hcu_adapter/kernels/hisparse_cpp.py',
                  'packaging/hcu-adapter/_pin.py', 'sgl_kernel/version.py',
-                 'csrc/hisparse/hisparse_cpp.cu'):
+                 'csrc/hisparse/hisparse_cpp.cu',
+                 'csrc/hisparse/hisparse_private.cu'):
         dest = build / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, dest)

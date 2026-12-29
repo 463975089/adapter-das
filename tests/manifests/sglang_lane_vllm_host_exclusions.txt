@@ -1,0 +1,34 @@
+# vLLM-host modules and tests that the sglang lanes must not run.
+#
+# The vLLM lane (ci/vllm_host_lane.sh) owns these. tests/adapter/conftest.py
+# already skips the vLLM-host files it recognises, but a skip happens AFTER
+# collection: a module-level vllm import the image's vllm cannot satisfy fails
+# collection and takes the whole segment down (2026-12-29 nightly: 6 collection
+# errors, kernels segment FAIL and the fresh_process gate RED).
+#
+# ignore   <path>    never collected by the sglang lanes
+# deselect <nodeid>  vLLM-host test inside an otherwise host-agnostic module
+#
+# Every entry imports vllm or a vllm bridge:
+#   test_vllm_preload.py          from vllm.preload import daemon
+#   test_vllm_post_model_load.py  from vllm.config.utils import hash_config, hash_factors
+#   test_vllm_lifecycle_hooks.py  imports test_vllm_post_model_load as helpers
+#   test_model_mutation.py        imports test_vllm_post_model_load; vLLM Worker
+#   test_int8_empty_layer_contract.py / test_lightop_int8_linear.py
+#                                 vllm.model_executor.kernels.linear.int8 (adapter source import)
+#   test_sparse_flashmla_abi.py / test_sparse_flashmla_draft_metadata.py
+#                                 hcu_adapter.kernels.vllm_sparse_flashmla_dtk + vllm.v1.attention
+#   test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows
+#                                 vllm.forward_context / vllm.model_executor.layers.sparse_attn_indexer
+#   test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh
+#                                 hcu_adapter.bridges.vllm_worker (vLLM OfficialWorker)
+ignore tests/adapter/test_vllm_preload.py
+ignore tests/adapter/test_vllm_post_model_load.py
+ignore tests/adapter/test_vllm_lifecycle_hooks.py
+ignore tests/adapter/test_model_mutation.py
+ignore tests/adapter/test_int8_empty_layer_contract.py
+ignore tests/adapter/test_lightop_int8_linear.py
+ignore tests/adapter/test_sparse_flashmla_abi.py
+ignore tests/adapter/test_sparse_flashmla_draft_metadata.py
+deselect tests/adapter/test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows
+deselect tests/kernels/test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh
