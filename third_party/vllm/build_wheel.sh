@@ -68,16 +68,30 @@ export CARGO_HOME="$HOME/.cargo"
 export RUSTUP_HOME="$HOME/.rustup"
 export PATH="$CARGO_HOME/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.95.0
-export RUSTUP_DIST_SERVER=https://rsproxy.cn
 if [[ ! -x "$CARGO_HOME/bin/rustup" ]]; then
   # Tuna mirrors the rustup-init binary; rsproxy.cn carries the versioned
   # channel files (Tuna only has stable/beta/nightly aliases).
   wget -q -O /tmp/rustup-init \
     "https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
   chmod +x /tmp/rustup-init
-  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0
+  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
 fi
-rustup toolchain install 1.95.0 --profile minimal
+rust_installed=0
+for server in https://rsproxy.cn https://static.rust-lang.org; do
+  for attempt in 1 2 3; do
+    echo "Installing Rust 1.95.0 from ${server} (attempt ${attempt}/3)"
+    if RUSTUP_DIST_SERVER="${server}" rustup toolchain install 1.95.0 --profile minimal; then
+      rust_installed=1
+      break 2
+    fi
+    sleep 5
+  done
+done
+if [[ "${rust_installed}" != "1" ]]; then
+  echo "ERROR: failed to install Rust 1.95.0 from all mirrors" >&2
+  exit 1
+fi
+rustup default 1.95.0
 rustc --version
 cargo --version
 
