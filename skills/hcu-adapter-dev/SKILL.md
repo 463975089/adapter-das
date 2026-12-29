@@ -1691,6 +1691,22 @@ modify vLLM's shared installation.
 - On isolated endpoints, compare a new long prompt through the upstream proxy and a standalone reference. Require matching content, positive transfer bytes and count, external KV at decode, and no receive, transfer or expiry errors. Record the backend, protocol, host count, KV format and graph mode. A same-host test does not establish cross-host RDMA performance or Mooncake Store coverage.
 - Use the adapter's `python -m tools.vllm_mooncake_probe --help` for the live gate. Preserve nonzero exits and skipped device tests as incomplete. For PP2+MTP3 record both PP ranks, drafts, three draft tokens per draft, accepted tokens by position and actual graph dispatches. Keep precision results separate from smoke gates.
 
+### HCU 稀疏 MLA 的部署与验收
+
+- HCU 的稀疏 MLA 服务优先使用 `--attention-backend FLASHMLA_SPARSE`。GLM-5.3
+  Channel INT4 W4A8 的目标配置还要显式加 `--kv-cache-dtype fp8_ds_mla`。
+  两项同时写进单机、P 端和 D 端的复现命令。普通稠密 MLA、GQA、其他 KV
+  布局按各自的模型和硬件能力选择，不要全局改写 vLLM 的默认值。
+- 先对照 [HCU cookbook 中对应的权重、卡型和并行策略](https://github.com/HYGON-AI/inference-cookbook-das/blob/main/docs/model-deployment/vllm/glm-5.3.md)。
+  记录参考版本与实测差异。0.28.1 的 BW1100 单机 W4A8 参考为 TP8+EP8、
+  AITER MoE、块大小 64 和 MTP3。不能套用 Flash 版 FP8 权重的双节点结果。
+  以当前 vLLM 的 CLI 和能力为准，逐项验证后再精简参数。
+- 逐端核验启动配置、实际缓存布局、主干和启用 MTP 时的草稿层表、生成和图调度。
+  省略参数后选择 `ROCM_AITER_MLA_SPARSE` 或 KV 显示 `auto` 时只记对照。
+  目标组合失败、被降级或缺少证据时保留失败或未验证状态。记录限制并在公共
+  组件中修复，禁止改写旧命令冒充复测。DeepEP 通信使用镜像内安装的 `deep_ep`
+  包，按真实 rank 验证分发与合并，CPU 模拟结果单列。
+
 ### v0.36 cache and mHC checks
 
 - Check `FLASHMLA` (dense) and `FLASHMLA_SPARSE` by their upstream registry names. Capture the real layer summary, BF16 computation, cache storage, graph dispatch and generation separately. A raw package probe does not qualify an engine.
