@@ -51,6 +51,10 @@ export MAX_JOBS=16
 export CARGO_BUILD_JOBS=8
 ```
 
+联编脚本还支持用 `VLLM_AMDGPU_TARGETS` 只覆盖 vLLM 的架构列表（默认沿用
+`AMDGPU_TARGETS`）。在 CI 等同时构建 sgl-kernel 的场景，可用它让 vLLM 固定为上述
+五个架构，而 sgl-kernel 继续使用 `AMDGPU_TARGETS` 的完整列表。
+
 ## 3. 选择一种源码获取方式
 
 **联网构建** 只从 [vllm-project/vllm](https://github.com/vllm-project/vllm)

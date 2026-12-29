@@ -10,6 +10,9 @@
 # Compile targets = every arch listed in AMDGPU_TARGETS ("gfx936;gfx938").
 # --with-vllm builds the pinned HCU vLLM and Rust frontend first.
 # --vllm-mirror=/absolute/path uses a local Git repo with the official commit.
+# VLLM_AMDGPU_TARGETS optionally narrows AMDGPU_TARGETS for the vLLM build only;
+# vLLM's HCU patch supports gfx928;gfx92a;gfx936;gfx938;gfx946 while sgl-kernel
+# can keep compiling the wider runner AMDGPU_TARGETS list.
 set -euo pipefail
 
 USE_STAMP=1
@@ -100,14 +103,15 @@ DAS_PLATFORM_TAG="dtk${DTK_TAG}.${TORCH_TAG}"
 export DAS_PLATFORM_TAG
 
 if (( WITH_VLLM )); then
-    : "${AMDGPU_TARGETS:?set AMDGPU_TARGETS for a reproducible vLLM build}"
+    VLLM_TARGETS="${VLLM_AMDGPU_TARGETS:-${AMDGPU_TARGETS:-}}"
+    : "${VLLM_TARGETS:?set VLLM_AMDGPU_TARGETS or AMDGPU_TARGETS for a reproducible vLLM build}"
     export ROCM_PATH="${ROCM_PATH:-/opt/dtk}"
     export DTKROOT="${DTKROOT:-$ROCM_PATH}"
     if [[ -x "$ROCM_PATH/aillvm/bin/clang++" ]]; then
         LLVM_ROOT="$ROCM_PATH/aillvm"
         export PYTORCH_NVCC="${PYTORCH_NVCC:-$LLVM_ROOT/bin/clang++ -x hip --rocm-path=$ROCM_PATH --rocm-device-lib-path=$LLVM_ROOT/amdgcn/bitcode}"
     fi
-    "$PY" "$ROOT/third_party/vllm/build.py" "${VLLM_ARGS[@]}"
+    AMDGPU_TARGETS="$VLLM_TARGETS" "$PY" "$ROOT/third_party/vllm/build.py" "${VLLM_ARGS[@]}"
 fi
 
 # one stamp for both wheels: <YYMMDDHHMM>.g<commit6>[.<host><version>];
