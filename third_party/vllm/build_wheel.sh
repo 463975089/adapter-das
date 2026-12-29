@@ -44,12 +44,21 @@ if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
   rm -f /tmp/hcu_llvm_installer.sh
 fi
 
-# OpenSSL vendored build (vLLM Rust frontend) needs Perl IPC::Cmd.
-if ! perl -MIPC::Cmd -e1 >/dev/null 2>&1; then
+# OpenSSL vendored build (vLLM Rust frontend) uses several Perl core modules
+# (IPC::Cmd, File::Compare, File::Temp, Pod::Usage, ...). Rocky8's minimal Perl
+# does not ship all of them; perl-core installs the full set.
+perl_missing=0
+for module in IPC::Cmd File::Compare File::Temp Pod::Usage; do
+  if ! perl -M"${module}" -e1 >/dev/null 2>&1; then
+    perl_missing=1
+    break
+  fi
+done
+if [[ "${perl_missing}" == "1" ]]; then
   if command -v dnf >/dev/null 2>&1; then
-    dnf install -y perl-IPC-Cmd
+    dnf install -y perl-core
   else
-    echo "perl IPC::Cmd is required; install it with your OS package manager" >&2
+    echo "Perl core modules (IPC::Cmd, File::Compare, ...) are required; install them with your OS package manager" >&2
     exit 1
   fi
 fi
