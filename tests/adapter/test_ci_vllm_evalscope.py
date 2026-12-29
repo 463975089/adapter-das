@@ -862,9 +862,11 @@ class SpeculativeWindowTests(unittest.TestCase):
 
         args = ["check", "run", "--model", self.model, "--speculative-metrics", "before", "after",
                 "--draft-width", "3"]
-        report = dict(passed=31, truncated=[], empty_answers=["HumanEval/14"])
+        report = dict(passed=31, truncated=[], empty_answers=["HumanEval/14"], results=[dict(output_tokens=3)] * 32)
+        scrapes = [self.scrape() + _finished(self.model, 0, 0),
+                   self.scrape(0, 8, 13) + _finished(self.model, 0, 32)]
         with patch("sys.argv", args), patch.object(suite, "inspect_run", return_value=report), \
-                patch.object(suite.Path, "read_text", side_effect=[self.scrape(), self.scrape(0, 8, 13)]), \
+                patch.object(suite.Path, "read_text", side_effect=scrapes), \
                 patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(SystemExit) as exc:
             suite.main()
         self.assertEqual(exc.exception.code, 1)
@@ -985,6 +987,8 @@ def _dspark_window(tmp_path, fault=None, model_name="ds,flash", *, all_active=Fa
             idx = 8 if fault == "wrong_id" and engine == 7 else engine
             labels = [f'model_name="{model}"', f'engine="{idx}"']
             tags = ",".join(reversed(labels) if after else labels)
+            completed = 32 if side == "p" else 4 if all_active else 16 if engine < 2 else 0
+            rows.append(_finished(model, idx, completed if after else 0).strip())
             busy = side == "p" and not after and fault == "busy_p"
             rows.append(f"vllm:num_requests_running{{{tags}}} {int(busy)}")
             if engine != 7 or fault != "missing_waiting":
@@ -1134,6 +1138,13 @@ def test_rust_chat_window_requires_one_source(count, extra, passed):
     assert result["verdict"] == ("PASS" if passed else "FAIL")
 
 
+def _finished(model, engine, count, *, tokens=None):
+    labels = f'model_name="{model}",engine="{engine}"'
+    prefix = "vllm:request_generation_tokens_"
+    return (f'{prefix}count{{{labels}}} {count}.0\n'
+            f'{prefix}sum{{{labels}}} {3 * count if tokens is None else tokens}.0\n')
+
+
 def _layerwise_case(root, *, fault=None, full_only=True):
     """Two real log shapes, including the producer rank-zero bootstrap server."""
     from tools import vllm_mooncake_probe as probe
@@ -1206,6 +1217,7 @@ def _layerwise_case(root, *, fault=None, full_only=True):
             for i in range(count):
                 labels = f'model_name="{samples.model}",engine="{i}"'
                 transfer = dict.fromkeys(probe.TRANSFER_COUNTERS, 0)
+                metrics += _finished(samples.model, i, 5 + step * (32 // count))
                 if producer:
                     transfer.update({probe.TRANSFERS: 32 * step, probe.BYTES: 200 * step})
                     metrics += samples.scrape(i, 0, 0)
@@ -1267,6 +1279,48 @@ def test_eval_layerwise_mtp_rejects_wrong_window(tmp_path, monkeypatch, fault):
     assert result.get("layerwise", {}).get("role_dispatch") != "PASS"
     with pytest.raises(ValueError):
         suite.passed(args, result)
+
+
+@pytest.mark.parametrize("file,old,new", [
+    ("p1", "37.0", "38.0"), ("d0", "5.0", "6.0"), ("d1", "63.0", "62.0"),
+    ("d1", "63.0", "63.5"), ("d1", "21.0", "0.0"),
+])
+def test_layerwise_rejects_mixed_metric_windows(tmp_path, monkeypatch, file, old, new):
+    from tools import vllm_evalscope as single
+
+    monkeypatch.chdir(tmp_path)
+    args = single.parse_args(_layerwise_case(tmp_path, full_only=False))
+    path = tmp_path / file
+    text = path.read_text()
+    assert f"}} {old}\n" in text
+    path.write_text(text.replace(f"}} {old}\n", f"}} {new}\n", 1))
+    with pytest.raises(ValueError, match="request|output|counter"):
+        single.validate(args)
+
+
+@pytest.mark.parametrize("fault", [None, "created", "buckets", "missing"])
+def test_mtp_scrapes_with_equal_totals_still_check_source_and_distribution(tmp_path, fault):
+    from tools import vllm_evalscope as single
+
+    samples = SpeculativeWindowTests()
+    labels = f'model_name="{samples.model}",engine="0"'
+    make_run(tmp_path, model=samples.model, complete=True)
+    for i, name in enumerate(("before", "after")):
+        stamp = 100 + int(bool(i) and fault == "created")
+        text = samples.positions(0, 4 * i, (3 * i, 2 * i, i)) + _finished(samples.model, 0, 32 * i)
+        text += f'vllm:request_generation_tokens_created{{{labels}}} {stamp}.0\n'
+        if not (i and fault == "missing"):
+            # A pair of outputs with lengths 2 and 4 has the same total as 3 and 3.
+            text += f'vllm:request_generation_tokens_bucket{{{labels},le="2.0"}} {int(i and fault == "buckets")}\n'
+        text += f'vllm:request_generation_tokens_bucket{{{labels},le="+Inf"}} {32 * i}\n'
+        (tmp_path / name).write_text(text)
+    args = single.parse_args([str(tmp_path), "--model", samples.model, "--draft-width", "3",
+                              "--speculative-metrics", str(tmp_path / "before"), str(tmp_path / "after")])
+    if fault:
+        with pytest.raises(ValueError, match="origin|bucket"):
+            single.validate(args)
+    else:
+        assert single.passed(args, single.validate(args))
 
 
 @pytest.mark.parametrize("side,exit_code", [("prefill", 0), ("decode", 1)])
@@ -1368,8 +1422,10 @@ def test_eval_mtp_layout(tmp_path, monkeypatch, layout, fault):
                            + graph + (entry if fault == "restart" else ""))
     engines = 8 if layout in ("dp", "ifb") else 1
     ranks = range(engines - int(fault == "missing_engine"))
-    Path("before").write_text("".join(samples.positions(i, 1, (0, 0, 0)) for i in ranks))
-    Path("after").write_text("".join(samples.positions(i, 5) for i in ranks))
+    Path("before").write_text("".join(samples.positions(i, 1, (0, 0, 0)) + _finished(samples.model, i, 0)
+                                      for i in ranks))
+    Path("after").write_text("".join(samples.positions(i, 5) + _finished(samples.model, i, 32 // engines)
+                                     for i in ranks))
     args = single.parse_args([".", "--model", samples.model, "--mtp-layout", layout,
                               "--parallel-size", "8", "--draft-width", "3",
                               "--graph-logs", "start", "end",
@@ -1419,10 +1475,12 @@ def test_dfly_skill_window(tmp_path, monkeypatch, capsys, frontend, missing):
         rows = "".join(line for line in rows.splitlines(keepends=True) if f"| {missing} |" not in line)
     Path("graph.before").write_text(startup)
     Path("graph.after").write_text(startup + access * 32 + rows)
-    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7))
+    Path("metrics.before").write_text(samples.positions(drafts=1, accepted=(0,) * 7)
+                                      + _finished(samples.model, 0, 1))
     accepted = (7, 6, 5, 4, 3, 2, 0 if missing == "last_acceptance" else 1)
-    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted))
-    report = dict(total=32, passed=32, truncated=[], empty_answers=[])
+    Path("metrics.after").write_text(samples.positions(drafts=8, accepted=accepted)
+                                     + _finished(samples.model, 0, 33))
+    report = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=report))
     monkeypatch.setattr("sys.argv", ["check", ".", "--model", samples.model, *flags])
     if missing == "last_acceptance":
@@ -1477,8 +1535,9 @@ def test_evalscope_matrix_cli_duplicate_slot(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("fault", [
-    None, "missing", "duplicate", "reused_log", "frontend", "FULL", "PIECEWISE",
+    None, "missing", "duplicate", "reused_log", "reused_metrics", "frontend", "FULL", "PIECEWISE",
     "last_acceptance", "low_score", "thinking", "reasoning", "generation",
+    "swapped_metrics", "previous_run", "wrong_startup_alias",
 ])
 def test_hy41_dfly_matrix(tmp_path, fault):
     from tools.vllm_evalscope_matrix import check_matrix
@@ -1490,7 +1549,7 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         # A bad final window must fail even if the first three are valid.
         defect = fault if slot == "w8-rust" else None
         samples = SpeculativeWindowTests()
-        samples.model = "hy41-" + weight
+        samples.model = f"hy41-{weight}-{frontend}-{run}"
         root = eval_root / run
         make_run(root, defect if defect in ("low_score", "thinking", "reasoning") else None,
                  model=samples.model, complete=True)
@@ -1506,18 +1565,37 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         directory.mkdir(parents=True)
         # Reusing both snapshots keeps their prefix and frontend valid.
         log_id = runs["w4-rust"] if defect == "reused_log" else run
-        startup = f"run={log_id}\n" + startup
+        alias = samples.model if defect != "wrong_startup_alias" else "another-run"
+        if defect == "reused_log":
+            alias = f"hy41-w4-rust-{log_id}"
+        startup = f"[startup.py:12] non-default args: {{'served_model_name': ['{alias}']}}\n" + startup
         (directory / "evalgraph.before").write_text(startup)
         (directory / "evalgraph.after").write_text(startup + access * 32 + rows)
-        (directory / "eval.before").write_text(samples.positions(drafts=index, accepted=(0,) * 7))
+        (directory / "eval.before").write_text(samples.positions(drafts=index, accepted=(0,) * 7)
+                                               + _finished(samples.model, 0, 0))
         accepted = (7, 6, 5, 4, 3, 2, 0 if defect == "last_acceptance" else 1)
-        (directory / "eval.after").write_text(samples.positions(drafts=index + 7, accepted=accepted))
+        (directory / "eval.after").write_text(samples.positions(drafts=index + 7, accepted=accepted)
+                                              + _finished(samples.model, 0, 32))
+        if defect == "reused_metrics":
+            for name in ("eval.before", "eval.after"):
+                (directory / name).write_bytes((log_root / runs["w8-python"] / name).read_bytes())
+        if defect == "swapped_metrics":
+            for name in ("eval.before", "eval.after"):
+                peer = log_root / runs["w8-python"] / name
+                old = peer.read_bytes()
+                peer.write_bytes((directory / name).read_bytes())
+                (directory / name).write_bytes(old)
+        if defect == "previous_run":
+            for name in ("eval.before", "eval.after"):
+                path = directory / name
+                path.write_text(path.read_text().replace(run, "old-run"))
     if fault == "missing":
         del runs["w8-rust"]
     if fault == "duplicate":
         runs["w8-rust"] = runs["w8-python"]
     if fault:
-        errors = {"duplicate": "independent run directory", "reused_log": "reused graph window"}
+        errors = {"duplicate": "independent run directory", "reused_log": "reused graph window",
+                  "reused_metrics": "reused metric window"}
         with pytest.raises(ValueError, match=errors.get(fault)):
             check_matrix(HY41_MANIFEST, eval_root, log_root, runs)
         return
@@ -1525,7 +1603,7 @@ def test_hy41_dfly_matrix(tmp_path, fault):
     assert set(windows) == set(runs)
     for slot, report in windows.items():
         weight, frontend = slot.split("-")
-        assert report["model"] == "hy41-" + weight and report["passed"] == 32
+        assert report["model"] == f"hy41-{weight}-{frontend}-{runs[slot]}" and report["passed"] == 32
         assert report["generation"]["reasoning_effort"] == "high"
         assert all(row["reasoning_chars"] > 0 for row in report["results"])
         assert report["chat_window"]["frontend"] == frontend
@@ -1611,8 +1689,11 @@ def test_frontend_binding_rejects_detached_worker_rows(foreign):
     # unlabelled table nor an extra row can prove a second dispatch mode.
     delta = access * 32 + graph.split("| 10 |", 1)[0] + "\n" + foreign
     window = _chat_window(delta, 32, check_source=True)
-    stats = graph_evidence(before + delta, previous_log=before)
-    assert stats["verdict"] == "PASS"
+    with pytest.raises(ValueError, match="invalid worker dispatch"):
+        graph_evidence(before + delta, previous_log=before)
+    # Independently require the frontend gate to reject detached records
+    # even if supplied with a valid summary from an intact window.
+    stats = graph_evidence(before + graph, previous_log=before)
     with pytest.raises(ValueError, match="worker"):
         _check_frontend("rust", before, delta, window, stats)
 
@@ -1627,10 +1708,13 @@ def test_frontend_binding_checks_all_output_workers():
     window = _chat_window(access * 32, 32, check_source=True)
     for dp in (0, 1):
         delta = access * 32 + graph + second.replace("dp=0", f"dp={dp}")
-        stats = graph_evidence(before + delta, previous_log=before)
         if dp:
+            stats = graph_evidence(before + delta, previous_log=before)
             _check_frontend("rust", before, delta, window, stats)
         else:
+            with pytest.raises(ValueError, match="invalid worker dispatch source"):
+                graph_evidence(before + delta, previous_log=before)
+            stats = graph_evidence(before + graph, previous_log=before)
             with pytest.raises(ValueError, match="ambiguous graph worker"):
                 _check_frontend("rust", before, delta, window, stats)
 
@@ -1642,10 +1726,12 @@ def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, cap
     start, access, rows = _frontend_logs("python")
     before.write_text(start)
     after.write_text(start + access * 32 + rows)
-    summary = dict(total=32, passed=32, truncated=[], empty_answers=[])
+    summary = dict(total=32, passed=32, truncated=[], empty_answers=[], results=[dict(output_tokens=3)] * 32)
     monkeypatch.setattr(vllm_evalscope, "inspect_run", Mock(return_value=summary))
-    monkeypatch.setattr(vllm_evalscope, "inspect_mooncake", Mock(return_value={}))
-    receipts = Mock(return_value={"requests": 32})
+    distribution = {str(i): 4 for i in range(8)}
+    window = {"decode": {"requests_per_engine": distribution}}
+    monkeypatch.setattr(vllm_evalscope, "inspect_mooncake", Mock(return_value={"request_window": window}))
+    receipts = Mock(return_value={"requests": 32, "requests_per_engine": distribution})
     monkeypatch.setattr(vllm_mooncake_probe, "dspark_receipt_window", receipts, raising=False)
     flags = ["check", ".", "--model", "served", "--verify-dspark-receipts",
              "--graph-logs", str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE",
@@ -1653,9 +1739,12 @@ def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, cap
              "--verify-chat-window", "--expected-decode-engines", "8"]
     monkeypatch.setattr("sys.argv", flags)
     vllm_evalscope.main()
-    assert json.loads(capsys.readouterr().out)["mooncake"]["dspark_receipts"] == {"requests": 32}
+    assert json.loads(capsys.readouterr().out)["mooncake"]["dspark_receipts"] == receipts.return_value
     receipts.assert_called_once_with(start, start + access * 32 + rows,
                                      expected_requests=32, expected_decode_engines=8)
+    receipts.return_value = {"requests": 32, "requests_per_engine": {**distribution, "0": 3, "1": 5}}
+    with pytest.raises(ValueError, match="per-engine request"):
+        vllm_evalscope.main()
     for trim in (2, 3, 5):
         monkeypatch.setattr("sys.argv", flags[:-trim])
         with pytest.raises(SystemExit):
@@ -1804,6 +1893,37 @@ def test_mooncake_expected_decode_engines_requires_positive_integer(value):
 
     with pytest.raises(ValueError, match="positive integer"):
         inspect_mooncake([], expected_decode_engines=value)
+
+
+@pytest.mark.parametrize("fault", [None, "unlabeled", "other", "epoch", "missing"])
+def test_eval_mooncake_requires_metric_source_even_without_engine_count(tmp_path, fault):
+    from tools import vllm_evalscope as single
+
+    model = "/models/model"
+    make_run(tmp_path, complete=True)
+    paths = _dspark_window(tmp_path, model_name="other" if fault == "other" else model)
+    if fault == "unlabeled":
+        paths = _mooncake_window(tmp_path, 256)
+    elif fault == "epoch":
+        for i, path in enumerate(paths):
+            path.write_text(f"process_start_time_seconds {100 + int(i == 3)}\n" + path.read_text())
+    elif fault == "missing":
+        paths[-1].write_text("".join(line for line in paths[-1].read_text().splitlines(True)
+                                     if not line.startswith("vllm:request_generation_tokens_")))
+    args = single.parse_args([str(tmp_path), "--model", model,
+                              "--mooncake-metrics", *map(str, paths), "--transfers-per-task", "8"])
+    if fault in ("other", "epoch", "missing"):
+        with pytest.raises(ValueError, match="model_name|origin changed|missing metric"):
+            single.validate(args)
+        return
+    result = single.validate(args)
+    assert single.passed(args, result) is (fault is None)
+    if not fault:
+        counts = result["mooncake"]["request_window"]["decode"]
+        assert counts["requests"] == 32 and counts["output_tokens"] == 96
+        assert counts["requests_per_engine"]["0"] == 16
+    else:
+        assert "unverified_metrics" in result
 
 
 def test_mooncake_explicit_two_transfers_preserves_accuracy_gate(tmp_path, monkeypatch, capsys):

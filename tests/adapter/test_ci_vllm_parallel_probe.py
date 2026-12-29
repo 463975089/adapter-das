@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import hashlib
 import io
 import json
 
@@ -76,7 +77,11 @@ def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
                      prompt_tokens=10 + i, completion_tokens=12) for i in indices]
 
     measured_log = log + "dispatch"
+    samples = {"before": b"metrics before\n", "after": b"metrics after\n"}
+    for key, value in samples.items():
+        (tmp_path / key).write_bytes(value)
     answers = dict(checkpoint=probe.log_checkpoint(log), end=probe.log_checkpoint(measured_log),
+                   metrics_sha256={k: hashlib.sha256(v).hexdigest() for k, v in samples.items()},
                    warmup=rows([51, 52]),
                    measured=rows(range(4)))
     path.write_text(json.dumps(answers))
@@ -93,6 +98,15 @@ def test_replay_binds_graph_window_to_same_server(monkeypatch, tmp_path):
     assert windows == [(log, measured_log)]
     assert report["requests"] == 4 and report["longest_prompt"] == 13
     assert calls[0]["require_all_draft_positions"] and calls[0]["require_active_decode_engines"]
+    for name, data in samples.items():
+        (tmp_path / name).write_bytes(data.replace(b"\n", b"\r\n"))
+        with pytest.raises(ValueError, match="metric"):
+            probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
+        (tmp_path / name).write_bytes(data)
+    path.write_text(json.dumps({k: v for k, v in answers.items() if k != "metrics_sha256"}))
+    with pytest.raises(ValueError, match="metric"):
+        probe.verify(measured_log, tmp_path, "m", "tp", 8, 3)
+    path.write_text(json.dumps(answers))
     for changed in (log, log + "dispAtch", log + "dispatc"):
         with pytest.raises(ValueError, match="changed"):
             probe.verify(changed, tmp_path, "m", "tp", 8, 3)
@@ -149,6 +163,9 @@ def test_wrong_dp_answer_keeps_evidence_and_fails_replay(monkeypatch, tmp_path, 
     probe.measure("test", log, tmp_path, "m", 8)
     raw = (tmp_path / "answers.json").read_text()
     assert json.loads(raw)["end"] == probe.log_checkpoint("prefix dispatch")
+    assert json.loads(raw)["metrics_sha256"] == {
+        name: hashlib.sha256(b"metrics").hexdigest() for name in ("before", "after")
+    }
     assert not any(value in raw for value in ("wrong", "private trace", '"316782"'))
     assert len(json.loads(raw)["measured"]) == 24
     for name in ("before", "after"):
@@ -185,3 +202,63 @@ def test_layerwise_mtp_requires_all_workers_and_correct_role(side, axis, rank, b
             check_layerwise_startup(log.replace(old, new), "m", side, 2, 3, "hca0")
     with pytest.raises(ValueError):
         check_layerwise_startup(log.rsplit("\n", 2)[0], "m", side, 2, 3, "hca0")
+
+
+@pytest.mark.parametrize("failed", [51, 1, "before"])
+def test_timeout_saves_other_receipts_and_rejects_replay(monkeypatch, tmp_path, failed):
+    log = tmp_path / "log"
+    prefix = startup(tensor_parallel_size=8)
+    log.write_text(prefix)
+    calls = []
+
+    def reply(base, route, body, timeout):
+        i = body["seed"] - 42
+        calls.append(i)
+        if i == failed:
+            raise TimeoutError("private request details")
+        return dict(choices=[dict(finish_reason="stop", message=dict(content=str(316782 + i)))],
+                    usage=dict(prompt_tokens=10, completion_tokens=2))
+
+    class Opener:
+        def open(self, url, timeout):
+            if failed == "before":
+                raise TimeoutError("initial metrics")
+            if (tmp_path / "before").exists():
+                log.write_text(prefix + "dispatch")
+                return io.BytesIO(b"end")
+            return io.BytesIO(b"start")
+
+    monkeypatch.setattr(probe, "http_json", reply)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    monkeypatch.setattr(probe.urllib.request, "build_opener", lambda _: Opener())
+    if failed == "before":
+        with pytest.raises(TimeoutError, match="initial metrics"):
+            probe.measure("test", log, tmp_path, "m", 1)
+        answers = json.loads((tmp_path / "answers.json").read_text())
+        assert [row["index"] for row in answers["warmup"]] == [51, 52]
+        assert sorted(calls) == [51, 52] and not answers.get("measured")
+        assert "end" not in answers and not (tmp_path / "checkpoint.json").exists()
+        return
+    probe.measure("test", log, tmp_path, "m", 1)
+    raw = (tmp_path / "answers.json").read_text()
+    answers = json.loads(raw)
+    assert "private" not in raw and sorted(calls) == [0, 1, 2, 3, 51, 52]
+    rows = answers["warmup"] + answers["measured"]
+    assert [row["index"] for row in rows] == [51, 52, 0, 1, 2, 3]
+    for row in rows:
+        i = row["index"]
+        if i == failed:
+            assert row == {"index": i, "error": "TimeoutError"}
+        else:
+            assert row["output"] == probe.log_checkpoint(str(316782 + i))
+    assert answers["end"] == probe.log_checkpoint(prefix + "dispatch")
+    assert answers["metrics_sha256"] == {k: hashlib.sha256(v).hexdigest()
+                                         for k, v in (("before", b"start"), ("after", b"end"))}
+    with pytest.raises(ValueError, match="answer receipt"):
+        probe.verify(log.read_text(), tmp_path, "m", "tp", 8, 3)
+    # Even apparently complete evidence cannot rehabilitate an errored request.
+    row = next(row for row in rows if row["index"] == failed)
+    row.update(finish="stop", output=probe.log_checkpoint(str(316782 + failed)),
+               prompt_tokens=10, completion_tokens=2)
+    with pytest.raises(ValueError, match="answer receipt"):
+        probe._verify_answers(answers, probe.log_checkpoint(prefix), 1)

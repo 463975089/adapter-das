@@ -3,6 +3,7 @@
 """Small, deterministic upgrade canaries. Not a benchmark score or a merge gate."""
 
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 import hashlib
 import json
 import math
@@ -144,7 +145,11 @@ def gsm8k(path, complete):
 
     def score(example):
         prompt, gold = example
-        choice = complete(prompt)
+        try:
+            choice = complete(prompt)
+        except (OSError, HTTPException):
+            # Preserve the index and the other scores. A failed request is not a wrong answer.
+            return "request_error"
         if choice["finish_reason"] == "length":
             return "truncated"
         if choice["finish_reason"] != "stop" or not choice["text"].strip():

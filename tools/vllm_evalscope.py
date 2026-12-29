@@ -327,7 +327,8 @@ def _decode_activity(before, after, *, mooncake, speculative):
 
 
 def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
-                        require_active_decode_engines=False, require_all_draft_positions=False):
+                        require_active_decode_engines=False, require_all_draft_positions=False,
+                        output_lengths=None):
     """Count only drafts in a single service's isolated evaluation window."""
     from tools import vllm_mooncake_probe as probe
 
@@ -336,11 +337,17 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
     if type(expected_decode_engines) is not int or expected_decode_engines < 1:
         raise ValueError("expected_decode_engines must be a positive integer")
     width = draft_width if require_all_draft_positions else None
-    before, after = (probe.metrics(path.read_text(encoding="utf-8"), position_width=width)
+    before, after = (probe.metrics(path.decode() if isinstance(path, bytes) else path.read_text(encoding="utf-8"),
+                                   position_width=width, request_window=output_lengths is not None)
                      for path in paths)
     probe.check_engines(before, after, expected_engines=expected_decode_engines,
                         require_idle=True, expected_model=model)
     delta = probe.speculative_deltas(before, after, draft_width)
+    if output_lengths is not None:
+        delta["request_window"] = probe.request_window(
+            before, after, side="decode", requests=len(output_lengths), output_lengths=output_lengths,
+            require_active=require_active_decode_engines,
+        )
     if require_all_draft_positions:
         delta.update(probe.draft_position_deltas(before, after, draft_width))
     if require_active_decode_engines:
@@ -351,7 +358,8 @@ def inspect_speculative(paths, *, model, draft_width, expected_decode_engines=1,
 def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
                      expected_decode_engines=None, expected_model=None, rdma_rx_counters=None,
                      rdma_tx_counters=None,
-                     require_active_decode_engines=False, require_all_draft_positions=False):
+                     require_active_decode_engines=False, require_all_draft_positions=False,
+                     output_lengths=None):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -378,13 +386,18 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
     if require_all_draft_positions and (not draft_width or not expected_decode_engines):
         raise ValueError("Mooncake position checks require a draft width and a decode engine count")
     width = draft_width if require_all_draft_positions else None
-    p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8"),
+    verify_window = output_lengths is not None
+    p0, p1, d0, d1 = (probe.metrics(path.read_text(encoding="utf-8"), request_window=verify_window,
                                     position_width=width if i >= 2 else None)
                       for i, path in enumerate(paths))
+    # Legacy aggregate scrapes can still be inspected, but cannot attest to
+    # a particular service and must never turn a scored evaluation green.
+    legacy = verify_window and not d0.engines and expected_decode_engines is None
     delta = probe.transfer_deltas(
         dict(prefill=p0, decode=d0), dict(prefill=p1, decode=d1),
         expected_decode_engines=expected_decode_engines,
-        require_idle=expected_decode_engines is not None, expected_model=expected_model,
+        require_idle=expected_decode_engines is not None or (verify_window and not legacy),
+        expected_model=None if legacy else expected_model,
     )
     expected = len(TASKS) * transfers_per_task
     observed = delta["prefill"][probe.TRANSFERS]
@@ -393,6 +406,13 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
                          f"({len(TASKS)} tasks × {transfers_per_task}), observed {observed}")
     if delta["prefill"][probe.BYTES] <= 0:
         raise ValueError("Expected positive producer transfer bytes")
+    if verify_window and not legacy:
+        delta["request_window"] = dict(
+            prefill=probe.request_window(p0, p1, side="prefill", requests=len(TASKS)),
+            decode=probe.request_window(d0, d1, side="decode", requests=len(TASKS),
+                                        output_lengths=output_lengths,
+                                        require_active=require_active_decode_engines),
+        )
     if draft_width is not None:
         delta["speculative"] = probe.speculative_deltas(d0, d1, draft_width)
         if require_all_draft_positions:
@@ -578,19 +598,10 @@ def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, de
 
 def _check_graph_rows(delta):
     """Reject malformed batches in a role-specific report."""
-    from tools.vllm_model_suite import _core_graph_rows
+    from tools.vllm_model_suite import _core_graph_rows, parse_graph_row
 
     for row in _core_graph_rows(re.sub(r"\x1b\[[0-9;]*m", "", delta)):
-        if row.startswith(("| Unpadded Tokens", "|---")):
-            continue
-        match = re.fullmatch(
-            r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*"
-            r"(?:CUDAGraphMode\.)?(?:FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|", row)
-        if not match:
-            raise ValueError("malformed graph statistics row")
-        actual, padded, padding, count = map(int, match.groups())
-        if actual == 0 or actual + padding != padded or count == 0:
-            raise ValueError("invalid graph padding or count")
+        parse_graph_row(row)
 
 
 def validate(args):
@@ -617,14 +628,18 @@ def validate(args):
             args.mooncake_metrics, draft_width=args.draft_width,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
-            expected_model=args.model if args.expected_decode_engines is not None else None,
+            expected_model=args.model,
+            output_lengths=[row["output_tokens"] for row in result["results"]],
             rdma_rx_counters=args.rdma_rx_counters, rdma_tx_counters=args.rdma_tx_counters,
             require_active_decode_engines=args.require_active_decode_engines,
             require_all_draft_positions=args.require_all_draft_positions,
         )
+        if "request_window" not in result["mooncake"]:
+            result["unverified_metrics"] = "Missing model and engine labels on Mooncake metrics"
     elif args.speculative_metrics:
         result["speculative"] = inspect_speculative(
             args.speculative_metrics, model=args.model, draft_width=args.draft_width,
+            output_lengths=[row["output_tokens"] for row in result["results"]],
             expected_decode_engines=engines or 1,
             require_active_decode_engines=args.require_active_decode_engines,
             require_all_draft_positions=args.require_all_draft_positions,
@@ -665,6 +680,9 @@ def validate(args):
                     before, after, expected_requests=result["total"],
                     expected_decode_engines=args.expected_decode_engines,
                 )
+                receipts = result["mooncake"]["dspark_receipts"]["requests_per_engine"]
+                if receipts != result["mooncake"]["request_window"]["decode"]["requests_per_engine"]:
+                    raise ValueError("DSpark receipts disagree with per-engine request deltas")
     return result
 
 
@@ -677,7 +695,7 @@ def passed(args, result):
         raise ValueError(f"Unexpected graph dispatches: {graphs['dispatches']} {details}".rstrip())
     if args.layerwise_mtp and result["layerwise"]["role_dispatch"] != "PASS":
         raise ValueError("missing layerwise PCP or fixed-width MTP decode graph evidence")
-    return (not result["truncated"] and not result["empty_answers"]
+    return ("unverified_metrics" not in result and not result["truncated"] and not result["empty_answers"]
             and (args.minimum_passed is None or result["passed"] >= args.minimum_passed))
 
 

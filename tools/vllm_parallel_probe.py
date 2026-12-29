@@ -6,6 +6,7 @@ import json
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 
 from tools.vllm_evalscope import inspect_speculative
@@ -42,7 +43,8 @@ def _verify_answers(answers, start, engines):
         if not isinstance(rows, list) or len(rows) != len(indices):
             raise ValueError(f"incomplete {key} answer receipts")
         for index, row in zip(indices, rows):
-            if (type(row.get("index")) is not int or row["index"] != index
+            if (not isinstance(row, dict) or "error" in row
+                    or type(row.get("index")) is not int or row["index"] != index
                     or any(type(row.get(k)) is not int or row[k] < 1
                            for k in ("prompt_tokens", "completion_tokens"))):
                 raise ValueError(f"invalid {key} answer receipt at {index}")
@@ -69,16 +71,23 @@ def verify(log, out, model, layout, size, width):
         raise ValueError("server log changed during the measurement")
     engines = check_layout(prefix, model, layout, size, width)
     mode, override = resolve_graph_mode(prefix, log, layout, size)
+    # Bind the exact scrapes to the same answer receipt as both log boundaries.
+    # Parse these bytes directly so a replaced file cannot escape verification.
+    scrapes = {key: (out / key).read_bytes() for key in ("before", "after")}
+    if answers.get("metrics_sha256") != {k: hashlib.sha256(v).hexdigest() for k, v in scrapes.items()}:
+        raise ValueError("missing or changed metric receipts; repeat the measurement in a fresh directory")
+    verified = _verify_answers(answers, start, engines)
     spec = inspect_speculative(
-        [out / "before", out / "after"], model=model, draft_width=width,
+        scrapes.values(), model=model, draft_width=width,
         expected_decode_engines=engines, require_active_decode_engines=True,
         require_all_draft_positions=True,
+        output_lengths=[row["completion_tokens"] for row in answers["measured"]],
     )
     graph = graph_evidence(log, previous_log=prefix, expected_mode=mode)
     if graph["verdict"] != "PASS":
         raise ValueError("missing measured graph dispatch")
     return dict(layout=layout, size=size, model=model, spec=spec, graphs=graph,
-                core_pcp_restriction=override, **_verify_answers(answers, start, engines))
+                core_pcp_restriction=override, **verified)
 
 
 def measure(base, server_log, out, model, engines):
@@ -86,33 +95,37 @@ def measure(base, server_log, out, model, engines):
 
     def snapshot(name):
         with opener.open(base + "/metrics", timeout=30) as response:
-            (out / name).write_bytes(response.read())
+            data = response.read()
+        (out / name).write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
 
     def request(i):
         value = str(316782 + i)
         prompt = ("无关内容。" * (2048 if i == 0 else i % 15)
                   + f"本次核验编号是 {value}。只输出该六位核验编号，不要解释。")
-        result = http_json(base, "/v1/chat/completions", dict(
-            model=model, messages=[dict(role="user", content=prompt)], max_tokens=2048,
-            seed=42 + i, chat_template_kwargs={"enable_thinking": True}), timeout=420)
-        return _receipt(i, result)
+        try:
+            result = http_json(base, "/v1/chat/completions", dict(
+                model=model, messages=[dict(role="user", content=prompt)], max_tokens=2048,
+                seed=42 + i, chat_template_kwargs={"enable_thinking": True}), timeout=420)
+            return _receipt(i, result)
+        except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            # A failed future would stop pool.map and discard adjacent receipts.
+            # Keep the slot, never the exception message or response body.
+            return dict(index=i, error=type(exc).__name__)
 
     with ThreadPoolExecutor(max_workers=min(16, 2 * engines + 2)) as pool:
         # Initialize all engine counters, then separate warmup and measured tables.
         warmup, measured = _indices(engines)
-        warm = list(pool.map(request, warmup))
-        time.sleep(16)
-        snapshot("before")
-        text = server_log.read_text(encoding="utf-8", errors="replace")
-        start = log_checkpoint(text)
-        (out / "checkpoint.json").write_text(json.dumps(start), encoding="utf-8")
-        # A wrong answer must fail the run, but must not discard the other
-        # workers' results or the final MTP and graph evidence.
-        rows = list(pool.map(request, measured))
-        answers = dict(checkpoint=start, warmup=warm, measured=rows)
+        answers = dict(warmup=list(pool.map(request, warmup)), metrics_sha256={})
         try:
+            time.sleep(16)
+            answers["metrics_sha256"]["before"] = snapshot("before")
+            start = log_checkpoint(server_log.read_text(encoding="utf-8", errors="replace"))
+            (out / "checkpoint.json").write_text(json.dumps(start), encoding="utf-8")
+            answers["checkpoint"] = start
+            answers["measured"] = list(pool.map(request, measured))
             time.sleep(18)
-            snapshot("after")
+            answers["metrics_sha256"]["after"] = snapshot("after")
             answers["end"] = log_checkpoint(server_log.read_text(encoding="utf-8", errors="replace"))
         finally:
             (out / "answers.json").write_text(json.dumps(answers), encoding="utf-8")

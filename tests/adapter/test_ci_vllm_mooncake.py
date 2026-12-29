@@ -14,6 +14,42 @@ PROBE = ["probe", "--model", "fixture", "--prefill", "8000", "--decode", "8001",
          "--proxy", "8002"]
 
 
+@pytest.mark.parametrize("fault", [None, "legacy", "split", "start", "delta", "end", "missing_inf"])
+def test_request_histogram_is_cumulative_per_engine_and_window(fault):
+    def scrape(after):
+        rows = []
+        for rank in (0, 1):
+            tags = f'model_name="m",engine="{rank}"'
+            prefix = "vllm:request_generation_tokens_"
+            count = 26 if after else 10
+            rows += [f"{prefix}count{{{tags}}} {count}", f"{prefix}sum{{{tags}}} {113 if after else 65}"]
+            if fault == "legacy":
+                continue
+            bins = [1, 20, 25, 26] if after else [1, 4, 9, 10]
+            if fault == "split" and after:
+                # Each engine finished 16 requests, but bucket deltas claim 0 and 32.
+                bins = [1, 4, 9, 10] if rank == 0 else [1, 36, 41, 42]
+            if fault == "start" and rank == 0:
+                bins[0] = 5  # Invalid initial histogram but a valid delta.
+            if fault == "delta" and after:
+                bins[2] += 1 if rank else -1  # Both snapshots and global deltas look valid.
+            if fault == "end" and after:
+                bins[-1] += 1 if rank else -1
+            for bound, value in reversed(list(zip(("2", "5", "10", "+Inf"), bins))):
+                if fault != "missing_inf" or bound != "+Inf":
+                    rows.append(f'{prefix}bucket{{{tags},le="{bound}"}} {value}')
+        return probe.metrics("\n".join(rows), request_window=True)
+
+    before, after = scrape(False), scrape(True)
+    opts = dict(side="decode", requests=32, output_lengths=[3] * 32, require_active=True)
+    if fault in (None, "legacy"):
+        result = probe.request_window(before, after, **opts)
+        assert result["requests_per_engine"] == {"0": 16, "1": 16}
+    else:
+        with pytest.raises(ValueError, match="bucket"):
+            probe.request_window(before, after, **opts)
+
+
 def _worker(dp, line):
     return (f"(Worker_DP{dp}_EP{dp} pid={100 + dp}) INFO 12-28 03:27:32 "
             f"[mooncake_layer_split.py:{line}] DSpark Mooncake ")

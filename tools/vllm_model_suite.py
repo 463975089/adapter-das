@@ -720,6 +720,7 @@ def auto_fit_evidence(models, name, log):
 def _core_graph_rows(log):
     """Only accept contiguous stats rows from a single API server."""
     server = re.compile(r"\(APIServer(?:_\d+)? pid=(\d+)\)")
+    logger = re.compile(r"\[(?:[\w/]+/)?(\w+\.py):\d+\][ \t]*")
     marker = "**CUDAGraph Stats:**"
     pending = active = False
     sources = set()
@@ -727,16 +728,26 @@ def _core_graph_rows(log):
     for line in log.splitlines():
         pid = server.search(line)
         source = pid.group(1) if pid else None
+        prefix = logger.search(line)
+        foreign = prefix and prefix.group(1) != "cuda_graph.py"
         if "- Mode: " in line:
+            if foreign:
+                return []
             sources.add(source)
             pending, active = True, False
         elif marker in line:
+            if foreign or not pending or not line.rstrip().endswith(marker):
+                return []
             sources.add(source)
             active, pending = pending, False
         elif active:
             # Core prefixes every line, including blank lines, with its logger.
-            body = line.rsplit("] ", 1)[-1].strip()
-            if body.startswith("|") and source in sources:
+            # Strip only a logger prefix. A layer dump can contain, for
+            # example, "[kv_cache=fp8_e5m2] | ..." immediately after a table.
+            body = (line[prefix.end():] if prefix else line).strip()
+            if body.startswith("|") or re.match(r"[-+]?\d+\s*\|", body):
+                if foreign or source not in sources:
+                    return []
                 rows.append(body)
             elif body:
                 active = False
@@ -744,6 +755,50 @@ def _core_graph_rows(log):
             # Never combine a prefill table with another server's decode.
             return []
     return rows
+
+
+def parse_graph_row(row):
+    """Parse a complete Core row. Only column labels and separators have no data."""
+    if re.fullmatch(
+        r"\|\s*Unpadded Tokens\s*\|\s*Padded Tokens\s*\|\s*Num Paddings\s*\|"
+        r"\s*Runtime Mode\s*\|\s*Count\s*\||\|(?:-{3,}\|){5}", row,
+    ):
+        return None
+    match = re.fullmatch(
+        r"\|\s*([0-9]+)\s*\|\s*([0-9]+)\s*\|\s*([0-9]+)\s*\|\s*"
+        r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*([0-9]+)\s*\|", row)
+    if not match:
+        raise ValueError("malformed graph statistics row")
+    actual, padded, padding, count = map(int, match.group(1, 2, 3, 5))
+    if not actual or actual + padding != padded or not count:
+        raise ValueError("invalid graph padding or count")
+    return match.group(4), actual, padded, count
+
+
+def _worker_graph_rows(log):
+    """Each worker record is atomic. Never borrow a row from another log line."""
+    record = re.compile(
+        r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: (?:CUDAGraphMode\.)?[A-Z_]+ "
+        r"\*\*CUDAGraph Stats:\*\* (\|.*)$")
+    sources = {}
+    adjacent = False
+    for line in log.splitlines():
+        if "HCU worker dispatch dp=" in line:
+            match = record.search(line)
+            if not match:
+                raise SuiteError("invalid worker dispatch record")
+            dp, rank, row = match.groups()
+            pid = re.search(r"\bpid=(\d+)\)", line)
+            source = (rank, pid.group(1) if pid else None)
+            if sources.setdefault(dp, source) != source:
+                raise SuiteError("invalid worker dispatch source change")
+            adjacent = True
+            yield row.strip()
+        elif (adjacent and line.lstrip().startswith("|")) or re.search(
+                r"\[vllm_graph_worker\.py:\d+\]\s*\|", line):
+            raise SuiteError("invalid worker dispatch statistics")
+        elif line.strip():
+            adjacent = False
 
 
 def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None):
@@ -770,23 +825,34 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
-    rows = re.findall(
-        r"\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(-?\d+)\s*\|\s*"
-        r"(?:CUDAGraphMode\.)?(FULL|PIECEWISE|NONE)\s*\|\s*(\d+)\s*\|",
-        log.partition("**CUDAGraph Stats:**")[2] if worker_tables
-        else "\n".join(_core_graph_rows(log)),
-    )
+    rows = _worker_graph_rows(log) if worker_tables else _core_graph_rows(log)
     batches = Counter()
-    for actual, padded, padding, mode, count in rows:
-        if int(actual) > 0 and int(padded) == int(actual) + int(padding) and int(padding) >= 0:
-            counts[mode] += int(count)
-            batches[mode, int(actual), int(padded)] += int(count)
+    invalid = False
+    for row in rows:
+        try:
+            parsed = parse_graph_row(row)
+        except ValueError:
+            if worker_tables:
+                raise SuiteError("invalid worker dispatch statistics") from None
+            invalid = True
+            continue
+        if parsed is None:
+            if worker_tables:
+                raise SuiteError("invalid worker dispatch statistics")
+            continue
+        mode, actual, padded, count = parsed
+        if worker_tables and count != 1:
+            raise SuiteError("invalid worker dispatch statistics")
+        counts[mode] += count
+        batches[mode, actual, padded] += count
     expected = {"FULL_AND_PIECEWISE": {"FULL", "PIECEWISE"},
                 "PIECEWISE": {"PIECEWISE"}, "FULL": {"FULL"}}
     if expected_mode not in expected:
         raise SuiteError("unsupported graph mode")
     used = {key for key in ("FULL", "PIECEWISE") if counts[key] > 0}
     issues = []
+    if invalid:
+        issues.append("invalid graph statistics row")
     if not captured:
         issues.append("no capture completion recorded")
     if set(modes) != {expected_mode}:
@@ -1692,6 +1758,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                             return response["choices"][0]
 
                         result["observation"]["gsm8k"] = vllm_observation.gsm8k(gsm8k, complete)
+                        # Persist the full status list even when a request failed.
+                        vllm_observation._validate_gsm8k(result["observation"]["gsm8k"], "candidate")
                 except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
                     result["observation_error"] = str(exc)
             if server.process.poll() is not None:

@@ -511,6 +511,31 @@ allgather_reducescatter。后两项都要检查每个解码引擎。指标中每
 记录缺失、出现其他通信管理器或配置 KV 传输时均不通过。MoE 计算后端单独选择，
 不能从通信后端推断是否用了 AITER 或 DeepGEMM。
 
+### 单轮采集与回放
+
+每轮使用新目录。先在独占的 TP2、MTP3 服务上采样，再用同一日志回放。
+此例要求已开启 `--cudagraph-metrics`，`MODEL` 与启动时的模型路径一致，
+`SERVER_LOG` 指向服务日志，`OUT` 指向本轮尚未创建的目录。
+
+```bash
+python -m tools.vllm_parallel_probe --model "$MODEL" --layout tp --size 2 --width 3 \
+  --server-log "$SERVER_LOG" --out "$OUT"
+python -m tools.vllm_parallel_probe --model "$MODEL" --layout tp --size 2 --width 3 \
+  --server-log "$SERVER_LOG" --out "$OUT" --replay
+```
+
+探针将两次指标快照的 SHA-256 与日志边界、请求记录一同保存在 `answers.json`。
+替换快照或缺少摘要会阻止回放，旧记录须重新采集。单个请求超时仍保存其他结果，
+失败项保留编号和异常类型。图统计按完整行验收，错误行不能被有效行抵消。
+
+EvalScope 按引擎核对服务身份、空闲状态、请求总量和解码输出 token，
+若有时间戳和直方图也核对服务起始时间、各桶及其增量。Mooncake 分别核对两端，
+不将预填充端的输出 token 与解码端相加。仅有聚合数的历史指标不能通过验收。
+单独采集的同名服务可能产生完全相同的计数和分布，无法据此判定来自同一轮。
+双前端矩阵用官方 `--served-model-name` 和 EvalScope 的 `--model` 绑定轮次。
+例如清单前缀 `hy41-w8`、窗口 `w8-rust=hy1323` 的两个参数都用
+`hy41-w8-rust-hy1323`。新一轮重选目录名。普通服务不需要此别名约定。
+
 回到推理容器，从 Adapter 仓库运行。这里以 32 为严格门槛。正式 CI 要在运行前确定
 对应场景的门槛。报告检查遇到截断、缺题、计分不一致或思考证据不足时返回非零。
 

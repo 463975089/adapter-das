@@ -1326,6 +1326,50 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["dispatches"], {"FULL": 14, "PIECEWISE": 2, "NONE": 0})
 
+    def test_bad_statistics_never_hide_behind_valid_graph_coverage(self):
+        start = "Graph capturing finished in 2 secs\n"
+        table = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
+                 "| Unpadded Tokens | Padded Tokens | Num Paddings | Runtime Mode | Count |\n"
+                 "|-----------------|---------------|--------------|--------------|-------|\n")
+        valid = "| 1 | 1 | 0 | FULL | 1 |\n| 5 | 8 | 3 | PIECEWISE | 2 |\n"
+        self.assertEqual(suite.graph_evidence(start + table + valid)["verdict"], "PASS")
+        for extra in ("**CUDAGraph Stats:**\n| invalid |\n",
+                      "(APIServer pid=19) INFO [cuda_graph.py:122] | 1 | 1 | 0 | FULL | 1 |\n",
+                      "3 | 5 | 2 | FULL | 9 |\n"):
+            with self.subTest(extra=extra):
+                self.assertEqual(suite.graph_evidence(start + table + valid + extra)["verdict"], "FAIL")
+        for bad in ("| 0 | 1 | 1 | NONE | 1 |", "| 1 | 1 | 0 | FULL | 0 |",
+                    "| 2 | 1 | -1 | FULL | 1 |", "| 3 | 5 | 1 | NONE | 1 |",
+                    "| 3 | 5 | 2 | BAD | 1 |", "| 1 | 1 | 0 | FULL | -1 |",
+                    "| invalid |", "| 1 | 1 | 0 | FULL | 1 | trailing",
+                    "| 1 | 1 | 0 | FULL | 1 | 2 |", "| 1 | x | 0 | FULL | 1 |",
+                    "| 1 | 1 | 0 | FULL | 3", "|---|broken|", "| Unpadded Tokens | extra |"):
+            for rows in (bad + "\n" + valid, valid + "\x1b[31m" + bad + "\x1b[0m\r\n"):
+                with self.subTest(rows=rows):
+                    log = start + table + rows
+                    report = suite.graph_evidence(log, previous_log=start)
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertIn("invalid graph statistics row", report["coverage_issues"])
+                    self.assertEqual(suite.probe_graph_window(start.encode(), log.encode())["verdict"], "FAIL")
+
+    def test_worker_graph_statistics_require_one_complete_dispatch_per_marker(self):
+        prefix = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+        start = "Graph capturing finished in 2 secs\n"
+        full = prefix + "| 1 | 1 | 0 | FULL | 1 |\n"
+        pw = prefix + "| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        self.assertEqual(suite.graph_evidence(start + full + pw)["verdict"], "PASS")
+        self.assertEqual(suite.graph_evidence(start + "| unrelated table |\n" + full + pw)["verdict"], "PASS")
+        self.assertEqual(suite.graph_evidence(start + full + pw.replace("dp=0", "dp=1"))["verdict"], "PASS")
+        for rows in (full + pw.rstrip() + " extra\n", full + pw + "| invalid |\n",
+                     full + pw.replace("dp=0 rank=0 - Mode: FULL_AND_PIECEWISE", "dp=oops"),
+                     "(Worker_TP0 pid=7) " + full + "(Worker_TP0 pid=8) " + pw,
+                     full + pw.replace("rank=0", "rank=1"),
+                     full + pw + prefix + "|---|---|---|---|---|\n",
+                     full.replace("FULL | 1", "FULL | 2") + pw + prefix + "| bad |\n"):
+            with self.subTest(rows=rows):
+                with self.assertRaisesRegex(suite.SuiteError, "invalid worker dispatch"):
+                    suite.graph_evidence(start + rows)
+
     def test_graph_coverage_explains_the_requested_mode(self):
         config = ("Graph capturing finished in 2 secs\n"
                   "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
@@ -1357,7 +1401,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         header = prefix + "- Mode: FULL_AND_PIECEWISE\r\n" + prefix + "**CUDAGraph Stats:**\r\n"
         full = prefix + "| 6 | 6 | 0 | FULL | 23 |\r\n"
         pw = prefix + "| 28 | 32 | 4 | PIECEWISE | 1 |\r\n"
-        window = start + header + prefix + "\r\n" + prefix + "| Unpadded Tokens |\r\n" + full
+        columns = "| Unpadded Tokens | Padded Tokens | Num Paddings | Runtime Mode | Count |\r\n"
+        window = start + header + prefix + "\r\n" + prefix + columns + full
         self.assertEqual(suite.graph_evidence(window + pw, previous_log=start)["verdict"], "PASS")
         for tail in ("other statistics\n" + pw, pw.replace("pid=42", "pid=43"),
                      header.replace("pid=42", "pid=43") + pw.replace("pid=42", "pid=43"),

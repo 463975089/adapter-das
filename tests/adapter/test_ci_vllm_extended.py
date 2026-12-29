@@ -134,6 +134,47 @@ def test_gsm8k_100_preserves_misses_and_truncations(tmp_path):
         obs.gsm8k(path, complete)
 
 
+def test_gsm8k_timeout_retains_other_answers_but_fails_observation(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from tools import vllm_model_suite as models
+
+    path = tmp_path / "gsm8k.jsonl"
+    path.write_text("".join(json.dumps({"question": str(i), "answer": "#### 1"}) + "\n"
+                            for i in range(100)))
+
+    def complete(base, route, body, timeout):
+        if body["prompt"].startswith("7\n"):
+            raise TimeoutError("private details")
+        return {"choices": [{"finish_reason": "stop", "text": "#### 1"}]}
+
+    (tmp_path / "config.json").write_text("{}")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "server.log").touch()
+    owner = MagicMock()
+    owner.__enter__.return_value.process = SimpleNamespace(pid=17, poll=lambda: None)
+    monkeypatch.setattr(models, "OwnedServer", lambda *a: owner)
+    monkeypatch.setattr(models, "require_free_port", lambda port: None)
+    monkeypatch.setattr(models, "wait_ready", lambda *a: None)
+    replies = iter(("hello", "ocean", "4", "BLUEBIRD42"))
+    monkeypatch.setattr(models, "chat", lambda *a, **kw: {
+        "choices": [{"finish_reason": "stop", "message": {"content": next(replies)}}],
+        "usage": {"prompt_tokens": 3000}})
+    monkeypatch.setattr(models, "http_json", complete)
+    monkeypatch.setattr(obs, "observe", lambda ask: {})
+    models.run_case(dict(id="test", path=".", tp=1), tmp_path, out, devices=[0], port=1234,
+                    observe=True, gsm8k=path, _command_builder=lambda *a: ["mock"])
+    raw = (out / "result.json").read_text()
+    result = json.loads(raw)
+    assert result["verdict"] == "PASS"  # L2 gates are independent of observation errors.
+    assert "private details" not in raw and "GSM8K" in result["observation_error"]
+    gsm = result["observation"]["gsm8k"]
+    assert gsm["misses"] == [7] and gsm["correct"] == 99
+    assert gsm["statuses"][7] == "request_error"
+    with pytest.raises(ValueError, match="GSM8K"):
+        obs._validate_gsm8k(gsm, "candidate")
+
+
 def test_observation_failure_is_visible_even_when_l2_passes(tmp_path, monkeypatch):
     from tools import vllm_model_suite as models
 
