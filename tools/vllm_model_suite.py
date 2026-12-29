@@ -265,13 +265,23 @@ _CI_WORKER_SECONDS = 90
 _CI_SERVER_SECONDS = 150
 
 
+def is_device_fault(line):
+    """Recognize HCU runtime diagnostics, not a prompt mentioning a VMFault."""
+    return bool(re.fullmatch(
+        r"(?:\([^)]*pid=\d+\)\s*)?(?:>+\s*KERNEL VMFault\s*!+\s*<+"
+        r"|Invalid address access: 0x[0-9a-fA-F]+, Error code: \d+\.?)", line.strip()
+    ))
+
+
 def _shutdown_diagnostics(path):
-    # A child can be killed or report retained native objects even if the
-    # launcher exits with zero. Keep the two outcomes independent.
+    # Worker failures can be hidden by a successful launcher exit.
     escalation = None
     leaked = False
+    device_fault = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
+            if not device_fault and ("VMFault" in line or "Invalid address access" in line):
+                device_fault = is_device_fault(line)
             if not escalation:
                 if "[shutdown] Subprocess manager: force killing remaining processes" in line:
                     escalation = "frontend"
@@ -284,7 +294,7 @@ def _shutdown_diagnostics(path):
                 line.strip(),
             ):
                 leaked = True
-    return escalation, leaked
+    return escalation, leaked, device_fault
 
 
 def isolate_service_path(env: dict[str, str]) -> None:
@@ -371,8 +381,11 @@ class OwnedServer:
         finally:
             evidence.update(returncode=process.returncode,
                             elapsed_seconds=round(time.monotonic() - started, 3))
-        evidence["escalation"], evidence["nanobind_leak"] = _shutdown_diagnostics(self.log_path)
-        if process.returncode != 0 or evidence["escalation"] or evidence["nanobind_leak"]:
+        evidence["escalation"], evidence["nanobind_leak"], evidence["device_fault"] = (
+            _shutdown_diagnostics(self.log_path)
+        )
+        if (process.returncode != 0 or evidence["escalation"] or evidence["nanobind_leak"]
+                or evidence["device_fault"]):
             raise SuiteError(f"server shutdown failed: {evidence}")
 
     def __exit__(self, exc_type, *_):

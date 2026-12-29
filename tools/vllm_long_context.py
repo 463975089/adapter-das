@@ -13,7 +13,7 @@ from tools import vllm_mooncake_probe as probe
 from tools.vllm_chat_replay import request
 from tools.vllm_evalscope import _chat_window, _check_frontend
 from tools.vllm_metric_window import snapshot, verify_pair
-from tools.vllm_model_suite import graph_evidence
+from tools.vllm_model_suite import graph_evidence, is_device_fault
 from tools.vllm_prefix_probe import _token_ids, counters
 
 
@@ -186,6 +186,28 @@ def audit(args, result, prompts, start, end):
         raise ValueError("graph dispatch or exact retrieval failed")
 
 
+def finish(args, result, prompts, start, capture):
+    """Keep the request journal even when a failed engine no longer serves metrics."""
+    result["verdict"] = "FAIL"
+    try:
+        end = capture("after")
+        if any(is_device_fault(line) for line in end[1].splitlines()):
+            raise ValueError("HCU device memory fault in server log")
+        audit(args, result, prompts, start, end)
+    except (HTTPException, OSError) as exc:
+        result["error"] = f"final snapshot unavailable ({type(exc).__name__})"
+        try:
+            with args.server_log.open(encoding="utf-8", errors="replace") as stream:
+                if any(is_device_fault(line) for line in stream):
+                    result["error"] = "HCU device memory fault in server log"
+        except OSError:
+            pass
+    except ValueError as exc:
+        result["error"] = str(exc)
+    else:
+        result["verdict"] = "PASS"
+
+
 def run(args):
     from tokenizers import Tokenizer
 
@@ -212,13 +234,7 @@ def run(args):
         lambda: counters(get(args.port, "/metrics"), args.model, 0),
     )
     time.sleep(12)  # Core emits graph dispatch tables on a periodic timer.
-    end = capture("after")
-    try:
-        audit(args, result, prompts, start, end)
-    except ValueError as exc:
-        result["error"] = str(exc)
-    else:
-        result["verdict"] = "PASS"
+    finish(args, result, prompts, start, capture)
     print(json.dumps(result), flush=True)
     return result
 

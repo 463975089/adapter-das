@@ -33,6 +33,23 @@ class LongContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lc.ledger(lambda _: 1, 4096)
 
+    def test_device_fault_keeps_failed_request_records(self):
+        def offline(phase):
+            raise ConnectionRefusedError("private endpoint detail")
+
+        self.args.server_log = self.args.out / "server.log"
+        for message in ("", ">>>>>>>> KERNEL VMFault !!!! <<<<<<"):
+            self.args.server_log.write_text(message)
+            result = dict(requests=[dict(case="cold", error="TimeoutError")])
+            lc.finish(self.args, result, [], None, offline)
+            self.assertEqual(result["verdict"], "FAIL")
+            self.assertEqual(result["requests"][0]["error"], "TimeoutError")
+            self.assertIn("device memory fault" if message else "final snapshot", result["error"])
+            self.assertNotIn("private", result["error"])
+        lc.finish(self.args, result, [], None, lambda _: (b"", message))
+        self.assertEqual(result["verdict"], "FAIL")
+        self.assertIn("device memory fault", result["error"])
+
     def test_invalid_usage(self):
         for key, value in (("prompt_tokens", 3), ("completion_tokens", True), ("total_tokens", 7)):
             reply = self.reply()

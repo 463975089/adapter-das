@@ -306,7 +306,24 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertEqual(server.shutdown["escalation"], role)
                     self.assertTrue(server.shutdown["nanobind_leak"])
             log.write_text("prompt='nanobind: leaked 4 instances!'\nnanobind: leaked 0 instances!")
-            self.assertEqual(suite._shutdown_diagnostics(log), (None, False))
+            self.assertEqual(suite._shutdown_diagnostics(log), (None, False, False))
+
+    def test_zero_parent_cannot_mask_device_memory_faults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for message in (">>>>>>>> KERNEL VMFault !!!! <<<<<<",
+                            "(Worker_TP0 pid=23) Invalid address access: 0xABCD, Error code: 3."):
+                with self.subTest(message=message):
+                    log.write_text(message)
+                    server = suite.OwnedServer(["vllm", "serve", "test"], log, {})
+                    server.process = MagicMock(pid=98765, returncode=0)
+                    server.process.poll.return_value = None
+                    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                        with self.assertRaisesRegex(suite.SuiteError, "device_fault"):
+                            server.__exit__(None, None, None)
+                    self.assertTrue(server.shutdown["device_fault"])
+            log.write_text("prompt='>>>>>>>> KERNEL VMFault !!!! <<<<<<'\nNo VMFault observed")
+            self.assertEqual(suite._shutdown_diagnostics(log), (None, False, False))
 
     def test_shutdown_failure_reaps_owned_group(self):
         for reason in ("premature_exit", "controller_timeout", "remaining_group"):

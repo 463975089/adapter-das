@@ -10,7 +10,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 - **服务验收必须使用指定的安装包**。Rust 默认图只提供图统计模块，不把仓库根目录
   注入服务搜索路径。分别验证普通 CLI、Mooncake 与 Preload 客户端，保留外部 SDK。
   以实际 Worker 和 EngineCore 的导入位置核对版本。区分引擎启动超时、退出时强杀、
-  残留进程和 nanobind 引用告警。仅凭主进程返回 0 或显存恢复不可判为正常退出。
+  残留进程、HCU 设备异常和 nanobind 引用告警。遇到 `KERNEL VMFault` 或
+  `Invalid address access` 必须判失败并保留请求记录。仅凭主进程返回 0 或显存恢复不可判为正常退出。
   检查原始 stderr，禁止过滤告警。诊断回调与无插桩复测分别保留记录。
 
 - **按 TP 组的普通 AllReduce 判断 AITER 资格**。沿用 Core 的通信组和后备链。
