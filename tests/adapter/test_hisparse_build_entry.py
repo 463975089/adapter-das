@@ -90,6 +90,7 @@ try:
     runpy.run_path(str(root / 'setup_hip.py'), run_name='__main__')
 except Exception as exc:
     print(json.dumps({'ok': False, 'error_type': type(exc).__name__,
+                      'filename': getattr(exc, 'filename', None),
                       'error': str(exc), 'setup_calls': len(setup_calls)}))
 else:
     assert len(setup_calls) == 1
@@ -222,7 +223,9 @@ def test_missing_checkout_helper_refuses_installed_fallback(tmp_path, mode):
     result = _run(tmp_path, mode, 'missing_checkout_helper')
     assert not result['ok']
     assert result['error_type'] == 'FileNotFoundError', result
-    assert 'hcu_adapter/kernels/hisparse_cpp.py' in result['error'].replace('\\', '/')
+    # FileNotFoundError renders the path with repr(), escaping Windows separators.
+    expected = tmp_path / 'checkout with spaces/hcu_adapter/kernels/hisparse_cpp.py'
+    assert Path(result['filename']) == expected
     assert result['setup_calls'] == 0
 
 
