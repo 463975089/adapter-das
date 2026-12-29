@@ -133,9 +133,7 @@ jobs:
       - name: Repair vLLM wheel for manylinux_2_28
         if: steps.vllm_changes.outputs.build_vllm == '1'
         run: |
-          if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
-          python3 -m pip install --no-cache-dir auditwheel patchelf
-          python3 third_party/vllm/repair_manylinux.py dist/vllm-*.whl
+          bash third_party/vllm/repair_manylinux.sh dist/vllm-*.whl
 
       - name: Upload nightly
         env:

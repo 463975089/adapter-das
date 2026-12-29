@@ -4,9 +4,10 @@
 
 Run on a glibc 2.28 distro (the Rocky 8 DTK container) after
 ``third_party/vllm/build.py`` (or the generic build script) has produced the
-raw ``linux_x86_64`` wheel and after ``source /opt/dtk/env.sh``::
+raw ``linux_x86_64`` wheel. Normally invoked through ``repair_manylinux.sh``,
+which sources ``/opt/dtk/env.sh`` and installs auditwheel/patchelf::
 
-    python3 third_party/vllm/repair_manylinux.py dist/vllm-*.whl
+    bash third_party/vllm/repair_manylinux.sh dist/vllm-*.whl
 
 The raw wheel is removed after the repaired wheel is written next to it, so
 the dist directory contains exactly the manylinux wheel for upload.

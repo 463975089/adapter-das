@@ -86,7 +86,7 @@ bash packaging/build.sh --with-vllm --vllm-mirror="$PWD/../vllm-mirror"
 
 vLLM 构建先产出带戳的 `linux_x86_64` wheel。manylinux 修复是独立的系统相关步骤：
 在 glibc 2.28 的 Rocky 8 DTK 容器里 `source /opt/dtk/env.sh` 后运行
-`python3 third_party/vllm/repair_manylinux.py dist/vllm-*.whl`，生成
+`bash third_party/vllm/repair_manylinux.sh dist/vllm-*.whl`，生成
 `dist/vllm-0.36.0+dtk2610.torch2130.<stamp>-cp312-cp312-manylinux_2_28_x86_64.whl`
 并移除原始 wheel。排除项复用 torch HCU wheel 的 reviewed manylinux 清单。
 
@@ -99,7 +99,7 @@ vLLM 构建先产出带戳的 `linux_x86_64` wheel。manylinux 修复是独立�
 配置 rsproxy-sparse Cargo 源并调用 `packaging/build.sh --with-vllm` 产出
 raw vLLM + adapter/kernel wheels，不做系统相关的 manylinux 修复。
 Rocky 8 上脚本发现缺少 Perl IPC::Cmd 时会自动 `dnf install -y perl-IPC-Cmd`；
-随后按上面的 `repair_manylinux.py` 步骤单独修复 manylinux。可用 `VLLM_MIRROR`
+随后按上面的 `repair_manylinux.sh` 步骤单独修复 manylinux。可用 `VLLM_MIRROR`
 指定本地 vLLM 源码镜像，用 `DAS_BUILD_STAMP` 固定版本戳。
 
 ## 4. 验证产物并安装
