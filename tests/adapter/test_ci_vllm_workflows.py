@@ -613,14 +613,20 @@ class WorkflowTests(unittest.TestCase):
                         for t in case["graph_probes"]]
                     header = (f"Frontend selection: frontend={case['runtime']['frontend']}\n"
                               + ("Launching Rust frontend\n" if rust else "")
-                              + f"Initializing a V1 LLM engine (v{version}) with config: model={case['model_path']!r}, "
+                              + "[startup.py:96] non-default args: {'tensor_parallel_size': 2, "
+                              "'pipeline_parallel_size': 2, 'enable_expert_parallel': True}\n"
+                              "(Worker_PP0_TP0_EP0 pid=15) INFO Loading model\n"
+                              "(Worker_PP1_TP0_EP0 pid=16) INFO Loading model\n"
+                              "(EngineCore pid=11) INFO 12-28 08:00:00 [core.py:162] "
+                              f"Initializing a V1 LLM engine (v{version}) with config: model={case['model_path']!r}, "
                               "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3), "
                               "dtype=torch.bfloat16, tensor_parallel_size=2, pipeline_parallel_size=2, "
                               f"data_parallel_size=1, decode_context_parallel_size=1, enforce_eager={eager}, "
                               f"served_model_name={name},\n").encode()
                     path.with_name("server.log").write_bytes(header)
                     if mode == "default":
-                        marker = (b"HCU worker dispatch dp=0 rank=2 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+                        marker = (b"(Worker_PP1_TP0_EP0 pid=16) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+                                  b"HCU worker dispatch dp=0 rank=2 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
                                   if rust else b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
                         full = marker + b"| 1 | 1 | 0 | FULL | 1 |\n"
                         pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
@@ -631,6 +637,21 @@ class WorkflowTests(unittest.TestCase):
                         window = case["probe_graph_window"] = suite.probe_graph_window(before, after, output_rank=2)
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
+                # Only old Rust receipts may add the no-op immediately before the parser.
+                flag = "--enable-auto-tool-choice"
+                command = case["command"]
+                prefix = command[:-2] if rust else command[:-3]
+                parser = ["--tool-call-parser", config["parser"]]
+                alternate = prefix + ([flag] if rust else []) + parser
+                path.write_text(json.dumps(dict(case, command=alternate)))
+                self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS" if rust else "FAIL")
+                bad_port = command.copy()
+                bad_port[bad_port.index("--port") + 1] = flag
+                for invalid in (bad_port, prefix + [flag, flag] + parser, prefix + parser + [flag],
+                                command[:-2], command[:-1] + ["other"], command + parser):
+                    path.write_text(json.dumps(dict(case, command=invalid)))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                path.write_text(json.dumps(case))
                 paired = dict(summary, packages={"vllm": version, PLUGIN: "0.36.0+dtk2610"})
                 self.assertEqual(validate_pp_mtp(paired, root, lane)["verdict"], "PASS")
                 missing = {k: v for k, v in summary.items() if k != "packages"}
@@ -650,6 +671,7 @@ class WorkflowTests(unittest.TestCase):
                     file.write_bytes(logs[file])
                 for file, raw in logs.items():
                     file.write_bytes(raw.replace(version.encode(), stale.encode()))
+                self.assertEqual(validate_pp_mtp(paired, root, lane)["verdict"], "FAIL")
                 old_summary = dict(summary, packages={"vllm": stale})
                 self.assertEqual(validate_pp_mtp(old_summary, root, lane)["verdict"], "FAIL")
                 for file, raw in logs.items():
@@ -673,8 +695,11 @@ class WorkflowTests(unittest.TestCase):
                 if rust:
                     # A matching raw log and digest from another DP or PP stage
                     # cannot stand in for the output worker of this TP2/PP2 pair.
-                    for wrong in (b"dp=0 rank=0", b"dp=7 rank=2"):
-                        bad = after.replace(b"dp=0 rank=2", wrong)
+                    for old, wrong in ((b"dp=0 rank=2", b"dp=0 rank=0"),
+                                       (b"dp=0 rank=2", b"dp=7 rank=2"),
+                                       (b"PP1_TP0_EP0 pid=16", b"PP0_TP0_EP0 pid=15"),
+                                       (b"PP1_TP0_EP0 pid=16", b"PP1_TP0_EP0 pid=93")):
+                        bad = header + after[len(header):].replace(old, wrong)
                         wrong_window = dict(window, sha256=hashlib.sha256(bad[len(before):]).hexdigest())
                         path.with_name("server.log").write_bytes(bad)
                         path.write_text(json.dumps(dict(case, probe_graph_window=wrong_window)))

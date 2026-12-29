@@ -960,15 +960,19 @@ G5 要求默认图模式实际分派 FULL 和 PIECEWISE，并核对两次短输�
 Python 读取 API 进程的统计表。Rust 默认图任务自动追加
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`，
 仅统计输出 rank 完成的 batch。服务正常启动或仅完成图捕获均不能通过 G5。
-在 Rust EvalScope 中，输出 rank 按每组 `(PP - 1) × PCP × TP` 计算。
+Rust 模型探针和 EvalScope 共用输出进程校验。输出 rank 按每组 `(PP - 1) × PCP × TP` 计算。
 例如 PP2 × TP2 的输出来自 PP1、TP0，组内 rank 为 2。依据启动记录核对进程名、
 PID、DP 及各并行维度，排除中途重启、伪报 rank 和其他进程拼接的记录。
+必须从调度记录之外的启动日志确认进程身份，避免预热记录和后续探针同时指向错误进程。
 核对解码指标时只接受活跃 DP 的记录。要求全体活跃时还须逐组有对应输出。
 两次启动还要通过 `tools` 检查。用清单中的 Qwen3.6-35B-A3B 通用思考参数，
 分别请求普通和流式自动工具调用。每次都要求思考用量有效、生成一次工具起始标记、
 解析一次正确调用。起始标记 ID 来自当前权重的 `tokenizer.json`。
 只记录计数和检查结果，不输出 token 序列、思考文本或函数参数。
 工具请求安排在图和 MTP 计量窗口之后，避免将工具流量计入已有指标。
+指定 Rust 时只传 `--tool-call-parser`，Core 0.36 的 Rust 前端会忽略
+`--enable-auto-tool-choice`。Python 仍需这两个参数。复核历史 Rust 命令仅兼容
+紧邻解析器前一次该开关，继续校验普通和流式两份实际工具调用回执。
 在任务附件的 `workflow-summary.json` 和对应模型的 `eager/result.json`、
 `default/result.json` 查看结果。这是 L2 冒烟测试，HumanEval 32 题精度需独立验收。
 

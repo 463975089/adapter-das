@@ -16,7 +16,8 @@ from tools import vllm_model_suite as suite
 CAPTURE = "Graph capturing finished in 2 secs\n"
 TABLE = ("- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
          "| 1 | 1 | 0 | FULL | 6 |\n| 5 | 8 | 3 | PIECEWISE | 2 |\n")
-WORKER = "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+WORKER = ("(Worker_TP0_EP0 pid=17) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+          "HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
 RUST_TABLE = (WORKER + "| 5 | 8 | 3 | PIECEWISE | 1 |\n" +
               WORKER + "| 4 | 4 | 0 | FULL | 1 |\n") * 2
 
@@ -43,12 +44,17 @@ class PairedGate(unittest.TestCase):
         self.assertNotIn("--max-num-seqs", cmd)
         frontend = "rust" if case["rust"] else "python"
         leaf = "mla_attn.mla_attn" if case["attention_backend"] == "FLASHMLA" else "attn"
+        ep = case.get("enable_expert_parallel", False)
+        worker = "Worker_TP0_EP0" if ep else "Worker_TP0"
         log = (f"Frontend selection: frontend={frontend}\n"
+               f"[startup.py:96] non-default args: {{'tensor_parallel_size': 2, 'enable_expert_parallel': {ep}}}\n"
+               "(EngineCore pid=12) INFO 12-28 08:00:00 [core.py:162] "
                f"Initializing a V1 LLM engine (v0.36.0+dtk) with config: model={model!r}, tensor_parallel_size=2, "
+               "pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, "
                f"served_model_name={name}, "
                f"enforce_eager={case['eager']}, dtype=torch.bfloat16, kv_cache_dtype={kv}, "
                "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3)\n"
-               f"(Worker_TP0 pid=17) INFO attention | 36 | {case['attention_backend']} [kv_cache={kv}] | "
+               f"({worker} pid=17) INFO attention | 36 | {case['attention_backend']} [kv_cache={kv}] | "
                f"model.layers.[0-35].self_attn.{leaf}\n")
         if case["rust"]:
             log += "Launching Rust frontend\n"
@@ -125,7 +131,7 @@ class PairedGate(unittest.TestCase):
         window = result["probe_graph_window"]
         start = window["start_byte"]
         for rows in (TABLE * 2, TABLE.replace("5 | 8 | 3", "6 | 8 | 2"),
-                     TABLE.split("| 5")[0], RUST_TABLE):
+                     TABLE.split("| 5")[0], RUST_TABLE.replace("_EP0", "")):
             adjusted = raw[:start] + rows.encode()
             result["probe_graph_window"] = suite.probe_graph_window(raw[:start], adjusted)
             (record / "server.log").write_bytes(adjusted + TABLE.encode())

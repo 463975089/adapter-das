@@ -752,12 +752,30 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for case in cases:
             for eager in (True, False):
                 cmd = suite.server_argv(dict(case, verify_graphs=True, eager=eager), "/model", 8000, "test")
+                self.assertEqual(cmd.count("--enable-auto-tool-choice"), 0 if case.get("rust") else 1)
+                self.assertEqual(cmd[-2:], ["--tool-call-parser", "qwen3_coder"])
                 self.assertEqual("--cudagraph-metrics" in cmd, not eager)
                 observe = not eager and case.get("rust", False)
                 self.assertEqual("--worker-extension-cls" in cmd, observe)
                 if observe:
                     self.assertEqual(cmd[cmd.index("--worker-extension-cls") + 1],
                                      "tools.vllm_graph_worker.GraphDispatchWorker")
+
+    def test_pp_mtp_legacy_auto_tool_choice_is_optional_only_for_rust(self):
+        args = ("/model", 8000, "test")
+        case = dict(tp=2, pp=2, rust=False, tool_probe={"parser": "qwen3_coder"})
+        cmd = suite.server_argv(case, *args)
+        self.assertEqual(cmd[-3:], ["--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"])
+        current = cmd[:-3] + cmd[-2:]
+        self.assertFalse(suite.launch_matches(case, current, *args))
+        rust = dict(case, rust=True)
+        self.assertTrue(suite.launch_matches(rust, current, *args))
+        self.assertTrue(suite.launch_matches(rust, cmd, *args))
+        self.assertFalse(suite.launch_matches(rust, current + ["--enable-auto-tool-choice"], *args))
+        plain = dict(tp=2, pp=2, rust=True)
+        cmd = suite.server_argv(plain, *args)
+        self.assertNotIn("--tool-call-parser", cmd)
+        self.assertFalse(suite.launch_matches(plain, cmd + ["--enable-auto-tool-choice"], *args))
 
     def test_pp_mtp_defaults_cannot_replace_model_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1408,11 +1426,23 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for tp in (1, 2, 4):
             self.assertEqual(suite.graph_output_rank(dict(tp=tp, enable_expert_parallel=tp > 1)), 0)
         self.assertEqual(suite.graph_output_rank(dict(tp=2, pp=2, pcp=2)), 4)
-        before = b"Graph capturing finished in 2 secs\n"
-        marker = b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+        before = (b"[startup.py:96] non-default args: {'tensor_parallel_size': 2}\n"
+                  b"(EngineCore pid=10) INFO 12-28 08:00:00 [core.py:162] Initializing a V1 LLM engine "
+                  b"(v0.36.0) with config: model='q', tensor_parallel_size=2, pipeline_parallel_size=1, "
+                  b"data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs\n"
+                  b"(Worker_TP1 pid=8) INFO loading weights\n"
+                  b"(Worker_TP0 pid=7) INFO Graph capturing finished in 2 secs\n")
+        marker = (b"(Worker_TP0 pid=7) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+                  b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
         full = marker + b"| 4 | 4 | 0 | FULL | 1 |\n"
         pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
         self.assertEqual(suite.probe_graph_window(before, before + full + pw)["verdict"], "PASS")
+        # Keep the stated rank and row counts consistent, including warmup.
+        # A dispatch must not provide its own PID registration.
+        for bad in (b"Worker_TP1 pid=8", b"Worker_TP1 pid=7", b"Worker_TP0 pid=9"):
+            rows = (full + pw).replace(b"Worker_TP0 pid=7", bad)
+            with self.subTest(source=bad), self.assertRaisesRegex(suite.SuiteError, "probe worker"):
+                suite.probe_graph_window(before + rows, before + rows * 2)
         for rows in (full + pw.replace(b"dp=0", b"dp=7"), (full + pw).replace(b"rank=0", b"rank=1")):
             with self.subTest(rows=rows):
                 self.assertEqual(suite.graph_evidence((before + rows).decode())["verdict"], "PASS")

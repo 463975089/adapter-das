@@ -79,10 +79,8 @@ def validate_pair(report, root, depth=2):
 
 
 def _tool_evidence(run, config):
-    command = run["command"]
-    if (not isinstance(command, list) or run["tool_probe"] != config or "--enable-auto-tool-choice" not in command
-            or command.count("--tool-call-parser") != 1
-            or command[command.index("--tool-call-parser") + 1:][:1] != [config["parser"]]):
+    # launch_matches checks the full command against the manifest frontend.
+    if run["tool_probe"] != config:
         return False
     for mode in ("normal", "stream"):
         receipt = run["tools"][mode]
@@ -142,11 +140,13 @@ def validate_pp_mtp(report, root, suite):
             if not isinstance(command, list) or "--port" not in command:
                 raise ValueError("missing vLLM command or port")
             port = command[command.index("--port") + 1]
+            if not isinstance(port, str) or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+                raise ValueError("invalid vLLM server port")
             if (len(devices) != 4 or len(set(devices)) != 4 or not all(identity)
                     or not all(type(device) is int and device >= 0 for device in devices)
                     or Path(run["model_path"]).name != settings["path"]
                     or not re.fullmatch(r"ci-" + re.escape(mid) + r"-[0-9a-f]{32}", alias)
-                    or command != models.server_argv(arm, run["model_path"], port, alias)):
+                    or not models.launch_matches(arm, command, run["model_path"], port, alias)):
                 problems.append(f"{mode} launch evidence")
             raw = (root / mid / mode / "server.log").read_bytes()
             log = raw.decode(errors="replace")

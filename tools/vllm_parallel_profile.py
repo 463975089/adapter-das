@@ -126,9 +126,31 @@ def _tp_ep_request(args, model):
     return checkpoint, spec
 
 
-def check_graph_workers(before, delta, workers):
+def graph_output_rank(case):
+    """Match MultiprocExecutor._get_output_rank within each DP group."""
+    return (case.get("pp", 1) - 1) * case.get("pcp", 1) * case["tp"]
+
+
+def worker_dispatches(before, delta):
+    """Reject detached rows, restarts and non-output ranks even without metrics."""
+    if not before.endswith("\n") or not delta.endswith("\n"):
+        raise ValueError("incomplete graph worker log record")
+    before, delta = (re.sub(r"\x1b\[[0-9;]*m", "", log) for log in (before, delta))
+    worker = r"^(\((?:Worker|EngineCore)\w* pid=\d+\)) "
+    record = (worker + r"INFO [\d:., -]+\[vllm_graph_worker\.py:\d+\] "
+              r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: \S+ \*\*CUDAGraph Stats:\*\* "
+              r"\| \d+ \| \d+ \| \d+ \| (?:CUDAGraphMode\.)?(?:FULL|PIECEWISE|NONE) \| 1 \|\r?$")
+    workers = re.findall(record, delta, re.MULTILINE)
+    dispatch = {dp for _, dp, _ in workers}
+    if (not workers or len(workers) != delta.count("**CUDAGraph Stats:**")
+            or len(set(workers)) != len(dispatch) or len({w[0] for w in workers}) != len(dispatch)):
+        raise ValueError("unknown or ambiguous graph worker")
+    _check_graph_workers(before, delta, workers)
+    return dispatch
+
+
+def _check_graph_workers(before, delta, workers):
     """Bind each Rust dispatch to Core's last PP stage in its own DP group."""
-    from tools.vllm_model_suite import graph_output_rank
 
     # Core logs these resolved dimensions once per node. PCP is absent from
     # the engine repr, so read it from the same launch's non-default arguments.
@@ -157,7 +179,9 @@ def check_graph_workers(before, delta, workers):
     # 'Worker' prefix before that point cannot prove a worker's coordinates.
     rank = graph_output_rank(dict(tp=tp, pp=pp, pcp=pcp))
     label_pattern = re.compile(r"^\((Worker_\w+|EngineCore(?:_DP\d+)?) pid=([1-9]\d*)\) ", re.MULTILINE)
-    labels = set(label_pattern.findall(before))
+    # A warmup receipt cannot establish its own source's identity.
+    labels = {match.groups() for line in before.splitlines()
+              if "HCU worker dispatch" not in line and (match := label_pattern.match(line))}
     if not set(label_pattern.findall(delta)) <= labels:
         raise ValueError("new graph worker identity after startup")
     for source, index, claimed in set(workers):

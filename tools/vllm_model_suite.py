@@ -30,6 +30,7 @@ from tools.hcu_ci_preflight import require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
+from tools.vllm_parallel_profile import graph_output_rank, worker_dispatches
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -94,11 +95,6 @@ def free_port():
 # DCP reuses TP ranks. EP redistributes experts over existing ranks.
 def worker_count(case):
     return case["tp"] * case.get("pp", 1) * case.get("pcp", 1)
-
-
-def graph_output_rank(case):
-    """Match MultiprocExecutor._get_output_rank within the suite's single DP engine."""
-    return worker_count(case) - case["tp"] * case.get("pcp", 1)
 
 
 WEIGHT_LOADING = ("default", "lazy", "eager", "prefetch", "multithread")
@@ -206,8 +202,23 @@ def server_argv(case, path, port, model_name):
     if case.get("enable_expert_parallel"):
         command.append("--enable-expert-parallel")
     if "tool_probe" in case:
-        command.extend(["--enable-auto-tool-choice", "--tool-call-parser", case["tool_probe"]["parser"]])
+        # Rust 0.36 ignores the switch. Python requires it for tool_choice=auto.
+        if case.get("rust") is not True:
+            command.append("--enable-auto-tool-choice")
+        command.extend(["--tool-call-parser", case["tool_probe"]["parser"]])
     return command
+
+
+def launch_matches(case, command, path, port, model_name):
+    """Accept the exact current launch or the previous Rust tool-probe suffix."""
+    expected = server_argv(case, path, port, model_name)
+    if command == expected:
+        return True
+    if case.get("rust") is not True or "tool_probe" not in case:
+        return False
+    parser = ["--tool-call-parser", case["tool_probe"]["parser"]]
+    return (expected[-2:] == parser
+            and command == expected[:-2] + ["--enable-auto-tool-choice"] + parser)
 
 
 def serve_entrypoint():
@@ -1130,6 +1141,11 @@ def probe_graph_window(before, after, *, output_rank=0):
     startup = before.decode(errors="replace")
     evidence = graph_evidence(after.decode(errors="replace"), output_rank=output_rank,
                               previous_log=startup)
+    if evidence.get("source") == "worker_dispatch":
+        try:
+            worker_dispatches(startup, after[len(before):].decode(errors="replace"))
+        except ValueError as exc:
+            raise SuiteError(f"unverified probe worker: {exc}") from exc
     configs = [line for line in startup.splitlines() if "Initializing a V1 LLM engine" in line]
     if evidence["verdict"] == "PASS" and any(PREFILL_SIZES in line for line in configs):
         if not _prefill_padding_matches(evidence["batches"], _engine_prefill_sizes(configs)):

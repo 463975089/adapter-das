@@ -1029,8 +1029,11 @@ PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、Specu
 四卡 PP/MTP 复用 `tools.vllm_runtime_versions.check_versions`。逐一比对 eager 和默认图的
 Core 完整版本与 `summary.packages.vllm`，保留本地构建后缀。独立验收允许缺省 Plugin，
 安装后必须与目标版本匹配。Python、Rust 及各权重类型执行同一检查。
-Rust EvalScope 按每个活跃 DP 核实输出进程。用启动时的 PP、PCP、TP 算出组内输出
+Rust 模型探针和 EvalScope 统一调用 `vllm_parallel_profile.worker_dispatches`。
+输出进程身份来自调度记录之外的独立启动日志。用启动时的 PP、PCP、TP 算出组内输出
 rank，核对最后一个 PP 阶段的进程名、PID、DP 和 rank。禁止仅凭日志中出现过 PID 放行。
+显式 Rust 0.36 工具测试省去无作用的 `--enable-auto-tool-choice`，保留模型的
+`--tool-call-parser`。Python 或未指定前端仍传两项，两个前端都需要普通和流式工具回执。
 将图窗口截止位置的服务统计与原始日志逐项复算，核对两条预填充的实际长度与次数。
 输出 token 一致和整个 top-5 概率一致分开报告。缺回执的旧报告保留作诊断。
 若 TP4 的预填充补齐改变结果，用 `tools.vllm_tp_reduction` 隔离 BF16 归约，

@@ -1996,7 +1996,7 @@ def test_rust_worker_binding_without_frontend_hint(tmp_path, check_chat, rank):
 
 
 def test_rust_worker_topology_with_context_parallelism():
-    from tools.vllm_evalscope import _worker_dispatches
+    from tools.vllm_parallel_profile import worker_dispatches
 
     start, _, rows = _frontend_logs("rust", dp=2)
     start = (start.replace("non-default args: {", "non-default args: {'prefill_context_parallel_size': 2, "
@@ -2007,28 +2007,28 @@ def test_rust_worker_topology_with_context_parallelism():
     start = start.replace("Worker_DP1_TP0_EP2 pid=98", worker)
     rows = (rows.replace("Worker_DP0_TP0_EP0 pid=63", worker)
             .replace("dp=0 rank=0", "dp=1 rank=4"))
-    assert _worker_dispatches(start, rows) == {"1"}
+    assert worker_dispatches(start, rows) == {"1"}
     for wrong in ("dp=0 rank=4", "dp=1 rank=2", "dp=01 rank=4"):
         with pytest.raises(ValueError, match="graph worker"):
-            _worker_dispatches(start, rows.replace("dp=1 rank=4", wrong))
+            worker_dispatches(start, rows.replace("dp=1 rank=4", wrong))
 
 
 def test_single_rank_rust_engine_process():
-    from tools.vllm_evalscope import _worker_dispatches
+    from tools.vllm_parallel_profile import worker_dispatches
 
     start, _, rows = _frontend_logs("rust")
     start = (start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 1")
              .replace("tensor_parallel_size=2", "tensor_parallel_size=1")
              .replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60"))
     rows = rows.replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60")
-    assert _worker_dispatches(start, rows) == {"0"}
+    assert worker_dispatches(start, rows) == {"0"}
 
 
 @pytest.mark.parametrize("fault", [
     "missing", "conflict", "duplicate", "new_pid", "swapped_role", "relaunch", "duplicate_axis",
 ])
 def test_rust_worker_rejects_conflicting_topology(fault):
-    from tools.vllm_evalscope import _worker_dispatches
+    from tools.vllm_parallel_profile import worker_dispatches
 
     start, _, rows = _frontend_logs("rust")
     if fault == "missing":
@@ -2046,7 +2046,7 @@ def test_rust_worker_rejects_conflicting_topology(fault):
     elif fault == "duplicate_axis":
         start = start.replace("non-default args: {", "non-default args: {'tensor_parallel_size': 2, ")
     with pytest.raises(ValueError, match="graph worker|startup arguments"):
-        _worker_dispatches(start, rows)
+        worker_dispatches(start, rows)
 
 
 def test_frontend_binding_checks_all_output_workers():
