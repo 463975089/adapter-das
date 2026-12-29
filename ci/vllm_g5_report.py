@@ -9,7 +9,6 @@ import importlib.util
 import json
 import re
 import subprocess
-from collections import Counter
 from pathlib import Path
 
 from ci.vllm_kv_report import MANIFEST
@@ -105,18 +104,7 @@ def _arm(folder, case, arch, devices, kv, version):
             or run["sampling"] != suite.sampling_expectations() or inputs is None):
         raise ValueError("incomplete sampling or probe receipts")
     if not eager:
-        window = suite.recheck_probe_window(raw, run.get("probe_graph_window"))
-        if (window.get("source") == "worker_dispatch") != case["rust"]:
-            raise ValueError("unexpected probe dispatch source")
-        # These lanes send independent short requests, each shorter than a KV
-        # block. Compare actual *unpadded* token counts, never a fixed bucket.
-        prompts = Counter(size for _, size in inputs)
-        prefills = Counter()
-        for row in window["batches"]:
-            if row["mode"] == "PIECEWISE":
-                prefills[row["tokens"]] += row["count"]
-        if window["verdict"] != "PASS" or prefills != prompts:
-            raise ValueError("probe window lacks matching prefill and decode evidence")
+        suite.recheck_probe_dispatches(raw, run, inputs)
         # The log may contain additional post-probe dispatches. Require both the
         # frozen G5 window and the captured service to have used both graph modes.
         recorded = run["graphs"]["dispatches"]

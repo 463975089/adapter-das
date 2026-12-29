@@ -570,11 +570,86 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
         assert not sleeps
 
 
-def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch):
+@pytest.fixture
+def mooncake_lane(tmp_path, monkeypatch):
+    from tools import vllm_model_suite as suite
     from tools import vllm_mooncake_ci as lane
 
-    monkeypatch.setattr(sys, "argv", ["lane", "--devices", "0,1", "--model", "fixture",
+    for key in ("HCU_GPU_IDS", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.setenv(key, "5,2")
+    for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["lane", "--devices", "5,2", "--model", str(tmp_path),
         "--upstream", str(tmp_path), "--out", str(tmp_path)])
+    monkeypatch.setattr(suite, "_device_arches", lambda env: ["gfx936", "gfx938"])
+    monkeypatch.setattr(suite, "_tensor_dtypes", lambda path: [("q.weight", "BF16")])
+    return lane
+
+
+@pytest.mark.parametrize("arches,dtype,declared,allowed", [
+    (["gfx936", "gfx938"], "BF16", True, False),
+    (["gfx938", "gfx936"], "F8_E4M3", False, False),
+    (["gfx938"], "F8_E4M3", False, False),
+    (["gfx938", "gfx938"], "F8_E4M3", False, True),
+    (["gfx936", "gfx938"], "I8", False, True),
+    (["gfx936", "gfx936"], "I32", False, True),
+])
+def test_mooncake_ci_checks_both_devices_once(
+        tmp_path, monkeypatch, mooncake_lane, arches, dtype, declared, allowed):
+    from tools import vllm_model_suite as suite
+
+    if declared:
+        (tmp_path / "config.json").write_text(json.dumps({
+            "text_config": {"quantization_config": {"quant_method": "fp8"}}}))
+    probes, reads, phases = [], [], []
+
+    def probe_arches(env):
+        probes.append((env["HIP_VISIBLE_DEVICES"], env["CUDA_VISIBLE_DEVICES"]))
+        return arches
+
+    def tensors(path):
+        reads.append(path)
+        return [("q.weight", dtype)]
+
+    def run(args, mode):
+        phases.append((mode, args.devices))
+        return dict(verdict="PASS")
+
+    monkeypatch.setattr(suite, "_device_arches", probe_arches)
+    monkeypatch.setattr(suite, "_tensor_dtypes", tensors)
+    monkeypatch.setattr(mooncake_lane, "phase", run)
+    assert mooncake_lane.main() == int(not allowed)
+    report = json.loads((tmp_path / "summary.json").read_text())
+    assert probes == [("5,2", "5,2")]
+    assert report["devices"] == [5, 2] and report["architectures"] == arches
+    assert len(reads) <= 1
+    if allowed:
+        assert phases == [("pd", ["5", "2"]), ("store", ["5", "2"])]
+        assert reads == [tmp_path]
+        assert report["fp8_weights"] is dtype.startswith("F8")
+    else:
+        assert not phases and report["items"] == {"pd": "FAIL", "store": "FAIL"}
+        for mode in report["items"]:
+            receipt = json.loads((tmp_path / f"{mode}.json").read_text())
+            assert receipt["verdict"] == "FAIL" and receipt["reason"] == report["placement_error"]
+        if len(arches) == 2:
+            assert "FP8 weights require gfx938" in report["placement_error"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("HIP_VISIBLE_DEVICES", "2,5"), ("CUDA_VISIBLE_DEVICES", "5,1"),
+    ("HCU_GPU_IDS", "0,2"), ("ROCR_VISIBLE_DEVICES", "0,1"), ("GPU_DEVICE_ORDINAL", "0"),
+])
+def test_mooncake_ci_rejects_ambiguous_devices(tmp_path, monkeypatch, mooncake_lane, key, value):
+    monkeypatch.setenv(key, value)
+    monkeypatch.setattr(mooncake_lane, "phase", lambda *_: pytest.fail("unexpected launch"))
+    assert mooncake_lane.main() == 1
+    assert key in json.loads((tmp_path / "summary.json").read_text())["placement_error"]
+
+
+def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch, mooncake_lane):
+    lane = mooncake_lane
 
     def run(args, mode):
         if mode == "pd":

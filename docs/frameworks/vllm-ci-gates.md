@@ -6,6 +6,10 @@
 `/public/opendas/DL_DATA/llm-models`。例如目录为 `/model/qwen3/Qwen3-32B`
 时填写 `/model`。L1.5、L2、并行、PP+MTP、数值和观测任务共用此设置。
 Mooncake 仍通过独立参数指定具体模型。无需给 `vllm serve` 添加这个变量。
+两卡 Mooncake CI 使用本地权重目录。启动前读取配置及分片头，
+按预填充、解码的顺序检查设备，Store 复用同一顺序作为写入、回读端。
+FP8 权重要求两端都为 gfx938。预检失败时两项均失败，原因见 `summary.json`
+的 `placement_error`。W4A8、INT8 和 BF16 权重不受这条 FP8 权重限制。
 
 ### Mooncake 分层传输的 MTP 启动检查
 
@@ -939,9 +943,13 @@ BF16 计算类型、量化配置与专家分片头。FP8 权重限制独立于 K
 默认沿用 L2 的 `/public/opendas/DL_DATA/llm-models`。如有不同，将 Actions 仓库变量
 `HCU_VLLM_MODEL_ROOT` 设为对应子目录的父目录，如 `/models` 或 `/llm-models-qua`。
 工作流在四卡池预留 0–3，复用 `tests/manifests/vllm_pp_mtp_v036.json`，
-用 `--compare-graphs` 顺序执行 eager 和默认图模式。两次启动均要求 G1–G4、两个 PP
+用 `--compare-graphs --probe-logprobs` 顺序执行 eager 和默认图模式。两次启动均要求 G1–G4、两个 PP
 阶段和预热后 G2–G4 窗口内的 MTP3 草稿、接受总数与逐位置增量通过。
 G5 要求默认图模式实际分派 FULL 和 PIECEWISE，并核对两次短输入响应。
+汇总时按清单重建两条启动命令，对照各自的引擎配置、服务名和原始探针回执。
+图窗口内预填充的长度和次数必须与两条原始输入对应，图窗口尾部的累计记录须能从日志复算。
+回放得到的生成 token 用于判定一致性。top-5 概率差值另行记录。
+未保存这些回执的历史报告不能直接作为新版验收结果。
 Python 读取 API 进程的统计表。Rust 默认图任务自动追加
 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`，
 仅统计输出 rank 完成的 batch。服务正常启动或仅完成图捕获均不能通过 G5。

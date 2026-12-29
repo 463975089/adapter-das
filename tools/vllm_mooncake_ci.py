@@ -13,6 +13,8 @@ import time
 import traceback
 import urllib.request
 
+from tools import vllm_model_suite as suite
+from tools.hcu_ci_preflight import _ids
 from tools.vllm_mooncake_store_probe import run as store_probe
 
 HOST = "127.0.0.1"
@@ -61,6 +63,29 @@ def ready(proc, port, *, http=True, timeout=900):
     raise TimeoutError(f"service on port {port} never became ready")
 
 
+def _visibility(mask):
+    return dict(HIP_VISIBLE_DEVICES=mask, CUDA_VISIBLE_DEVICES=mask)
+
+
+def _check_placement(args, report):
+    # Probe in launch order: producer/consumer for PD, writer/reader for Store.
+    env = _visibility(",".join(args.devices))
+    if "HCU_GPU_IDS" in os.environ and not set(args.devices).issubset(_ids(os.environ["HCU_GPU_IDS"])):
+        raise ValueError("--devices outside HCU_GPU_IDS reservation")
+    for key, mask in env.items():
+        if os.environ.get(key, mask) != mask:
+            raise ValueError(f"{key} must match --devices in order")
+    for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        if key in os.environ:
+            raise ValueError(f"cannot safely remap {key}")
+    arches = suite._device_arches(env)
+    report["architectures"] = arches
+    if len(arches) != len(args.devices) or not all(arches):
+        raise ValueError(f"expected two visible HCUs, found {arches}")
+    report["fp8_weights"] = suite.check_placement(
+        Path(args.model), env, len(args.devices), arches=arches)
+
+
 def phase(args, mode):
     directory = args.out / mode
     directory.mkdir()
@@ -90,7 +115,7 @@ def phase(args, mode):
 
         processes = []
         for idx, (port, card) in enumerate(zip((first, second), args.devices)):
-            extra = dict(HIP_VISIBLE_DEVICES=card, CUDA_VISIBLE_DEVICES=card)
+            extra = _visibility(card)
             if mode == "store":
                 kv = dict(kv_connector="MooncakeStoreConnector", kv_role="kv_both")
             else:
@@ -129,15 +154,26 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--device", default="", help="Mooncake RDMA device (auto if omitted)")
     args = parser.parse_args()
-    args.devices = args.devices.split(",")
-    if (len(args.devices) != 2 or not all(i.isdecimal() for i in args.devices)
-            or len(set(map(int, args.devices))) != 2):
+    try:
+        args.devices = _ids(args.devices)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len(args.devices) != 2:
         parser.error("two distinct reserved HCU IDs required")
     args.out.mkdir(exist_ok=True)
     items = {}
+    report = dict(model=args.model, devices=list(map(int, args.devices)), items=items)
+    try:
+        _check_placement(args, report)
+    except Exception as exc:
+        traceback.print_exc()
+        report["placement_error"] = str(exc)
     for mode in ("pd", "store"):
         try:
-            receipt = phase(args, mode)
+            if "placement_error" in report:
+                receipt = dict(verdict="FAIL", reason=report["placement_error"])
+            else:
+                receipt = phase(args, mode)
         except Exception as exc:
             traceback.print_exc()
             receipt = dict(verdict="FAIL", reason=str(exc))
@@ -145,8 +181,8 @@ def main():
         (args.out / f"{mode}.json").write_text(json.dumps(receipt, indent=2))
         print(mode, items[mode], flush=True)
     passed = all(value == "PASS" for value in items.values())
-    (args.out / "summary.json").write_text(json.dumps(
-        dict(verdict="PASS" if passed else "FAIL", items=items, model=args.model)))
+    report["verdict"] = "PASS" if passed else "FAIL"
+    (args.out / "summary.json").write_text(json.dumps(report))
     return int(not passed)
 
 

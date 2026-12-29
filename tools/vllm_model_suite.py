@@ -1152,6 +1152,24 @@ def recheck_probe_window(log, window, *, output_rank=0):
     return window
 
 
+def recheck_probe_dispatches(raw, run, inputs, *, output_rank=0):
+    """Bind the original short requests to actual, unpadded dispatch lengths."""
+    window = recheck_probe_window(raw, run.get("probe_graph_window"), output_rank=output_rank)
+    if (window.get("source") == "worker_dispatch") != run["rust_requested"]:
+        raise SuiteError("unexpected probe dispatch source")
+    # Each prompt is shorter than a KV block and sent independently.
+    prefills = Counter()
+    for row in window["batches"]:
+        if row["mode"] == "PIECEWISE":
+            prefills[row["tokens"]] += row["count"]
+    if window["verdict"] != "PASS" or prefills != Counter(size for _, size in inputs):
+        raise SuiteError("probe window lacks matching prefill and decode evidence")
+    # Ignore later replays, which are not part of the service snapshot either.
+    log = raw[:window["end_byte"]].decode(errors="replace")
+    if _service_graph_metrics(log, run["command"], output_rank=output_rank) != run.get("graphs"):
+        raise SuiteError("service graph evidence differs from the probe snapshot")
+
+
 def _service_graph_metrics(log, command, *, output_rank=0):
     evidence = graph_evidence(log, output_rank=output_rank)
     restriction = _pcp_restriction(log, command)

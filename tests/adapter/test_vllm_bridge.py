@@ -519,6 +519,8 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
     # Core caches this class by selector fields. No run config is installed
     # here. Scheduling, graph mode and the master switch belong to the builder.
     with monkeypatch.context() as local:
+        mla = SimpleNamespace(_get_kv_b_proj_input_dtype=lambda proj, fp8: proj.weight.dtype)
+        local.setitem(sys.modules, "vllm.model_executor.layers.attention", SimpleNamespace(mla_attention=mla))
         native_mla = "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
         local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: native_mla))
         local.setattr(bridge, "_installed_vllm_version", lambda: "0.36.0")

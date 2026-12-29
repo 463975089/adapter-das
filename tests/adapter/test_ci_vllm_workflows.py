@@ -546,7 +546,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(mid, ids)
                 self.assertEqual(run.splitlines(), [
                     "-m", "tools.vllm_model_suite", "--manifest", manifest, "--devices", "2,3,6,7",
-                    "--out", env["OUTPUT_DIR"], "--compare-graphs", *(["--model-root", root] if root else []), mid,
+                    "--out", env["OUTPUT_DIR"], "--compare-graphs", "--probe-logprobs",
+                    *(["--model-root", root] if root else []), mid,
                 ])
 
     def test_pp_mtp_rejects_incomplete_and_mislabeled_evidence(self):
@@ -561,17 +562,18 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(weights=precision), tempfile.TemporaryDirectory() as tmp:
                 root, lane = Path(tmp), "vllm-pp-mtp-" + precision
                 mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
-                gates = dict.fromkeys((*GATES, "MTP", "G5-graph", "tools"), "PASS")
+                gates = dict.fromkeys((*GATES, "MTP", "G5-graph", "tools", "probe-logprobs"), "PASS")
                 settings = json.loads((ROOT / "tests/manifests/vllm_pp_mtp_v036.json").read_text())
                 config = settings["defaults"]["tool_probe"]
+                profile = {**settings["defaults"], **next(m for m in settings["models"] if m["id"] == mid)}
                 receipt = dict(tool_choice="auto", tool_ok=True, structured_ok=True, reasoning_usage_ok=True,
                                tool_call_count=1, matching_call_count=1, generated_tool_starts=1,
                                finish_reason="tool_calls", presence_penalty=1.5, has_reasoning=True)
-                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}}
+                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}, "probe_logprobs": True}
                 case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=fmt == "fp8",
                             weight_format=fmt, rust_requested=rust,
                             tool_probe=config, tools=dict(normal=receipt, stream=dict(receipt, stream=True)),
-                            model_path="/models/q36", model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
+                            model_path="/models/" + profile["path"], model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
                             graph_probes=[" 3", " 9"],
                             responses={gate: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]}
                                        for gate in GATES[1:]},
@@ -583,23 +585,53 @@ class WorkflowTests(unittest.TestCase):
                     path = root / mid / mode / "result.json"
                     path.parent.mkdir(parents=True)
                     self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
-                    case["command"] = ["--enforce-eager" if mode == "eager" else "--cudagraph-metrics",
-                                       "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"]
-                    if mode == "default" and rust:
-                        case["command"] += ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
+                    eager = mode == "eager"
+                    name = case["served_model_name"] = "ci-" + mid + "-" + ("a" if eager else "b") * 32
+                    arm = dict(profile, eager=eager, verify_graphs=True)
+                    case["command"] = suite.server_argv(arm, case["model_path"], 16276, name)
+                    rows = [dict(prompt=p, model=name, finish_reason="stop",
+                                 usage=dict(prompt_tokens=5, completion_tokens=1, total_tokens=6))
+                            for p in suite.GRAPH_PROMPTS]
+                    case["probe_receipts"] = dict(original=rows, replay=rows)
+                    case["probe_logprobs"] = [
+                        [dict(token=t, logprob=-1, top_logprobs={t: -1, "b": -2, "c": -3, "d": -4, "e": -5})]
+                        for t in case["graph_probes"]]
+                    header = (f"Frontend selection: frontend={case['runtime']['frontend']}\n"
+                              + ("Launching Rust frontend\n" if rust else "")
+                              + f"Initializing a V1 LLM engine (v0.36.0) with config: model={case['model_path']!r}, "
+                              "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3), "
+                              "dtype=torch.bfloat16, tensor_parallel_size=2, pipeline_parallel_size=2, "
+                              f"data_parallel_size=1, decode_context_parallel_size=1, enforce_eager={eager}, "
+                              f"served_model_name={name},\n").encode()
+                    path.with_name("server.log").write_bytes(header)
                     if mode == "default":
                         marker = (b"HCU worker dispatch dp=0 rank=2 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
                                   if rust else b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
                         full = marker + b"| 1 | 1 | 0 | FULL | 1 |\n"
                         pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
-                        before = b"Graph capturing finished in 2 secs\n" + pw
-                        after = before + full + pw
+                        before = header + b"Graph capturing finished in 2 secs\n" + pw
+                        after = before + full + pw + pw
                         path.with_name("server.log").write_bytes(after + full)
                         case["graphs"] = suite.graph_evidence(after.decode())
                         window = case["probe_graph_window"] = suite.probe_graph_window(before, after, output_rank=2)
-                    case["served_model_name"] = "ci-" + mode
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
+                for change in (dict(probe_logprobs=False), dict(performance_mode="interactivity"),
+                               dict(kernel_config={}), dict(compilation_config={}), dict(hf_overrides={})):
+                    self.assertEqual(validate_pp_mtp(dict(summary, **change), root, lane)["verdict"], "FAIL")
+                for old, new in ((name.encode(), name.replace("-bbbb", "-aaaa").encode()),
+                                 (b"pipeline_parallel_size=2", b"pipeline_parallel_size=1")):
+                    path.with_name("server.log").write_bytes((after + full).replace(old, new))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                # A valid graph table and digest with only one of the two original prefills.
+                partial = before + full + pw
+                short = dict(case, graphs=suite.graph_evidence(partial.decode()),
+                             probe_graph_window=suite.probe_graph_window(before, partial, output_rank=2))
+                path.with_name("server.log").write_bytes(partial)
+                path.write_text(json.dumps(short))
+                self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                path.with_name("server.log").write_bytes(after + full)
+                path.write_text(json.dumps(case))
                 if rust:
                     # A matching raw log and digest from another DP or PP stage
                     # cannot stand in for the output worker of this TP2/PP2 pair.
@@ -613,11 +645,11 @@ class WorkflowTests(unittest.TestCase):
                     path.write_text(json.dumps(case))
                 path.write_text(json.dumps({key: value for key, value in case.items() if key != "probe_graph_window"}))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
-                diagnostic = dict(summary, compilation_config={"backend": "eager"})
-                self.assertEqual(validate_pp_mtp(diagnostic, root, lane)["verdict"], "FAIL")
-                head = dict(summary, hf_overrides={"head_dtype": "float32"})
-                self.assertEqual(validate_pp_mtp(head, root, lane)["verdict"], "FAIL")
                 for faults in ({"graphs": dict(case["graphs"], source="api" if rust else "worker_dispatch")},
+                               {"probe_receipts": None}, {"probe_logprobs": []},
+                               {"command": case["command"] + ["--performance-mode", "interactivity"]},
+                               {"command": case["command"] + ["--pipeline-parallel-size", "1"]},
+                               {"gates": dict(gates, **{"probe-logprobs": "FAIL"})},
                                {"probe_graph_window": dict(window, end_byte=window["end_byte"] + 1)},
                                {"probe_graph_window": dict(window, sha256="0" * 64)},
                                {"probe_graph_window": suite.probe_graph_window(before, before + full, output_rank=2)},

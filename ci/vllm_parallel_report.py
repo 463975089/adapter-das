@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+import re
 
 MANIFEST = Path(__file__).resolve().parents[1] / "tests/manifests/vllm_parallel_models.json"
 GATES = ("G1-launch", "G2-generation", "G3-precision", "G4-long")
@@ -106,7 +107,7 @@ def validate_pp_mtp(report, root, suite):
     precision = variant.removesuffix("-rust")
     rust = variant.endswith("-rust")
     mid = f"q36-{variant}-pp2-tp2-ep-mtp3"
-    checks = (*GATES, "MTP", "G5-graph", "tools")
+    checks = (*GATES, "MTP", "G5-graph", "tools", "probe-logprobs")
     problems = []
     try:
         manifest = json.loads(MANIFEST.with_name("vllm_pp_mtp_v036.json").read_text(encoding="utf-8"))
@@ -115,7 +116,8 @@ def validate_pp_mtp(report, root, suite):
         config = settings["tool_probe"]
         if settings["expected_weight_format"] != precision or settings.get("rust", False) is not rust:
             problems.append("manifest variant")
-        if ("compilation_config" in report or "hf_overrides" in report
+        if ({"compilation_config", "hf_overrides", "performance_mode", "kernel_config"} & report.keys()
+                or report.get("probe_logprobs") is not True
                 or report["verdict"] != "PASS" or report["items"] != {mid: "PASS"}
                 or report["models"] != {mid: dict.fromkeys(checks, "PASS")}):
             problems.append("paired gates")
@@ -126,24 +128,35 @@ def validate_pp_mtp(report, root, suite):
             runs.append(run)
             command = run["command"]
             devices = tuple(run["devices"])
-            identity = (run["model_path"], run["model_config_sha256"], devices)
+            loading = run.get("startup", {}).get("requested", "default")
+            identity = (run["model_path"], run["model_config_sha256"], devices, loading)
             identities.add(identity)
-            services.add(run["served_model_name"])
-            if (not isinstance(command, list) or len(devices) != 4 or len(set(devices)) != 4
-                    or not all(identity) or not run["served_model_name"]
-                    or any(str(arg).split("=")[0] in ("--compilation-config", "-cc", "--hf-overrides")
-                           for arg in command)
-                    or ("--enforce-eager" in command) != (mode == "eager")
-                    or (mode == "default" and "--cudagraph-metrics" not in command)):
+            alias = run["served_model_name"]
+            services.add(alias)
+            eager = mode == "eager"
+            arm = dict(settings, eager=eager, verify_graphs=True, weight_loading=loading)
+            if not isinstance(command, list) or "--port" not in command:
+                raise ValueError("missing vLLM command or port")
+            port = command[command.index("--port") + 1]
+            if (len(devices) != 4 or len(set(devices)) != 4 or not all(identity)
+                    or not all(type(device) is int and device >= 0 for device in devices)
+                    or Path(run["model_path"]).name != settings["path"]
+                    or not re.fullmatch(r"ci-" + re.escape(mid) + r"-[0-9a-f]{32}", alias)
+                    or command != models.server_argv(arm, run["model_path"], port, alias)):
                 problems.append(f"{mode} launch evidence")
-            observer = ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
-            if isinstance(command, list):
-                if rust and mode == "default":
-                    if (command.count(observer[0]) != 1
-                            or command[command.index(observer[0]):][:2] != observer):
-                        problems.append("missing Rust graph observer")
-                elif observer[0] in command:
-                    problems.append(f"{mode} unexpected graph observer")
+            raw = (root / mid / mode / "server.log").read_bytes()
+            log = raw.decode(errors="replace")
+            engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+            required = (f"with config: model={run['model_path']!r},", f"served_model_name={alias},",
+                        "tensor_parallel_size=2,", "pipeline_parallel_size=2,", "data_parallel_size=1,",
+                        "decode_context_parallel_size=1,", f"enforce_eager={eager},",
+                        "SpeculativeConfig(method='mtp'", "num_spec_tokens=3)")
+            if (len(engines) != 1 or not all(field in engines[0] for field in required)
+                    or models.runtime_evidence(arm, log, {}) != run["runtime"]):
+                problems.append(f"{mode} engine evidence")
+            inputs = models._probe_inputs(run)
+            if inputs is None or run["gates"].get("probe-logprobs") != "PASS":
+                raise ValueError(f"{mode} missing or inconsistent probe receipts")
             if (run["id"] != mid or run["verdict"] != "PASS" or run["workers"] != 4
                     or run["tp"] != 2 or run["enable_expert_parallel"] is not True
                     or run["fp8_weights"] is not (precision == "fp8")
@@ -159,9 +172,7 @@ def validate_pp_mtp(report, root, suite):
             if spec["pp_ranks"] != [0, 1]:
                 problems.append(f"{mode} MTP3")
             if mode == "default":
-                raw = (root / mid / mode / "server.log").read_bytes()
-                models.recheck_probe_window(raw, run.get("probe_graph_window"),
-                                            output_rank=models.graph_output_rank(settings))
+                models.recheck_probe_dispatches(raw, run, inputs, output_rank=models.graph_output_rank(settings))
                 dispatches = run["graphs"]["dispatches"]
                 if (run["gates"]["G5-graph"] != "PASS"
                         or run["graphs"].get("source") != ("worker_dispatch" if rust else None)
@@ -172,7 +183,7 @@ def validate_pp_mtp(report, root, suite):
             problems.append("eager/default probe mismatch or incomplete graph window")
         if len(identities) != 1 or len(services) != 2:
             problems.append("expected two launches with the same checkpoint and devices")
-    except (KeyError, TypeError, ValueError, OSError) as exc:
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError) as exc:
         problems.append(f"incomplete evidence: {exc}")
     if problems:
         return {"verdict": "FAIL", "items": {mid: "FAIL"}, "failed_checks": {mid: problems},

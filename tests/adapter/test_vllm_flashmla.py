@@ -623,6 +623,70 @@ def test_master_off_keeps_w8a8_prefix_input_without_dtk(monkeypatch, arch, dtype
     assert select_dtype.__wrapped__ is stock
 
 
+@pytest.mark.parametrize('enabled', ['0', '1'])
+@pytest.mark.parametrize('explicit,dcp', [(True, True), (True, False), (False, True)])
+def test_native_triton_mla_w8a8_prefix_dtype(monkeypatch, enabled, explicit, dcp):
+    """DCP and ordinary prefix chunks must reach CT before any INT8 cast."""
+    import sys
+
+    path = 'vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend'
+
+    class Rocm:
+        selected = 'third.party.Backend'
+
+        @classmethod
+        def get_attn_backend_cls(cls, *args):
+            return cls.selected
+
+    class W8A8:
+        pass
+
+    def stock(proj, use_fp8_prefill):
+        return proj.weight.dtype
+
+    triton = SimpleNamespace(is_overridden=lambda: Rocm.selected != path)
+    backends = SimpleNamespace(TRITON_MLA=triton, FLASHMLA=object(), FLASH_ATTN=object(),
+                               FLASHMLA_SPARSE=object())
+    mla = SimpleNamespace(_get_kv_b_proj_input_dtype=stock)
+    ct = 'vllm.model_executor.layers.quantization.compressed_tensors.schemes'
+    for name, module in {
+        'vllm.platforms.rocm': SimpleNamespace(RocmPlatform=Rocm),
+        'vllm.v1.attention.backends.registry': SimpleNamespace(AttentionBackendEnum=backends),
+        'vllm.model_executor.layers.attention': SimpleNamespace(mla_attention=mla),
+        ct + '.compressed_tensors_w8a8_int8': SimpleNamespace(CompressedTensorsW8A8Int8=W8A8),
+        'torch': SimpleNamespace(int8='int8'),
+        'hcu_adapter.kernels.vllm_dense_flashmla_dtk': None,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', enabled)
+    monkeypatch.setitem(host.__dict__, 'HcuPlatform', None)
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: '0.36.0')
+    platform = host._hcu_platform_class()
+    cfg = SimpleNamespace(use_mla=True, use_sparse=False, use_dcp=dcp, kv_cache_dtype='auto')
+    requested = triton if explicit else None
+    assert platform.get_attn_backend_cls(requested, cfg) == 'third.party.Backend'
+    assert mla._get_kv_b_proj_input_dtype is stock
+    Rocm.selected = path
+    sparse = SimpleNamespace(use_mla=True, use_sparse=True, use_dcp=dcp)
+    assert platform.get_attn_backend_cls(triton, sparse) == path
+    assert mla._get_kv_b_proj_input_dtype is stock
+    with monkeypatch.context() as old:
+        old.setattr(host, '_installed_vllm_version', lambda: '0.33.0')
+        assert platform.get_attn_backend_cls(triton, cfg) == path
+        assert mla._get_kv_b_proj_input_dtype is stock
+    expected = 'hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend' if dcp else path
+    assert platform.get_attn_backend_cls(requested, cfg) == expected
+    select = mla._get_kv_b_proj_input_dtype
+    proj = SimpleNamespace(scheme=W8A8(), params_dtype='bf16', weight=SimpleNamespace(dtype='int8'))
+    assert select(proj, False) == 'bf16'
+    proj.scheme = object()
+    assert select(proj, False) == 'int8'
+    assert platform.get_attn_backend_cls(requested, cfg) == expected
+    assert mla._get_kv_b_proj_input_dtype is select
+    assert select.__wrapped__ is stock
+
+
 def test_dense_e4m3_flashmla_native_query_and_cache_contract(
     monkeypatch, make_dense_flashmla_impl,
 ):

@@ -898,6 +898,9 @@ v0.36 的直接 Triton 入口只读块平铺布局，SHUFFLE 多 token 解码走
 
 PD 分离和 KV 卸载的首选 CI 为 `vllm-mooncake`。用配套 wheel 及固定版本的
 上游代理，在两卡上分别跑 MooncakeConnector 和 MooncakeStoreConnector。
+PD 和 Store 在启动 master、代理和引擎之前共用同一次权重与卡型检查。
+保留两张卡的顺序、实际架构和权重精度，核对预留卡与可见设备。
+只有两张卡均为 gfx938 才测试 FP8 权重。不要据此限制其他卡的 FP8 KV、W4A8 或 INT8 权重。
 双节点上卡前，在各自实际推理容器中运行
 `python -m tools.vllm_pd_checkpoint scan "$MODEL"`，在模型目录外分别保存为
 `p.json` 和 `d.json`。收集到同一目录后运行
@@ -1004,6 +1007,9 @@ L1 用独立进程执行 `ci/vllm_host_lane.sh`。L1.5 绑定官方源码、测�
 先收集再执行，逐项查看 `summary.json`，observe 进程退出成功不能替代数值验收。
 L2 保留原有四道门，另记实际执行后端、题集、并行配置和显卡。
 并行回归使用 tests/manifests/vllm_hcu_v036.json。先单卡 TRITON_MLA，再以相同模型测 PCP2 或 TP2+DCP2 加 EP、MTP3，逐项核对实际 rank、草稿接受量和精度。
+稠密 MLA 还要测试长前缀分块。显式指定与自动选择原生 TRITON_MLA 时，
+若 KV B 投影使用 CT W8A8，输入应保留浮点类型直到投影自行量化。
+用总开关开启和关闭两种状态检查，不能替换第三方后端或改动原本的浮点投影。
 Core 的注意力类缓存可能跨引擎配置复用。缓存键未包含的异步调度、图模式、MTP 和总开关由每个 builder 核对。用两个已分配的 HCU 运行 `HCU_GPU_IDS=0,1 OUTPUT_DIR=results/comm bash ci/vllm_extended.sh vllm-comm`。总开关打开时，两端须各提交 8 个 TRITON_MLA 校验值，覆盖拒绝 0 至 3 个草稿、混合长度、跨页和空分片。改变未来 KV 后，较早行必须保持不变。数值回归和整模 HumanEval 分开验收。
 扩容时不能设置固定 KV 字节数。NUMA 绑定核对实际进程。preload 开启后禁止磁盘回退，重启消费端复核张量映射。单卡和双卡的 L1.5 清单分开执行，分配的设备数须与清单一致。
 
@@ -1014,6 +1020,10 @@ Core 的注意力类缓存可能跨引擎配置复用。缓存键未包含的异
 优先 BF16 计算。模型和引擎默认已选 BF16 时省略 --dtype。运行时检查引擎配置的 dtype 和 kv_cache_dtype 两个独立字段。gfx92a、gfx938、gfx946 用 fp8_e4m3，gfx928、gfx936 用 fp8_e5m2，支持打包缓存的 MLA 模型另测 fp8_ds_mla。AWQ 权重和 INT8 MoE 均需单独确认实际计算精度，保留已有 FP16 回归。动态 W8A8 参考官方 TritonExperts 的 INT8 分支，核对两次 GEMM 的 BF16 舍入和模型输出精度。
 
 PP2 + MTP3 单独运行，保持默认图模式。核对两阶段 worker、SpeculativeConfig、/metrics 中的草稿数、接受数与三个位置的计数。分别记录 PCP2 + EP + MTP3 和 DCP2 + EP + MTP3。禁止用纯 PP 的结果替代复合策略。启动后的短回答不能替代 32 题并发回归。
+四卡 PP2 与 TP2、EP、MTP3 的联合 CI 运行 `--compare-graphs --probe-logprobs`。
+两次服务都要绑定实际命令、引擎配置、独立服务名和原始请求回执。
+将图窗口截止位置的服务统计与原始日志逐项复算，核对两条预填充的实际长度与次数。
+输出 token 一致和整个 top-5 概率一致分开报告。缺回执的旧报告保留作诊断。
 
 验证时记录当前 Python 与 vllm 入口所在环境、安装的两仓版本和实际命中路径，禁止从 PATH 借用另一版本的 CLI。默认启动先做真实请求，再单独测有显存上限的边界条件。从新终端复验，既查 CLI 位置也查包导入来源，防止镜像的 PYTHONPATH 遮蔽本地 wheel。并发测试隔离各自的打包目录。
 
