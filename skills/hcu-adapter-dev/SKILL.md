@@ -728,6 +728,12 @@ Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、�
 该扩展逐批记录，只用于观测调度模式，不能代表底层图回放次数或吞吐基准。
 上游前端能直接输出调度表时去掉扩展。
 
+在评测前指定 HumanEval 的题集和通过门槛。公共验收入口 `tools.vllm_evalscope` 和
+`tools.vllm_evalscope_matrix` 默认核对前 32 题。扩展到前 64 题时，数据集、EvalScope
+的 `--limit 64` 与验收的 `--task-count 64` 必须一致。检查编号 0–63 的完整独立窗口，
+不能把挑选的失败题或不同轮次的成绩拼进去。双前端矩阵的每个窗口均须全对。
+按任务数核对 HTTP、P/D 请求计数和各自的传输次数。并发数与总题数分开设置。
+
 思考耗尽输出空间时保留原轮。在 EvalScope 的 `extra_body` 单独设置官方
 `thinking_token_budget`，在 `--expected-generation` 顶层核对同一整数。
 不能把它放入 `chat_template_kwargs`。即使只对照部分生成参数，也要按实际记录
@@ -806,7 +812,8 @@ python -m ci.vllm_pd_report "$PD" "$EVAL" --arch "$ARCH" \
 对需要思考的 L2 用例，从预热到 G4 使用同一组请求设置。先检查是否在正文前
 耗尽输出预算。必要时在清单指定 `chat_max_tokens`，不改变服务上下文和判分规则。
 L2 对 `finish_reason=length` 分别记录 reasoning 和 content 的状态，不保留截断文本。
-`repeated_tail` 仅表示末尾 2048 个字符存在 1–32 字符的精确重复周期。
+`repeated_tail` 表示末尾 2048 个字符以同一周期精确重复，至少含四个完整周期。
+覆盖 1–512 个字符的周期，包括整段重复。没有命中也不代表不存在更长或近似的循环。
 先固定同一输入、种子和输出预算，对照 eager、默认图、KV 精度与后端，
 再单独验证采样或预算。重复提示仅供定位，截断仍判失败。
 非流式思考请求的预算大于默认 128 时，L2 客户端的读取超时为 600 秒，其他请求

@@ -427,23 +427,31 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=check_layerwise_startup.__doc__)
     parser.add_argument("--server-log", type=Path, required=True)
     parser.add_argument("--before-log", type=Path,
-                        help="Also verify this node's isolated 32-request log window")
+                        help="Also verify this node's isolated HumanEval request window")
+    parser.add_argument("--task-count", type=int, help="Expected requests with --before-log (default 32)")
     parser.add_argument("--model", required=True)
     parser.add_argument("--side", choices=("prefill", "decode"), required=True)
     parser.add_argument("--rdma-device", required=True)
     parser.add_argument("--size", type=int, required=True)
     parser.add_argument("--width", type=int, required=True)
     cli = parser.parse_args(argv)
+    if cli.task_count is not None and not cli.before_log:
+        parser.error("--task-count requires --before-log")
     end = cli.server_log.read_text(encoding="utf-8", errors="replace")
     if not cli.before_log:
         count = check_layerwise_startup(end, cli.model, cli.side, cli.size, cli.width, cli.rdma_device)
         print(json.dumps(dict(startup="PASS", side=cli.side, engines=count, workers=cli.size)))
         return 0
-    from tools.vllm_evalscope import inspect_layerwise_endpoint
+    from tools.vllm_evalscope import DEFAULT_TASK_COUNT, TASK_COUNTS, inspect_layerwise_endpoint
+
+    count = DEFAULT_TASK_COUNT if cli.task_count is None else cli.task_count
+    if count not in TASK_COUNTS:
+        parser.error(f"--task-count must be one of {TASK_COUNTS}")
 
     start = cli.before_log.read_text(encoding="utf-8", errors="replace")
     result = inspect_layerwise_endpoint(start, end, model=cli.model, side=cli.side,
-                                        size=cli.size, draft_width=cli.width, device=cli.rdma_device)
+                                        size=cli.size, draft_width=cli.width, device=cli.rdma_device,
+                                        task_count=count)
     print(json.dumps(dict(side=cli.side, **result)))
     return int(result["role_dispatch"] != "PASS" or result["graphs"]["verdict"] != "PASS")
 

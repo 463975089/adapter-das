@@ -534,7 +534,7 @@ vllm serve /public/opendas/DL_DATA/llm-models/qwen2.5/Qwen2.5-0.5B-Instruct \
 
 G3 仅是 smoke 锚点，不代表 HumanEval、GPQA 或完整精度验收。Graph 的请求配置被留档，不把 CPU 控制器测试当作 Graph 实测。只清理本次创建的进程组，不按名称或端口全局 kill；设备必须已分配给本任务。
 
-## EvalScope 1.16.0 的 32 题验收
+## EvalScope 1.16.0 的 32 题和 64 题验收
 
 模型配置先看官方说明和实际权重模板。思考模型要保留原生思考，分别核对推理解析器、
 工具解析器和停止原因。HumanEval 使用原生代码题，另发一次真实工具请求。记录同一
@@ -639,6 +639,26 @@ EvalScope 按引擎核对服务身份、空闲状态、请求总量和解码输�
 
 ```bash
 /tmp/he036/env/bin/python -m tools.vllm_evalscope /tmp/he036/qwen3 --model /models/Qwen3-8B --require-thinking --minimum-passed 32 --expected-generation '{"max_tokens":32768,"temperature":0.6,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"seed":0,"timeout":1800,"retries":0}' > /tmp/he036/qwen3-summary.json
+```
+
+公共验收默认检查 HumanEval 前 32 题。若计划检查前 64 题，先准备编号 0–63 的
+完整题集，评测时使用 `--limit 64` 和新目录。单轮验收与双前端矩阵都接受
+`--task-count 64`。矩阵的每个模型与前端组合必须单独完成 64 题并全部答对。
+检查器不从已有报告推断题数。遗漏、重复、答题与判题编号不一致或 32 题数据混入
+64 题窗口都应失败。启用 PD 检查时，两端的请求数要分别等于题数。
+`tools.vllm_parallel_profile` 的 `--before-log` 模式与 `ci.vllm_pd_report` 也接受
+`--task-count 64`。调用 Mooncake PD 证据工作流时设置 `task_count` 为字符串 `'64'`。
+上述入口都默认检查 32 题。题数独立于每题的提交次数与解码引擎数量。
+
+下例按满分要求复核一次开启思考的长输出对照。先把 `RUN` 和 `MODEL` 设为本轮
+EvalScope 的输出目录和模型名。只在这轮请求的 `extra_body` 里设置
+`thinking_token_budget`，与 `chat_template_kwargs` 同级。思考和正文共用总输出上限。
+即使可以从截断内容中提取正确代码，验收仍会失败。
+
+```bash
+python -m tools.vllm_evalscope "$RUN" --model "$MODEL" \
+  --task-count 64 --minimum-passed 64 --require-thinking --require-reasoning-content \
+  --expected-generation '{"temperature":0,"max_tokens":32768,"batch_size":8,"retries":0,"timeout":4200,"enable_thinking":true,"thinking_token_budget":4096}'
 ```
 
 当 Step-5 等模型的聊天模板已包含思考起始标记时，上游解析器可能返回思考段却把思考 token 记成零。使用相同报告分别核对内容与计量。前者要求每题含非空、未遮蔽的结构化思考段，只保存字符数。后者仍要求服务端记录正数，不能用字符数替代。两个参数一起指定时必须同时满足两项要求。

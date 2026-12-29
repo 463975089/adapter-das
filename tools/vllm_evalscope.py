@@ -19,6 +19,8 @@ else:
     )
 
 TASKS = tuple(f"HumanEval/{i}" for i in range(32))
+DEFAULT_TASK_COUNT = len(TASKS)
+TASK_COUNTS = (DEFAULT_TASK_COUNT, 64)
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
 _URL = rf'({_GENERATION})/?(?:\?[^"\s]*)?'
 _UVICORN_POST = re.compile(rf'"POST {_URL} HTTP/[\d.]+"\s+([0-9]{{3}})\b')
@@ -184,15 +186,22 @@ def _rows(path):
             yield json.loads(line)
 
 
-def _index(rows, field):
+def task_ids(count):
+    # The expected cohort is chosen before scoring, never inferred from evidence.
+    if type(count) is not int or count not in TASK_COUNTS:
+        raise ValueError(f"Expected a HumanEval task count in {TASK_COUNTS}")
+    return TASKS if count == DEFAULT_TASK_COUNT else tuple(f"HumanEval/{i}" for i in range(count))
+
+
+def _index(rows, field, tasks):
     found = {}
     for row in rows:
         task = field(row)
-        if task in found or task not in TASKS:
+        if task in found or task not in tasks:
             raise ValueError(f"Duplicate or unexpected task {task}")
         found[task] = row
-    if len(found) != len(TASKS):
-        raise ValueError("Incomplete HumanEval 0-31 run")
+    if len(found) != len(tasks):
+        raise ValueError(f"Incomplete HumanEval 0-{len(tasks) - 1} run")
     return found
 
 
@@ -225,7 +234,7 @@ def _reasoning_chars(choice):
 
 
 def _repeated_tail(choice):
-    """Report a short exact cycle in the last 2048 chars, without retaining text."""
+    """Report an exact cycle in the last 2048 chars, without retaining text."""
     content = choice.get("message", {}).get("content")
     if isinstance(content, str):
         content = [{"text": content}]
@@ -270,26 +279,29 @@ def _generation(root, expected):
 
 
 def inspect_run(root, model, *, require_thinking=False, require_reasoning_content=False,
-                expected_generation=None):
+                expected_generation=None, task_count=DEFAULT_TASK_COUNT):
+    tasks = task_ids(task_count)
     report = _one(root, "reports/*/humaneval.json")
     summary = json.loads(report.read_text(encoding="utf-8"))
-    if (summary["dataset_name"] != "humaneval" or summary["num"] != 32
+    if (summary["dataset_name"] != "humaneval" or type(summary["num"]) is not int
+            or summary["num"] != task_count
             or summary["model_name"] != report.parent.name):
         raise ValueError("Unexpected model or dataset summary")
     folder = report.parent.name
     basename = "humaneval_openai_humaneval.jsonl"
     preds = _index(_rows(root / "predictions" / folder / basename),
-                   lambda row: row["metadata"]["task_id"])
+                   lambda row: row["metadata"]["task_id"], tasks)
     reviews = _index(_rows(root / "reviews" / folder / basename),
-                     lambda row: row["sample_score"]["score"]["metadata"]["task_id"])
-    if {p["index"] for p in preds.values()} != set(range(32)):
+                     lambda row: row["sample_score"]["score"]["metadata"]["task_id"], tasks)
+    if (any(type(p["index"]) is not int for p in preds.values())
+            or {p["index"] for p in preds.values()} != set(range(task_count))):
         raise ValueError("Unexpected or duplicated sample indices")
     items = []
-    for task in TASKS:
+    for task in tasks:
         pred, review = preds[task], reviews[task]
         output = pred["model_output"]
         score = review["sample_score"]["score"]
-        if (pred["index"] != review["index"] or pred["model"] != model
+        if (type(review["index"]) is not int or pred["index"] != review["index"] or pred["model"] != model
                 or output.get("error") or len(output["choices"]) != 1
                 or score["status"] != "success" or type(score["value"]["acc"]) is not bool):
             raise ValueError(f"Invalid inference or scoring evidence for {task}")
@@ -314,11 +326,12 @@ def inspect_run(root, model, *, require_thinking=False, require_reasoning_conten
     metrics = [m for m in summary["metrics"] if m["identity"] == {
         "name": "accuracy", "aggregation": "pass_at_k", "dimensions": {"k": 1},
     }]
-    if (len(metrics) != 1 or metrics[0]["num"] != 32
-            or not math.isclose(metrics[0]["score"], passed / 32, abs_tol=0.000051)):
+    if (len(metrics) != 1 or type(metrics[0]["num"]) is not int or metrics[0]["num"] != task_count
+            or type(metrics[0]["score"]) not in (float, int)
+            or not math.isclose(metrics[0]["score"], passed / task_count, abs_tol=0.000051)):
         raise ValueError("EvalScope pass@1 disagrees with individual reviews")
     truncated = [x["task_id"] for x in items if x["stop"] == "max_tokens"]
-    empty = [task for task in TASKS
+    empty = [task for task in tasks
              if not _has_final_answer(preds[task]["model_output"]["choices"][0])]
     repeated = [task for task in truncated
                 if _repeated_tail(preds[task]["model_output"]["choices"][0])]
@@ -395,7 +408,7 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
                      expected_decode_engines=None, expected_model=None, rdma_rx_counters=None,
                      rdma_tx_counters=None,
                      require_active_decode_engines=False, require_all_draft_positions=False,
-                     output_lengths=None):
+                     output_lengths=None, task_count=DEFAULT_TASK_COUNT):
     """Check the isolated transfer total after validating each visible engine.
 
     Core aggregates worker statistics before exporting them. Engine counts do
@@ -403,6 +416,9 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
     """
     from tools import vllm_mooncake_probe as probe
 
+    task_ids(task_count)
+    if output_lengths is not None and len(output_lengths) != task_count:
+        raise ValueError("Output count does not match the expected HumanEval task count")
     if type(transfers_per_task) is not int or transfers_per_task < 1:
         raise ValueError("transfers_per_task must be a positive integer")
     if expected_decode_engines is not None and (
@@ -435,17 +451,17 @@ def inspect_mooncake(paths, *, draft_width=None, transfers_per_task=1,
         require_idle=expected_decode_engines is not None or (verify_window and not legacy),
         expected_model=None if legacy else expected_model,
     )
-    expected = len(TASKS) * transfers_per_task
+    expected = task_count * transfers_per_task
     observed = delta["prefill"][probe.TRANSFERS]
     if observed != expected:
         raise ValueError(f"Expected {expected} producer transfers "
-                         f"({len(TASKS)} tasks × {transfers_per_task}), observed {observed}")
+                         f"({task_count} tasks × {transfers_per_task}), observed {observed}")
     if delta["prefill"][probe.BYTES] <= 0:
         raise ValueError("Expected positive producer transfer bytes")
     if verify_window and not legacy:
         delta["request_window"] = dict(
-            prefill=probe.request_window(p0, p1, side="prefill", requests=len(TASKS)),
-            decode=probe.request_window(d0, d1, side="decode", requests=len(TASKS),
+            prefill=probe.request_window(p0, p1, side="prefill", requests=task_count),
+            decode=probe.request_window(d0, d1, side="decode", requests=task_count,
                                         output_lengths=output_lengths,
                                         require_active=require_active_decode_engines),
         )
@@ -479,7 +495,9 @@ def parse_args(argv=None):
                         help="require positive server-reported reasoning token counts")
     parser.add_argument("--require-reasoning-content", action="store_true",
                         help="require structured nonempty reasoning content on every task")
-    parser.add_argument("--minimum-passed", type=int, choices=range(33))
+    parser.add_argument("--task-count", type=int, choices=TASK_COUNTS, default=DEFAULT_TASK_COUNT,
+                        help="Check exactly the first N HumanEval tasks (default 32)")
+    parser.add_argument("--minimum-passed", type=int)
     parser.add_argument("--expected-generation", type=json.loads,
                         help="JSON subset to check against EvalScope task_config.yaml")
     metrics = parser.add_mutually_exclusive_group()
@@ -536,6 +554,8 @@ def parse_args(argv=None):
     parser.add_argument("--rdma-devices", nargs=2, metavar=("P_DEVICE", "D_DEVICE"),
                         help="Expected producer and consumer HCAs for --layerwise-mtp")
     args = parser.parse_args(argv)
+    if args.minimum_passed is not None and not 0 <= args.minimum_passed <= args.task_count:
+        parser.error("--minimum-passed must be between 0 and --task-count")
     if args.mtp_layout in TP_EP_AXES:
         if not args.tensor_parallel_size or args.tensor_parallel_size < 2:
             parser.error("--mtp-layout pp and dcp require --tensor-parallel-size >= 2")
@@ -611,7 +631,8 @@ def parse_args(argv=None):
     return args
 
 
-def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, device):
+def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, device,
+                               task_count=DEFAULT_TASK_COUNT):
     """Validate a local log pair. Return counts, never requests or raw server logs."""
     from tools.vllm_model_suite import graph_evidence
     from tools.vllm_parallel_profile import _layerwise_workers
@@ -626,7 +647,8 @@ def inspect_layerwise_endpoint(start, end, *, model, side, size, draft_width, de
     if ("Initializing Mooncake Transfer Engine worker " in delta
             or "The Mooncake Transfer Engine is using " in delta):
         raise ValueError(f"Mooncake {side} worker or protocol changed during scoring")
-    window = _chat_window(delta, len(TASKS), check_source=True)
+    task_ids(task_count)
+    window = _chat_window(delta, task_count, check_source=True)
     if window["verdict"] != "PASS":
         raise ValueError(f"invalid {side} chat window")
     _check_frontend("python", start, delta, window, graphs,
@@ -664,7 +686,7 @@ def validate(args):
     """Read a single window. Keep the report available even when a gate fails."""
     result = inspect_run(args.run, args.model, require_thinking=args.require_thinking,
                          require_reasoning_content=args.require_reasoning_content,
-                         expected_generation=args.expected_generation)
+                         expected_generation=args.expected_generation, task_count=args.task_count)
     engines = args.expected_decode_engines
     mode = args.expected_graph_mode
     metrics = args.mooncake_metrics or args.speculative_metrics
@@ -701,7 +723,7 @@ def validate(args):
     decode_window = None
     if args.mooncake_metrics:
         result["mooncake"] = inspect_mooncake(
-            metrics, draft_width=args.draft_width,
+            metrics, draft_width=args.draft_width, task_count=args.task_count,
             transfers_per_task=1 if args.transfers_per_task is None else args.transfers_per_task,
             expected_decode_engines=args.expected_decode_engines,
             expected_model=args.model,
@@ -726,7 +748,8 @@ def validate(args):
         )
         decode_window = result["speculative"]["request_window"]
     if args.layerwise_mtp:
-        config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width)
+        config = dict(model=args.model, size=args.parallel_size, draft_width=args.draft_width,
+                      task_count=args.task_count)
         p = inspect_layerwise_endpoint(start, end, side="prefill", device=args.rdma_devices[0], **config)
         d = inspect_layerwise_endpoint(before, after, side="decode", device=args.rdma_devices[1], **config)
         if result["mooncake"]["engines_checked"] != {"prefill": 1, "decode": args.parallel_size}:
