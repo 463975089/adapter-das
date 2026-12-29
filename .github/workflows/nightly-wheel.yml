@@ -59,20 +59,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # push 时按 HEAD^1 比对 third_party/vllm / line card / 构建方式是否变化。
-          fetch-depth: 2
+          # 需要整个推送区间的历史：用 event.before..HEAD 覆盖多提交 push/rebase。
+          fetch-depth: 0
 
       - name: Detect vLLM build changes
         id: vllm_changes
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
           WITH_VLLM: ${{ inputs.with_vllm }}
         run: |
           build_vllm=0
           if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
             if [[ "${WITH_VLLM}" == "true" ]]; then build_vllm=1; fi
-          elif ! git diff --quiet HEAD^1 HEAD -- third_party/vllm ci/line_card.json packaging/build.sh .github/workflows/nightly-wheel.yml; then
-            build_vllm=1
+          else
+            base="${BEFORE}"
+            # 新分支的 before 为全 0；force push 或对象缺失时回退到上一个提交。
+            if [[ -z "${base}" || "${base}" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+            fi
+            if [[ -z "${base}" ]]; then
+              echo "Cannot resolve push base (before=${BEFORE}); building vLLM to be safe."
+              build_vllm=1
+            else
+              echo "Comparing vLLM build inputs: ${base}..HEAD"
+              if ! git diff --quiet "${base}" HEAD -- third_party/vllm ci/line_card.json packaging/build.sh .github/workflows/nightly-wheel.yml; then
+                build_vllm=1
+              fi
+            fi
           fi
           echo "build_vllm=${build_vllm}" >> "$GITHUB_OUTPUT"
           if [[ "${build_vllm}" == "1" ]]; then
