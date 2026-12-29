@@ -93,6 +93,12 @@ reviewed manylinux 清单。
 此参数去掉 Adapter、配套内核和 vLLM wheel 的时间与提交后缀；Rust 前端与 vLLM
 共用 DTK 和 PyTorch 版本标签。
 
+没有 GitHub Actions 时，在 Rocky 8 / glibc 2.28 的 DTK 容器、仓库根目录直接运行
+`bash third_party/vllm/build_manylinux_rocky8.sh`：脚本会安装 torch、AICC、
+auditwheel/patchelf、Rust 1.95.0 和 Perl IPC::Cmd，配置 rsproxy-sparse Cargo
+源并编译/修复 `manylinux_2_28_x86_64` vLLM wheel。可用 `VLLM_MIRROR` 指定本地
+vLLM 源码镜像，用 `DAS_BUILD_STAMP` 固定版本戳。
+
 ## 4. 验证产物并安装
 
 以下命令假设同级目录已有 [vllm-plugin-das](https://github.com/HYGON-AI/vllm-plugin-das)
