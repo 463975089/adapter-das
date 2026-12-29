@@ -137,9 +137,12 @@ jobs:
 
       # AMDGPU_TARGETS 由基础镜像/runner 环境提供，setup_hip.py 会为其中
       # 每个目标生成 --offload-arch；--no-stamp/时间戳由 build.sh 统一管理。
+      # vLLM 的 HCU patch 只支持 gfx928;gfx92a;gfx936;gfx938;gfx946，不能继承
+      # runner 的 gfx906/gfx926；只收窄 vLLM，sgl-kernel/adapter 仍用完整列表。
       - name: Build stamped wheels
         env:
           BUILD_VLLM: ${{ steps.vllm_changes.outputs.build_vllm }}
+          VLLM_AMDGPU_TARGETS: gfx928;gfx92a;gfx936;gfx938;gfx946
         run: |
           if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
           if [[ "${BUILD_VLLM}" == "1" ]]; then
