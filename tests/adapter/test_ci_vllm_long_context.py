@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from tools import vllm_long_context as lc
+
+
+class LongContextTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.args = SimpleNamespace(model="demo", input_tokens=4, max_tokens=8, out=Path(folder.name))
+
+    def reply(self, code="123456", last=2):
+        return dict(model="demo", prompt_token_ids=[1, 1, 1, last],
+                    choices=[dict(finish_reason="stop", message=dict(content=code, reasoning="private"))],
+                    usage=dict(prompt_tokens=4, completion_tokens=2, total_tokens=6))
+
+    def test_ledger(self):
+        questions = lc.ledger(len, 4096)
+        for question, answer in questions:
+            self.assertTrue(4096 <= len(question) <= 4224)
+            self.assertEqual(question.count(answer), 1)
+        first, second, third = questions
+        self.assertNotIn(third[1], (first[1], second[1]))
+        self.assertNotEqual(first[1], second[1])
+        self.assertEqual(first[0].splitlines()[:-1], second[0].splitlines()[:-1])
+        with self.assertRaises(ValueError):
+            lc.ledger(lambda _: 1, 4096)
+
+    def test_invalid_usage(self):
+        for key, value in (("prompt_tokens", 3), ("completion_tokens", True), ("total_tokens", 7)):
+            reply = self.reply()
+            reply["usage"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                lc.inspect_reply(reply, "123456", self.args, 12)
+        with self.assertRaises(ValueError):
+            lc.inspect_reply(self.reply(), "123456", self.args, 11)
+        for change in (dict(model="other"), dict(prompt_token_ids=None), dict(prompt_token_ids=[1, 2]),
+                       dict(choices=[])):
+            with self.assertRaises(ValueError):
+                lc.inspect_reply({**self.reply(), **change}, "123456", self.args, 12)
+
+    def test_not_a_substring_match(self):
+        _, row = lc.inspect_reply(self.reply("code: 123456"), "123456", self.args, 12)
+        self.assertFalse(row["correct"])
+
+    def test_changed_suffix(self):
+        prompts = [[1, 2], [1, 3], [1, 4], [1, 4], [1, 4]]
+        for changed in (0, 1):
+            lc.verify_prefix(prompts, [0, changed, 1, 1, 0])
+        for hits in ([0, 0, 0, 1, 0], [0, 2, 1, 1, 0], [1, 0, 1, 1, 0], [0, 1, 1, 0, 0],
+                     [0, 1, 1, 1, 1], [0, 1, 5, 1, 0], [0, 1, 1, 2, 0]):
+            with self.subTest(hits=hits), self.assertRaises(ValueError):
+                lc.verify_prefix(prompts, hits)
+        for inputs in (prompts[::-1], prompts[:-1] + [[1, 3]]):
+            with self.assertRaises(ValueError):
+                lc.verify_prefix(inputs, [0, 1, 1, 1, 0])
+
+
+    def test_bound_prefix_totals(self):
+        rows = [dict(hits=0, prompt=10), dict(hits=8, prompt=10)]
+        lc.check_totals(rows, (8, 30), (16, 50))
+        for after in ((16, 51), (17, 50), (16, 20)):
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                lc.check_totals(rows, (8, 30), after)
+
+    def test_counter_integrity(self):
+        for after in ((0, 14), (2, 9), (2, 15), (6, 14)):
+            with self.subTest(after=after), self.assertRaises(ValueError):
+                lc.prefix_delta(lambda: after, (1, 10), 4)
+
+    def test_timeout_preserves_other_requests_and_hides_content(self):
+        calls = []
+        counters = iter([(0, 0), (0, 4), (0, 4), (0, 4), (1, 8), (1, 8), (2, 12), (2, 12), (2, 16)])
+
+        def send(body):
+            calls.append(body)
+            if len(calls) == 2:
+                raise TimeoutError()
+            return self.reply() if len(calls) == 1 else self.reply("234567", 3)
+
+        questions = (("first", "123456"), ("second", "345678"), ("third", "234567"))
+        with redirect_stdout(io.StringIO()):
+            rows, _ = lc.collect(self.args, 12, questions, send, lambda: next(counters))
+        self.assertEqual(calls[0]["cache_salt"], calls[1]["cache_salt"])
+        self.assertNotEqual(calls[3]["cache_salt"], calls[4]["cache_salt"])
+        self.assertEqual(calls[3]["messages"], calls[4]["messages"])
+        self.assertTrue(rows[0]["correct"] and rows[2]["correct"])
+        self.assertEqual(rows[1]["error"], "TimeoutError")
+        raw = (self.args.out / "requests.jsonl").read_text(encoding="utf-8")
+        self.assertEqual([json.loads(line) for line in raw.splitlines()], rows)
+        for secret in ("private", "123456", "234567", calls[0]["cache_salt"]):
+            self.assertNotIn(secret, raw)

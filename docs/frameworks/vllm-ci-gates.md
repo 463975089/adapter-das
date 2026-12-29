@@ -872,6 +872,34 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 须另记一组结果。探针要求输入至少六个匹配单元，单元至少十个 token，以免预热生成
 填满下一单元。此限制只适用于探针。任一检查失败时保留失败状态。
 
+### 长输入检索与前缀复用
+
+在独占的单引擎服务上单独计量。模型目录需要 `tokenizer.json`，服务需开启
+访问日志、思考解析和 `--cudagraph-metrics`，并支持返回输入 token ID。
+在 Adapter 源码根目录运行。以下示例连接本机 8000 端口，服务日志为
+`server.log`，模型路径和 `/v1/models` 的 ID 相同。
+
+```bash
+MODEL=/llm-models-qua/Hy4.1-flash/Hy4.1-flash-Channel-INT4-w4a8
+python -m tools.vllm_long_context --model "$MODEL" --server-log server.log \
+  --input-tokens 120000 --max-tokens 4096 --out "long-$(date +%s)"
+```
+
+MTP3 组追加 `--draft-width 3`。Rust 组追加 `--frontend rust`，
+服务端使用同一版本的 `--worker-extension-cls tools.vllm_graph_worker.GraphDispatchWorker`。
+先从 `/v1/models` 读有效长度，包括 `--max-model-len -1` 的自动配置结果。
+报告以实际输入计数为准，允许模板在目标以上增加至多 1,024 个 token，
+并检查完整生成预算仍在上下文内。每次换新输出目录，禁止其他流量进入窗口。
+
+同一组编号记录依次查询中间、四分之三、四分之一位置，再原样重放最后一问，
+最后换盐做独立冷对照。每次都要返回精确的六位数字、有思考和正常停止记录。
+Core 默认稀疏保留检查点，第一次换题可能刚好越过上一条的重放边界。
+保留这次命中数，要求第三个不同问题实际复用共享前缀，原题重放也要命中，
+首尾冷对照均为零。逐次用服务回显的 ID 限制命中范围。独立检查生成量、
+访问日志、前端归属和实际 FULL、PIECEWISE 调度。输出目录含本机原始服务日志
+和指标快照，发布结果时只摘录计数，禁止上传原始日志。此项测检索正确性，
+逐 token 一致性另走上面的前缀专项。
+
 ### DCP2 稠密 MLA 的长后缀与 MTP3
 
 在独占的单机 Python 服务上验证 BF16 计算和 KV、稠密 MLA、TP 与 EP 同规模、
