@@ -973,6 +973,10 @@ PID、DP 及各并行维度，排除中途重启、伪报 rank 和其他进程�
 指定 Rust 时只传 `--tool-call-parser`，Core 0.36 的 Rust 前端会忽略
 `--enable-auto-tool-choice`。Python 仍需这两个参数。复核历史 Rust 命令仅兼容
 紧邻解析器前一次该开关，继续校验普通和流式两份实际工具调用回执。
+单卡 Rust 默认使用进程内执行，和显式 `--distributed-executor-backend uni` 一样，
+图统计应来自 `EngineCore`。指定 `--distributed-executor-backend mp` 且未开启 EP 时，
+用装模或图捕获日志核对唯一的 `Worker` PID。调度行本身不能用于证明进程身份。
+模型探针和 EvalScope 共享校验逻辑，多卡仍核对进程名中的并行坐标。
 在任务附件的 `workflow-summary.json` 和对应模型的 `eager/result.json`、
 `default/result.json` 查看结果。这是 L2 冒烟测试，HumanEval 32 题精度需独立验收。
 

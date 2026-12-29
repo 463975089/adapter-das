@@ -1032,6 +1032,10 @@ Core 完整版本与 `summary.packages.vllm`，保留本地构建后缀。独立
 Rust 模型探针和 EvalScope 统一调用 `vllm_parallel_profile.worker_dispatches`。
 输出进程身份来自调度记录之外的独立启动日志。用启动时的 PP、PCP、TP 算出组内输出
 rank，核对最后一个 PP 阶段的进程名、PID、DP 和 rank。禁止仅凭日志中出现过 PID 放行。
+单卡 Rust 同时覆盖默认、显式 `uni` 与 `mp`。按启动参数确认执行器，进程内执行才接受
+`EngineCore`。单卡无 EP 的 `mp` 须用独立的加载或捕获记录绑定唯一 `Worker` PID。
+模型探针和 EvalScope 均要拒绝角色调换、未知或冲突 PID 和仅有预热调度记录的样例。
+多卡仍校验完整并行坐标，不使用初始化前的通用 Worker 名称替代。
 显式 Rust 0.36 工具测试省去无作用的 `--enable-auto-tool-choice`，保留模型的
 `--tool-call-parser`。Python 或未指定前端仍传两项，两个前端都需要普通和流式工具回执。
 将图窗口截止位置的服务统计与原始日志逐项复算，核对两条预填充的实际长度与次数。

@@ -1439,7 +1439,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual(suite.probe_graph_window(before, before + full + pw)["verdict"], "PASS")
         # Keep the stated rank and row counts consistent, including warmup.
         # A dispatch must not provide its own PID registration.
-        for bad in (b"Worker_TP1 pid=8", b"Worker_TP1 pid=7", b"Worker_TP0 pid=9"):
+        for bad in (b"Worker_TP1 pid=8", b"Worker_TP1 pid=7", b"Worker_TP0 pid=9", b"Worker pid=7"):
             rows = (full + pw).replace(b"Worker_TP0 pid=7", bad)
             with self.subTest(source=bad), self.assertRaisesRegex(suite.SuiteError, "probe worker"):
                 suite.probe_graph_window(before + rows, before + rows * 2)
@@ -1448,6 +1448,36 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual(suite.graph_evidence((before + rows).decode())["verdict"], "PASS")
                 with self.assertRaises(suite.SuiteError):
                     suite.probe_graph_window(before, before + rows)
+
+    def test_single_gpu_mp_probe_requires_an_independent_worker_identity(self):
+        startup = (b"[startup.py:96] non-default args: {'distributed_executor_backend': 'mp'}\n"
+                   b"(EngineCore pid=60) INFO 12-28 08:00:00 [core.py:162] Initializing a V1 LLM engine "
+                   b"(v0.36.0) with config: model='q', tensor_parallel_size=1, pipeline_parallel_size=1, "
+                   b"data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs\n")
+        worker = b"(Worker pid=63) INFO 12-28 08:00:01 [model_runner.py:473] "
+        load = worker + b"Model loading took 2.0 GiB memory and 1.000000 seconds\n"
+        capture = b"Graph capturing finished in 2 secs, took 0.25 GiB\n"
+        marker = (b"(Worker pid=63) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+                  b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** ")
+        rows = marker + b"| 4 | 4 | 0 | FULL | 1 |\n" + marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        engine_rows = rows.replace(b"Worker pid=63", b"EngineCore pid=60")
+        weights = worker.replace(b"model_runner", b"default_loader") + b"Loading weights took 1.25 seconds\n"
+        for evidence in (load + capture, weights + capture, worker + capture):
+            before = startup + evidence
+            result = suite.probe_graph_window(before, before + rows)
+            self.assertEqual(result["verdict"], "PASS")
+            self.assertEqual(suite.recheck_probe_window(before + rows, result), result)
+        for evidence, delta in ((load, engine_rows), (load, rows.replace(b"pid=63", b"pid=64")),
+                                (load + load.replace(b"pid=63", b"pid=64"), rows),
+                                (load.replace(b"pid=63", b"pid=60"), rows.replace(b"pid=63", b"pid=60")),
+                                (rows, rows), (b"(Worker pid=63) INFO initializing\n" + rows, rows)):
+            before = startup + evidence + capture
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(suite.SuiteError, "probe worker"):
+                suite.probe_graph_window(before, before + delta)
+        before = startup.replace(b"'mp'", b"'uni'") + capture
+        self.assertEqual(suite.probe_graph_window(before, before + engine_rows)["verdict"], "PASS")
+        with self.assertRaisesRegex(suite.SuiteError, "probe worker"):
+            suite.probe_graph_window(before + load, before + load + rows)
 
     def test_graph_coverage_explains_the_requested_mode(self):
         config = ("Graph capturing finished in 2 secs\n"

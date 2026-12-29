@@ -167,7 +167,8 @@ def _check_graph_workers(before, delta, workers):
     tp, pp, dp, dcp = map(int, sizes)
     dims = dict(tensor_parallel_size=tp, pipeline_parallel_size=pp,
                 data_parallel_size=dp, decode_context_parallel_size=dcp)
-    args = _startup(before, fields={*dims, "prefill_context_parallel_size", "enable_expert_parallel"})
+    args = _startup(before, fields={*dims, "prefill_context_parallel_size", "enable_expert_parallel",
+                                    "distributed_executor_backend"})
     pcp = args.get("prefill_context_parallel_size", 1)
     ep = args.get("enable_expert_parallel", False)
     if (type(pcp) is not int or type(ep) is not bool or min(tp, pp, dp, dcp, pcp) < 1
@@ -175,15 +176,35 @@ def _check_graph_workers(before, delta, workers):
             or any(k in args and (type(args[k]) is not int or args[k] != v) for k, v in dims.items())):
         raise ValueError("conflicting graph worker dimensions")
 
-    # MultiprocExecutor labels workers after group initialization. The generic
-    # 'Worker' prefix before that point cannot prove a worker's coordinates.
+    # ParallelConfig defaults to uni only for a single rank across DP. An
+    # explicit mp still spawns a worker, with no coordinate suffix without EP.
+    single = tp * pp * pcp * dp == 1
+    backend = args.get("distributed_executor_backend")
+    if single and backend not in (None, "uni", "mp"):
+        raise ValueError("unknown single-rank graph worker executor")
+    in_process = single and backend != "mp"
     rank = graph_output_rank(dict(tp=tp, pp=pp, pcp=pcp))
-    label_pattern = re.compile(r"^\((Worker_\w+|EngineCore(?:_DP\d+)?) pid=([1-9]\d*)\) ", re.MULTILINE)
+    # On larger topologies 'Worker' is also used before group initialization.
+    worker = r"Worker(?:_\w+)?" if single and not ep else r"Worker_\w+"
+    label_pattern = re.compile(rf"^\(({worker}|EngineCore(?:_DP\d+)?) pid=([1-9]\d*)\) ", re.MULTILINE)
     # A warmup receipt cannot establish its own source's identity.
     labels = {match.groups() for line in before.splitlines()
               if "HCU worker dispatch" not in line and (match := label_pattern.match(line))}
     if not set(label_pattern.findall(delta)) <= labels:
         raise ValueError("new graph worker identity after startup")
+    if in_process and any(label.startswith("Worker") for label, _ in labels):
+        raise ValueError("conflicting in-process graph worker identity")
+    if single and not ep and backend == "mp":
+        # A generic process prefix alone does not prove this worker loaded
+        # the model. Require independent Core evidence after engine startup.
+        owners = set(re.findall(
+            r"^\(Worker pid=([1-9]\d*)\) INFO [\d:., -]+"
+            r"(?:\[model_runner\.py:\d+\] "
+            r"(?:Loading model from scratch\.\.\.|Model loading took |Graph capturing finished in )"
+            r"|\[(?:default|sharded_state)_loader\.py:\d+\] Loading weights took )",
+            before.partition(init)[2], re.MULTILINE))
+        if len(owners) != 1 or owners != {pid for label, pid in labels if label == "Worker"}:
+            raise ValueError("missing or ambiguous single-rank graph worker startup")
     for source, index, claimed in set(workers):
         group = int(index)
         if index != str(group) or group >= dp or claimed != str(rank):
@@ -200,9 +221,8 @@ def _check_graph_workers(before, delta, workers):
             name += "_DCP0"
         if ep:
             name += f"_EP{group * pcp * tp}"
-        # A single-rank executor may run its worker inside the engine process.
-        if pp * pcp * tp == 1 and not any(label == name for label, _ in labels):
-            name = "EngineCore" + suffix
+        if in_process:
+            name = "EngineCore"
         pids = {pid for label, pid in labels if label == name}
         if (len(pids) != 1 or source != f"({name} pid={next(iter(pids))})"
                 or any(pid in pids and label != name for label, pid in labels)):

@@ -2013,6 +2013,47 @@ def test_rust_worker_topology_with_context_parallelism():
             worker_dispatches(start, rows.replace("dp=1 rank=4", wrong))
 
 
+@pytest.mark.parametrize("check_chat", [False, True])
+@pytest.mark.parametrize("backend,source,valid", [
+    ("mp", "worker", True), ("mp", "engine", False), ("mp", "unknown", False),
+    ("mp", "multiple", False), ("mp", "warmup", False), ("uni", "engine", True),
+    ("uni", "worker", False), (None, "engine", True), ("external_launcher", "engine", False),
+])
+def test_single_rank_rust_executor_binding(tmp_path, check_chat, backend, source, valid):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, complete=True)
+    start, access, rows = _frontend_logs("rust")
+    options = {} if backend is None else {"distributed_executor_backend": backend}
+    start = (f"[startup.py:96] non-default args: {options!r}\n" + start.split("\n", 1)[1]
+             .replace("tensor_parallel_size=2", "tensor_parallel_size=1"))
+    engine, worker = "EngineCore pid=60", "Worker pid=63"
+    start = start.replace("Worker_TP0_EP0 pid=63", worker if backend == "mp" else engine)
+    rows = rows.replace("Worker_TP0_EP0 pid=63", engine if source == "engine" else worker)
+    if source == "unknown":
+        rows = rows.replace(worker, "Worker pid=64")
+    elif source == "multiple":
+        start += "(Worker pid=64) INFO 12-28 01:32:02 [model_runner.py:432] Loading model from scratch...\n"
+    elif source == "warmup":
+        start = start.replace(f"({worker}) ", "") + rows
+    before, after = tmp_path / "start", tmp_path / "end"
+    before.write_text(start)
+    after.write_text(start + access * 32 + rows)
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model", "--graph-logs",
+                             str(before), str(after), "--expected-graph-mode", "FULL_AND_PIECEWISE"]
+                            + (["--verify-chat-window", "--expected-frontend", "rust"] if check_chat else []))
+    if valid:
+        assert suite.passed(args, suite.validate(args))
+    elif check_chat:
+        report = suite.validate(args)
+        assert "graphs" not in report and "unverified_graphs" in report
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.passed(args, report)
+    else:
+        with pytest.raises(ValueError, match="graph worker"):
+            suite.validate(args)
+
+
 def test_single_rank_rust_engine_process():
     from tools.vllm_parallel_profile import worker_dispatches
 
@@ -2022,6 +2063,22 @@ def test_single_rank_rust_engine_process():
              .replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60"))
     rows = rows.replace("Worker_TP0_EP0 pid=63", "EngineCore pid=60")
     assert worker_dispatches(start, rows) == {"0"}
+
+
+def test_dp_only_rust_dispatch_still_requires_worker_coordinates():
+    from tools.vllm_parallel_profile import worker_dispatches
+
+    start, _, rows = _frontend_logs("rust", dp=2)
+    start = (start.replace("'tensor_parallel_size': 2", "'tensor_parallel_size': 1")
+             .replace("tensor_parallel_size=2", "tensor_parallel_size=1")
+             .replace("Worker_DP0_TP0_EP0", "Worker_DP0_EP0")
+             .replace("Worker_DP1_TP0_EP2", "Worker_DP1_EP1"))
+    rows = rows.replace("Worker_DP0_TP0_EP0", "Worker_DP0_EP0")
+    assert worker_dispatches(start, rows) == {"0"}
+    for source in ("Worker pid=63", "EngineCore_DP0 pid=60"):
+        with pytest.raises(ValueError, match="graph worker"):
+            worker_dispatches(start.replace("Worker_DP0_EP0 pid=63", source),
+                              rows.replace("Worker_DP0_EP0 pid=63", source))
 
 
 @pytest.mark.parametrize("fault", [
