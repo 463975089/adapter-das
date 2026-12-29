@@ -132,7 +132,24 @@ jobs:
           echo "CARGO_HOME=${CARGO_HOME}" >> "$GITHUB_ENV"
           echo "RUSTUP_HOME=${RUSTUP_HOME}" >> "$GITHUB_ENV"
           echo "RUSTUP_TOOLCHAIN=1.95.0" >> "$GITHUB_ENV"
+          echo "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse" >> "$GITHUB_ENV"
+          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
           echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+          mkdir -p "${CARGO_HOME}"
+          cat > "${CARGO_HOME}/config.toml" <<'EOF'
+          [source.crates-io]
+          replace-with = "rsproxy-sparse"
+
+          [source.rsproxy-sparse]
+          registry = "sparse+https://rsproxy.cn/index/"
+
+          [net]
+          retry = 5
+          git-fetch-with-cli = true
+
+          [http]
+          low-speed-limit = 1
+          EOF
           # setuptools-scm 会清掉 GIT_CONFIG_GLOBAL 后调用 git；checkout 的
           # safe.directory 只在临时 global config 里，会在此丢失并导致后续
           # sgl-kernel egg_info 报 dubious ownership。写入真实 HOME 配置兜底。
