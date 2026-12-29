@@ -131,9 +131,10 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是
   基础依赖，先单独钉一层效果更好。
 - 官方 sglang 本体以 `--no-deps` 安装，依赖由 adapter extra 提供。
-- vLLM 本体也以 `--no-deps` 安装；`vllm-runtime` extra 承载 `vllm==<target>`
-  以及官方 vLLM 0.36 原先随本体安装、改为 `--no-deps` 后需要显式补回的运行依赖
-  （含 fastapi 标准 extras、mistral_common/image、runai-model-streamer 的 S3/GCS/Azure extras）。
+- vLLM 本体按 `ci/line_card.json` 的目标版本以 `--no-deps` 安装；`vllm-runtime` extra
+  只承载官方 vLLM 0.36 原先随本体安装、改为 `--no-deps` 后需要显式补回的运行依赖
+  （含 fastapi 标准 extras、mistral_common/image、runai-model-streamer 的 S3/GCS/Azure extras），
+  不再重复把 `vllm` 写成 extra 依赖。
 - 从旧单 dist 版升级：先 `pip uninstall sgl-kernel`，否则同名残留与
   entry-points 双注册。
 

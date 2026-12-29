@@ -99,7 +99,7 @@ RUN python3 -c 'import json; print(json.load(open("/tmp/line_card.json"))["targe
     HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
         "vllm==$(cat /tmp/vllm-version)"
 
-# 4) vLLM 侧运行时依赖：vllm-runtime extra 里有 vllm 版本锁和 HCU 镜像必需依赖。
+# 4) vLLM 侧运行时依赖：vllm-runtime extra 只承载依赖；vllm 本体版本由 line card 固定。
 RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
     ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
     [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \

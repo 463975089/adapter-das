@@ -166,11 +166,10 @@ hcu-runtime = [
     "hcu-adapter[hcu-runtime-aux]",
 ]
 vllm-runtime = [
-    # vLLM 本体按线卡目标钉死，避免 nightly 归档同时有 0.33/0.36 时解析到其他线路。
-    "vllm==0.36.0",
-    # 官方 vLLM 0.36 的 Requires-Dist。vLLM 本体改由 --no-deps 安装后，这些依赖
-    # 不再由 vllm 自己拉取；2026-12-29 在 DTK 26.10 main 镜像中按不含 vllm 的
-    # adapter extras 闭包实测，下列包原先只随 vllm 0.33 进入环境。
+    # vLLM 本体由 Dockerfile 按 line card 目标版本以 --no-deps 单独安装；这里只承载
+    # 官方 vLLM 0.36 的 Requires-Dist，不把 vllm 本体写进 adapter extra。
+    # 改为 --no-deps 后这些依赖不再由 vllm 自己拉取；2026-12-29 在 DTK 26.10 main
+    # 镜像中按不含 vllm 的 adapter extras 闭包实测，下列包原先只随 vllm 0.33 进入环境。
     "anthropic>=0.71.0",
     "cbor2",
     "compressed-tensors==0.20.1",
