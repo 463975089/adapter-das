@@ -95,6 +95,11 @@ def worker_count(case):
     return case["tp"] * case.get("pp", 1) * case.get("pcp", 1)
 
 
+def graph_output_rank(case):
+    """Match MultiprocExecutor._get_output_rank within the suite's single DP engine."""
+    return worker_count(case) - case["tp"] * case.get("pcp", 1)
+
+
 WEIGHT_LOADING = ("default", "lazy", "eager", "prefetch", "multithread")
 
 
@@ -781,7 +786,7 @@ def parse_graph_row(row):
     return match.group(4), actual, padded, count
 
 
-def _worker_graph_rows(log):
+def _worker_graph_rows(log, *, output_rank=None):
     """Each worker record is atomic. Never borrow a row from another log line."""
     record = re.compile(
         r"HCU worker dispatch dp=(\d+) rank=(\d+) - Mode: (?:CUDAGraphMode\.)?[A-Z_]+ "
@@ -794,6 +799,8 @@ def _worker_graph_rows(log):
             if not match:
                 raise SuiteError("invalid worker dispatch record")
             dp, rank, row = match.groups()
+            if output_rank is not None and (dp != "0" or rank != str(output_rank)):
+                raise SuiteError(f"expected worker dispatch dp=0 rank={output_rank}, got dp={dp} rank={rank}")
             pid = re.search(r"\bpid=(\d+)\)", line)
             source = (rank, pid.group(1) if pid else None)
             if sources.setdefault(dp, source) != source:
@@ -807,7 +814,7 @@ def _worker_graph_rows(log):
             adjacent = False
 
 
-def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None):
+def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None, output_rank=None):
     """Parse Core's runtime table. Startup flags and capture alone are insufficient."""
     capture = "Graph capturing finished in "
     captured = capture in log
@@ -831,7 +838,7 @@ def graph_evidence(log, *, expected_mode="FULL_AND_PIECEWISE", previous_log=None
         raise SuiteError("mixed or incomplete graph statistics sources")
     modes = re.findall(r"- Mode: (?:CUDAGraphMode\.)?([A-Z_]+)", log)
     counts = dict.fromkeys(("FULL", "PIECEWISE", "NONE"), 0)
-    rows = _worker_graph_rows(log) if worker_tables else _core_graph_rows(log)
+    rows = _worker_graph_rows(log, output_rank=output_rank) if worker_tables else _core_graph_rows(log)
     batches = Counter()
     invalid = False
     for row in rows:
@@ -1100,11 +1107,11 @@ def _probe_snapshot(log_file, *, worker_dispatch):
     return log_file.read_bytes()
 
 
-def probe_graph_window(before, after):
+def probe_graph_window(before, after, *, output_rank=0):
     """Keep only batches logged between the original probes' two snapshots."""
     if not before or not after.startswith(before):
         raise SuiteError("probe window requires an append-only server log")
-    evidence = graph_evidence(after.decode(errors="replace"),
+    evidence = graph_evidence(after.decode(errors="replace"), output_rank=output_rank,
                               previous_log=before.decode(errors="replace"))
     # Keep the replay receipt independent of human-readable diagnostics.
     evidence.pop("coverage_issues", None)
@@ -1113,19 +1120,19 @@ def probe_graph_window(before, after):
     return evidence
 
 
-def recheck_probe_window(log, window):
+def recheck_probe_window(log, window, *, output_rank=0):
     """Reconstruct a saved measurement without counting later logprob replays."""
     if not isinstance(window, dict):
         raise SuiteError("missing probe graph window")
     start, end = window.get("start_byte"), window.get("end_byte")
     if (type(start) is not int or type(end) is not int or not 0 < start < end <= len(log)
-            or probe_graph_window(log[:start], log[:end]) != window):
+            or probe_graph_window(log[:start], log[:end], output_rank=output_rank) != window):
         raise SuiteError("probe graph window differs from the server log")
     return window
 
 
-def _service_graph_metrics(log, command):
-    evidence = graph_evidence(log)
+def _service_graph_metrics(log, command, *, output_rank=0):
+    evidence = graph_evidence(log, output_rank=output_rank)
     restriction = _pcp_restriction(log, command)
     if restriction:
         evidence["pcp_restriction"] = restriction
@@ -1747,8 +1754,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     # _probe_snapshot already drains the Core statistics interval.
                     # Freeze both views from the same bytes before diagnostic traffic.
                     after_probes = _probe_snapshot(output/"server.log", worker_dispatch=worker_dispatch)
-                    result["graphs"] = _service_graph_metrics(after_probes.decode(errors="replace"), command)
-                    result["probe_graph_window"] = probe_graph_window(before_probes, after_probes)
+                    output_rank = graph_output_rank(case)
+                    result["graphs"] = _service_graph_metrics(
+                        after_probes.decode(errors="replace"), command, output_rank=output_rank)
+                    result["probe_graph_window"] = probe_graph_window(
+                        before_probes, after_probes, output_rank=output_rank)
                     if _probe_window_passed(result):
                         result["gates"]["G5-graph"] = "PASS"
                 # Freeze the original G5 window before asking for any diagnostics.

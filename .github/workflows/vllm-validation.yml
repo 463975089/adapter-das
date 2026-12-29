@@ -305,6 +305,8 @@ jobs:
           SUITE: ${{ inputs.suite }}
           MODEL_IDS: ${{ inputs.models }}
           QWEN_DEVICES: ${{ steps.l2_plan.outputs.devices }}
+          L2_PAIR: ${{ inputs.compare-frontends && 'frontends' || inputs.compare-graphs && 'graphs' || 'single' }}
+          NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
           OUTCOME: ${{ inputs.suite == 'models' && steps.l2_models.outcome || inputs.suite == 'parallel' && steps.parallel.outcome || steps.extended.outcome }}
           UPSTREAM_CHECKOUT: ${{ steps.upstream_checkout.outcome }}
           UPSTREAM_DEPS: ${{ steps.upstream_deps.outcome }}
@@ -376,7 +378,8 @@ jobs:
           if suite == 'models':
               from ci.vllm_l2_report import check_summary
               if os.environ['OUTCOME'] != 'success' or not check_summary(
-                      value, os.environ['MODEL_IDS'], os.environ.get('QWEN_DEVICES')):
+                      value, os.environ['MODEL_IDS'], os.environ.get('QWEN_DEVICES'),
+                      pair=os.environ['L2_PAIR'], nightly=os.environ['NIGHTLY'] == '1'):
                   value['verdict'] = 'FAIL'
           if path and (suite in ('models', 'upstream', 'parallel') or suite.startswith('vllm-')):
               path.parent.mkdir(parents=True, exist_ok=True)

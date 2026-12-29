@@ -1404,6 +1404,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 with self.assertRaisesRegex(suite.SuiteError, "invalid worker dispatch"):
                     suite.graph_evidence(start + rows)
 
+    def test_single_dp_probe_rejects_other_workers_without_restricting_shared_parser(self):
+        for tp in (1, 2, 4):
+            self.assertEqual(suite.graph_output_rank(dict(tp=tp, enable_expert_parallel=tp > 1)), 0)
+        self.assertEqual(suite.graph_output_rank(dict(tp=2, pp=2, pcp=2)), 4)
+        before = b"Graph capturing finished in 2 secs\n"
+        marker = b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+        full = marker + b"| 4 | 4 | 0 | FULL | 1 |\n"
+        pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+        self.assertEqual(suite.probe_graph_window(before, before + full + pw)["verdict"], "PASS")
+        for rows in (full + pw.replace(b"dp=0", b"dp=7"), (full + pw).replace(b"rank=0", b"rank=1")):
+            with self.subTest(rows=rows):
+                self.assertEqual(suite.graph_evidence((before + rows).decode())["verdict"], "PASS")
+                with self.assertRaises(suite.SuiteError):
+                    suite.probe_graph_window(before, before + rows)
+
     def test_graph_coverage_explains_the_requested_mode(self):
         config = ("Graph capturing finished in 2 secs\n"
                   "- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")

@@ -724,6 +724,8 @@ python -m tools.vllm_model_suite q4-ple-w4a8 \
 在 `default/result.json` 分别检查 `graphs` 与 `probe_graph_window`。前者记录服务
 自启动到原始请求结束时的统计，后者仅包含两条短请求对应的日志区间。
 两份记录都要求 FULL 和 PIECEWISE 实际执行，且统计来源必须与前端一致。
+在单 DP 的 Rust 任务中，TP2 和 TP4 的输出 rank 均为 0，TP2 + PP2 的输出 rank 为 2。
+普通单卡夜测也逐个核对清单要求的采样、双图与 logprobs 测试和两次启动的实际卡号。
 关闭 logprobs 回放时仍执行窗口检查。保留同目录的 `server.log`，方便通过
 `recheck_probe_window` 复算字节区间和摘要。
 

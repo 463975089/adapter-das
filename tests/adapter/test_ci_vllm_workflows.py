@@ -129,6 +129,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("未执行", card)
         self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
 
+    def test_default_nightly_l2_requires_the_manifest_gates_and_both_arms(self):
+        from ci.vllm_l2_report import check_summary
+
+        ids = "q25-05b q3-32b q3-30b-a3b"
+        passed = dict.fromkeys(ids.split(), "PASS")
+        base = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long"), "PASS")
+        report = {"verdict": "PASS", "items": passed, "models": {mid: dict(base) for mid in passed}}
+        self.assertFalse(check_summary(report, ids, ""))
+        report.update(probe_logprobs=True, placements={
+            mid: {"eager": {"devices": [0]}, "default": {"devices": [0]}} for mid in passed})
+        for gates in report["models"].values():
+            gates.update({"G5-graph": "PASS", "probe-logprobs": "PASS"})
+        self.assertFalse(check_summary(report, ids, ""))
+        report["models"]["q25-05b"]["sampling"] = "PASS"
+        self.assertTrue(check_summary(report, ids, ""))
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "results/vllm-l2/summary.json"
+            p.parent.mkdir(parents=True)
+            p.write_text(json.dumps(report))
+            outputs = self.summarize(self.validation_steps(), temp, "models", "success",
+                                     MODEL_IDS=ids, L2_PAIR="graphs", NIGHTLY="1")
+            self.assertEqual(json.loads(outputs["summary"]), report)
+        report["placements"]["q3-32b"]["default"]["devices"] = [1]
+        self.assertFalse(check_summary(report, ids, ""))
+        report["placements"]["q3-32b"]["default"]["devices"] = [0]
+        del report["models"]["q3-32b"]["G5-graph"]
+        self.assertFalse(check_summary(report, ids, ""))
+
     def test_l2_rejects_stale_or_missing_evidence_after_successful_step(self):
         model = "q4-ple-w4a8"
         steps = self.validation_steps()
@@ -522,6 +550,8 @@ class WorkflowTests(unittest.TestCase):
                 ])
 
     def test_pp_mtp_rejects_incomplete_and_mislabeled_evidence(self):
+        import hashlib
+
         from ci.vllm_parallel_report import GATES, validate_pp_mtp
         from tools import vllm_model_suite as suite
 
@@ -558,7 +588,7 @@ class WorkflowTests(unittest.TestCase):
                     if mode == "default" and rust:
                         case["command"] += ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
                     if mode == "default":
-                        marker = (b"HCU worker dispatch dp=0 rank=0 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+                        marker = (b"HCU worker dispatch dp=0 rank=2 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
                                   if rust else b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
                         full = marker + b"| 1 | 1 | 0 | FULL | 1 |\n"
                         pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
@@ -566,10 +596,21 @@ class WorkflowTests(unittest.TestCase):
                         after = before + full + pw
                         path.with_name("server.log").write_bytes(after + full)
                         case["graphs"] = suite.graph_evidence(after.decode())
-                        window = case["probe_graph_window"] = suite.probe_graph_window(before, after)
+                        window = case["probe_graph_window"] = suite.probe_graph_window(before, after, output_rank=2)
                     case["served_model_name"] = "ci-" + mode
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
+                if rust:
+                    # A matching raw log and digest from another DP or PP stage
+                    # cannot stand in for the output worker of this TP2/PP2 pair.
+                    for wrong in (b"dp=0 rank=0", b"dp=7 rank=2"):
+                        bad = after.replace(b"dp=0 rank=2", wrong)
+                        wrong_window = dict(window, sha256=hashlib.sha256(bad[len(before):]).hexdigest())
+                        path.with_name("server.log").write_bytes(bad)
+                        path.write_text(json.dumps(dict(case, probe_graph_window=wrong_window)))
+                        self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                    path.with_name("server.log").write_bytes(after + full)
+                    path.write_text(json.dumps(case))
                 path.write_text(json.dumps({key: value for key, value in case.items() if key != "probe_graph_window"}))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
                 diagnostic = dict(summary, compilation_config={"backend": "eager"})
@@ -579,7 +620,7 @@ class WorkflowTests(unittest.TestCase):
                 for faults in ({"graphs": dict(case["graphs"], source="api" if rust else "worker_dispatch")},
                                {"probe_graph_window": dict(window, end_byte=window["end_byte"] + 1)},
                                {"probe_graph_window": dict(window, sha256="0" * 64)},
-                               {"probe_graph_window": suite.probe_graph_window(before, before + full)},
+                               {"probe_graph_window": suite.probe_graph_window(before, before + full, output_rank=2)},
                                {"graph_probes": [" 3", " 9!"]},
                                {"gates": dict(gates, **{"G5-graph": "FAIL"})},
                                {"command": case["command"] + ['--hf-overrides={"head_dtype":"float32"}']},
@@ -629,6 +670,7 @@ class WorkflowTests(unittest.TestCase):
         step = next(s for s in steps if s.get("id") == "summary")
         code = step["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
         env = {**os.environ, **BARE_INTERPRETER, "SUITE": suite, "OUTCOME": outcome,
+               "L2_PAIR": "graphs", "NIGHTLY": "1",
                "PYTHONPATH": str(ROOT), **outcomes}
         raw = subprocess.check_output([sys.executable, "-c", code], cwd=root, env=env,
                                       text=True, timeout=10)

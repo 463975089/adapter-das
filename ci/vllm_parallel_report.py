@@ -160,7 +160,8 @@ def validate_pp_mtp(report, root, suite):
                 problems.append(f"{mode} MTP3")
             if mode == "default":
                 raw = (root / mid / mode / "server.log").read_bytes()
-                models.recheck_probe_window(raw, run.get("probe_graph_window"))
+                models.recheck_probe_window(raw, run.get("probe_graph_window"),
+                                            output_rank=models.graph_output_rank(settings))
                 dispatches = run["graphs"]["dispatches"]
                 if (run["gates"]["G5-graph"] != "PASS"
                         or run["graphs"].get("source") != ("worker_dispatch" if rust else None)
