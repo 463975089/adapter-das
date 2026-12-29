@@ -5,18 +5,20 @@
 Only hardware admission and nonempty quantization/GEMM use explicit doubles.
 Empty inputs must never reach either compute double. No plugin is required.
 """
+from functools import partial
+
 import pytest
 
 import torch
 from hcu_adapter.features.dsv41 import dsv41_int8_linear as owned
 from vllm import _custom_ops as ops
 from vllm.model_executor import parameter
-from vllm.model_executor.kernels import linear as kernel_factory
-from vllm.model_executor.kernels.linear.scaled_mm.aiter import AiterInt8ScaledMMLinearKernel
-from vllm.model_executor.kernels.linear.scaled_mm.triton import TritonInt8ScaledMMLinearKernel
+from vllm.model_executor.kernels.linear import (
+    AiterInt8LinearKernel,
+    Int8LinearLayerConfig,
+    TritonInt8LinearKernel,
+)
 from vllm.model_executor.layers import linear
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.quantization import base_config
 from vllm.model_executor.layers.quantization.compressed_tensors import compressed_tensors as ct
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
@@ -30,7 +32,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 
 K, N = 16, 6
 CALLS = []
-KERNEL = [TritonInt8ScaledMMLinearKernel]
 
 
 def ct_description(strategy="channel", static=False, symmetric=True):
@@ -72,32 +73,37 @@ def config(**kwargs):
     return _OwnedCT.from_config(ct_description(**kwargs))
 
 
-def select_kernel(**kwargs):
-    layer_config = kernel_factory.Int8ScaledMMLinearLayerConfig(
+def select_kernel(kernel_cls=TritonInt8LinearKernel, **kwargs):
+    layer_config = Int8LinearLayerConfig(
         is_channelwise=kwargs["is_channelwise"],
         is_static_input_scheme=kwargs["is_static_input_scheme"],
         input_symmetric=kwargs["input_symmetric"],
         is_fused_module=kwargs.get("is_fused_module", False),
     )
-    return KERNEL[0](layer_config, ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"])
+    return kernel_cls(layer_config, ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"])
 
 
-def quantize(x, scale=None, zp=None, symmetric=True):
+def quantize(x, scale=None, azp=None, symmetric=True):
     rows = x.numel() // x.shape[-1]
     if rows == 0:
         raise RuntimeError("empty input reached native quantization")
     CALLS.append("quant")
     data = x.reshape(rows, x.shape[-1]).to(torch.int8)
     scales = torch.ones((rows, 1), dtype=torch.float32) if scale is None else scale
-    zero = None if symmetric else (torch.zeros((rows, 1), dtype=torch.int32) if zp is None else zp)
-    return data, scales, zero
+    if not symmetric and azp is None:
+        azp = torch.arange(1, rows + 1, dtype=torch.int32).reshape(rows, 1)
+    return data, scales, azp
 
 
-def gemm(x, w, xs, ws, out_dtype, bias=None):
+def gemm(x, w, xs, ws, out_dtype, bias=None, azp_adj=None, azp=None):
     if x.shape[0] == 0:
         raise RuntimeError("empty input reached native GEMM")
     CALLS.append("gemm")
-    out = (x.float() @ w.float()) * xs * ws.reshape(1, -1)
+    out = x.float() @ w.float()
+    if azp_adj is not None:
+        # Core folds a static zero point into the adjustment during loading.
+        out -= azp_adj if azp is None else azp * azp_adj
+    out = out * xs * ws.reshape(1, -1)
     return (out if bias is None else out + bias).to(out_dtype)
 
 
@@ -143,7 +149,7 @@ def build(kind="column", cfg=None, k=K, n=N, finalize=True, **kwargs):
 @pytest.fixture(autouse=True)
 def native_cpu_contract(monkeypatch):
     monkeypatch.setattr(ct.CompressedTensorsConfig, '_check_scheme_supported', lambda *a, **kw: True)
-    for cls in (TritonInt8ScaledMMLinearKernel, AiterInt8ScaledMMLinearKernel):
+    for cls in (TritonInt8LinearKernel, AiterInt8LinearKernel):
         monkeypatch.setattr(cls, 'is_supported', lambda *a: (True, None))
     monkeypatch.setattr(int8, 'init_int8_linear_kernel', select_kernel)
     for module in (parameter, linear):
@@ -185,4 +191,38 @@ def test_nonempty_replicated_still_delegates_native():
     out, _ = obj(x)
     expected = ((x.float() @ weight.float().t()) * scales.t()).to(x.dtype)
     assert torch.equal(out, expected)
+    assert CALLS[before:] == ['quant', 'gemm']
+
+
+def test_empty_aiter_after_native_postprocess(monkeypatch):
+    monkeypatch.setattr(int8, 'init_int8_linear_kernel', partial(select_kernel, AiterInt8LinearKernel))
+    obj, _, _ = build(n=16)
+    assert type(obj.scheme.kernel) is AiterInt8LinearKernel
+    before = len(CALLS)
+    out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
+    assert out.shape == (2, 0, 16) and out.dtype == torch.bfloat16
+    assert len(CALLS) == before
+
+
+def test_empty_binding_is_local_and_preserves_batched_nonempty():
+    forward = linear.ColumnParallelLinear.forward
+    flatten = linear.apply_flattened
+    obj, weight, scales = build()
+    assert linear.ColumnParallelLinear.forward is forward
+    assert linear.apply_flattened is flatten
+    x = torch.ones((2, 3, K), dtype=torch.bfloat16)
+    out, _ = obj(x)
+    expected = ((x.float() @ weight.float().t()) * scales.t()).to(x.dtype)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize('static', [False, True])
+def test_native_asymmetric_zero_point_correction(static):
+    obj, weight, scales = build(cfg=config(static=static, symmetric=False))
+    x = torch.full((2, K), 3, dtype=torch.bfloat16)
+    before = len(CALLS)
+    out, _ = obj(x)
+    zero = 1 if static else torch.tensor([[1], [2]])
+    expected = ((x.float() - zero) @ weight.float().t()) * scales.t() * (0.5 if static else 1)
+    assert torch.equal(out, expected.to(x.dtype))
     assert CALLS[before:] == ['quant', 'gemm']

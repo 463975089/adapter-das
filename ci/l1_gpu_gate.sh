@@ -320,7 +320,7 @@ KERNELS_IGNORE+=(--ignore=tests/adapter/test_hip_graph_heap_leak.py)
 SGLANG_LANE_EXCLUSIONS=()
 EXCLUSIONS_MANIFEST="$ROOT/tests/manifests/sglang_lane_vllm_host_exclusions.txt"
 if [ -f "$EXCLUSIONS_MANIFEST" ]; then
-    while read -r kind target _rest; do
+    while IFS=$' \t\r' read -r kind target _rest; do
         case "$kind" in
             ignore)   SGLANG_LANE_EXCLUSIONS+=("--ignore=$target") ;;
             deselect) SGLANG_LANE_EXCLUSIONS+=("--deselect" "$target") ;;
@@ -334,9 +334,17 @@ fi
 # above: the ownership test executes this block on its own under set -u.
 KERNELS_TARGETS=(tests/kernels tests/adapter)
 if [ -n "${L1_AFFECTED_FILE:-}" ] && [ -s "$L1_AFFECTED_FILE" ]; then
-    mapfile -t KERNELS_TARGETS < <(sed 's/[[:space:]]*$//' "$L1_AFFECTED_FILE" | grep -v '^$')
+    # pytest bypasses --ignore for explicit files. Keep mixed modules so their
+    # remaining tests run with the original --deselect arguments.
+    KERNELS_TARGETS=()
+    while IFS= read -r path; do
+        for arg in "${SGLANG_LANE_EXCLUSIONS[@]}"; do
+            [[ "$arg" == "--ignore=$path" ]] && continue 2
+        done
+        KERNELS_TARGETS+=("$path")
+    done < <(sed 's/[[:space:]]*$//' "$L1_AFFECTED_FILE" | grep -v '^$')
     if [ "${#KERNELS_TARGETS[@]}" -eq 0 ]; then
-        echo "L1: FAIL -- L1_AFFECTED_FILE=$L1_AFFECTED_FILE lists no test path"; exit 2
+        echo "L1: FAIL -- L1_AFFECTED_FILE=$L1_AFFECTED_FILE lists no test path after vLLM-host exclusions"; exit 2
     fi
     echo "L1: kernels runs the affected selection: ${#KERNELS_TARGETS[@]} test file(s) from $L1_AFFECTED_FILE"
 fi

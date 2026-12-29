@@ -977,7 +977,8 @@ Adapter 探针和 Worker 一样先调用 vLLM 的 `load_general_plugins()`，再
 
 - vLLM 0.36 的 `ci/vllm_host_lane.sh` 自动补两组原生契约。GLM 从安装包推导
   `VLLM_TARGET_ROOT`（含 `vllm/` 的目录），也可显式指定对应的 Core 源码根目录。
-  它补跑 CPU 任务缺少上游源码时无法验证的 4 项。配置通过不能证明实际模型选择了该后端。
+  它补跑 CPU 任务缺少上游源码时无法验证的 5 项，包含 V3.2 注意力构造和查询精度检查。
+  配置通过不能证明实际模型选择了该后端。
   稀疏 MLA 在 gfx936 运行 6 项，gfx938 另测 2 项掩码写回。gfx928、gfx92a、gfx946
   记录 MLA 不适用，不计通过。缺少包、原生写入不符、图回放失败、漏测或意外跳过均阻断。
   每晚的 `observe` 仅观察原有宿主测试，两组新增契约失败仍返回非零。
@@ -989,6 +990,12 @@ env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none PYTEST_D
 env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS= python3 -m tools.vllm_lane --native tests/kernels/test_mla_sparse_decode.py
 ```
 
+- 迁移测试时同时检查两侧的归属。`tests/manifests/sglang_lane_vllm_host_exclusions.txt`
+  的每个整文件和单独节点都要由 vLLM L1 接收一次。普通宿主清单已收录的文件保留原环境。
+  新接收的契约在安装真实 Core 的独立进程运行，参数化节点须完整执行。空收集、跳过、
+  测试失败和分片漏报均不能通过。检查显式受影响文件列表，避免 pytest 绕过整文件排除项。
+  复核 INT8 时包含三维空批、空序列、非空输入和预量化输入，保留分区输出宽度与 TP 通信。
+  这些契约在 CPU 上验证接口和形状，HCU 数值与图回放需要另测。
 - 分片必须使用同一类卡。每片写入实际架构，`--summary` 直接读取分片记录，无需可见设备。
 - L1 在分片探测设备前自动核对入口。先运行 `HCU_ADAPTER_HOST=none python -c 'from tools.vllm_lane import check_host_discovery; check_host_discovery()'` 可单独检查环境。汇总与普通清单查询不触发预检。慢速节点可以设置 `HCU_L1_TIMEOUT_SCALE=3`，记录超时值。逐文件核对 `VLLM-RESULT`，缺任何文件都不能判定整轮通过。
 - L1 宿主测试使用独立环境，先安装 Core 和 Adapter，保留真实的 `hcu_adapter` 通用入口。运行 `test_vllm_commit_fatal_discovery.py` 前，`hcu_adapter.extensions` 应为空，测试会自己安装三个探针。已装 Plugin 的环境会额外发现业务入口，单独设置 `VLLM_PLUGINS` 无法移除包元数据。保留断言，在另一份装有 Plugin 的环境做集成和 L2 验证。

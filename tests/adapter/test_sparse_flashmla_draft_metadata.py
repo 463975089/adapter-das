@@ -17,7 +17,6 @@ def make_builder(monkeypatch, *, pcp=1, dcp=1, dtype='fp8_ds_mla', hisparse=Fals
     def native_init(self, spec, names, cfg, device):
         # Only heavy device allocation is replaced in this CPU contract test.
         self.pcp_world_size, self.dcp_world_size = pcp, dcp
-        self.use_hisparse = hisparse
         self.native_inputs = (spec, names, cfg, device)
 
     monkeypatch.setattr(NativeBuilder, '__init__', native_init)
@@ -25,10 +24,12 @@ def make_builder(monkeypatch, *, pcp=1, dcp=1, dtype='fp8_ds_mla', hisparse=Fals
         flash_mla_with_kvcache=lambda *a, **k: None,
         get_mla_metadata=lambda: (object(), None))
     cls = kernel.build_backend(vendor).get_builder_cls()
-    cfg = NS(cache_config=NS(cache_dtype=dtype))
+    cfg = NS(cache_config=NS(cache_dtype=dtype),
+        attention_config=NS(hisparse_config=NS() if hisparse else None))
     spec, names, device = object(), ['draft.attn'], object()
     builder = cls(spec, names, cfg, device)
     assert builder.native_inputs == (spec, names, cfg, device)
+    assert builder.use_hisparse is hisparse
     assert cls.build is NativeBuilder.build
     return builder
 

@@ -4,10 +4,46 @@
 
 import os
 from pathlib import Path, PurePosixPath
+import re
 import sys
 
 GLM = "tests/adapter/test_glm_flashmla_cpu.py"
 MLA = "tests/kernels/test_mla_sparse_decode.py"
+TRANSFERS = "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
+
+
+def host_inventory(root, kernels):
+    """Give every exclusion one owner, including individual parameterized tests."""
+    hosts = []
+    for pattern in ("tests/adapter/test_vllm_*.py", "tests/adapter/cases/vllm_*.py",
+                    "tests/adapter/test_model_mutation.py"):
+        hosts.extend(p.relative_to(root).as_posix() for p in sorted(root.glob(pattern)) if p.is_file())
+    if not hosts:
+        raise ValueError("no vLLM host suites found")
+    owned = set(hosts).union(kernels)
+    result = [(path, "host") for path in hosts]
+    result.extend((path, "device") for path in kernels)
+    entries = set()
+    for line in (root / TRANSFERS).read_text(encoding="utf-8").splitlines():
+        entry = line.partition("#")[0].strip()
+        if not entry:
+            continue
+        match = re.fullmatch(
+            r"(ignore|deselect) +((tests/(?:adapter|kernels)/test_\w+\.py)(?:::(test_\w+))?)",
+            entry,
+        )
+        if not match or (match[1] == "deselect") != bool(match[4]):
+            raise ValueError(f"invalid vLLM host transfer: {entry}")
+        _, target, path, _ = match.groups()
+        if not (root / path).is_file():
+            raise ValueError(f"missing vLLM host test: {path}")
+        if target in entries or path in entries or (
+                target == path and any(item.startswith(path + "::") for item in entries)):
+            raise ValueError(f"overlapping vLLM host transfer: {target}")
+        entries.add(target)
+        if path not in owned:
+            result.append((target, "contract"))
+    return result
 
 
 def device_files(document):
@@ -150,10 +186,11 @@ if __name__ == "__main__":
     files = device_files(load())
     if not files:
         raise SystemExit("no vLLM GPU kernel files classified")
-    print(*files, sep="\n")
     if sys.argv[1:2] == ["--installed"]:
         from importlib.metadata import version
 
+        for target, kind in host_inventory(Path.cwd(), files):
+            print(target, kind)
         summary = "--summary" in sys.argv[2:]
         if not summary and Path("tests/adapter/test_vllm_commit_fatal_discovery.py").is_file():
             check_host_discovery()
@@ -162,3 +199,5 @@ if __name__ == "__main__":
             print(arch, "architecture")
         for filename in extra:
             print(filename, "native")
+    else:
+        print(*files, sep="\n")

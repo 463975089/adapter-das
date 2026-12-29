@@ -47,6 +47,44 @@ def test_device_inventory():
     }}) == ["tests/kernels/test_vllm_new.py"]
 
 
+def test_all_exclusions_have_exactly_one_vllm_owner():
+    root = Path(__file__).resolve().parents[2]
+    inventory = vllm_lane.host_inventory(root, vllm_lane.device_files(cpu_contracts.load()))
+    paths = [path for path, _ in inventory]
+    assert len(paths) == len(set(paths))
+    for line in (root / vllm_lane.TRANSFERS).read_text().splitlines():
+        entry = line.partition("#")[0].strip()
+        if entry:
+            target = entry.split()[1]
+            assert sum(item in {target, target.partition("::")[0]} for item in paths) == 1
+    assert ("tests/adapter/test_vllm_preload.py", "host") in inventory
+    assert ("tests/adapter/test_sparse_flashmla_abi.py", "contract") in inventory
+    assert ("tests/adapter/test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows",
+            "contract") in inventory
+    assert ("tests/kernels/test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh",
+            "contract") in inventory
+
+
+@pytest.mark.parametrize("entry", [
+    "unknown tests/adapter/test_x.py",
+    "ignore tests/adapter/test_x.py::test_foo",
+    "deselect tests/adapter/test_x.py",
+    "ignore tests/adapter/test_missing.py",
+    "ignore tests/adapter/test_x.py\ndeselect tests/adapter/test_x.py::test_foo",
+    "deselect tests/adapter/test_x.py::test_foo\nignore tests/adapter/test_x.py",
+])
+def test_transfer_manifest_rejects_missing_or_ambiguous_targets(tmp_path, entry):
+    manifest = tmp_path / vllm_lane.TRANSFERS
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(entry)
+    adapter = tmp_path / "tests/adapter"
+    adapter.mkdir()
+    (adapter / "test_vllm_a.py").touch()
+    (adapter / "test_x.py").touch()
+    with pytest.raises(ValueError):
+        vllm_lane.host_inventory(tmp_path, [])
+
+
 def test_installed_036_native_inventory(tmp_path, monkeypatch, capsys):
     version = "0.36.0+dtk2610"
     monkeypatch.setattr(vllm_lane, "_hcu_arch", lambda: pytest.fail("unexpected device probe"))
@@ -123,7 +161,14 @@ def test_host_lane_shards(tmp_path):
 case "$2" in
     tools.vllm_lane)
         if [[ "$3" == --installed ]]; then
-            echo tests/kernels/test_vllm_d.py
+            echo tests/adapter/test_vllm_a.py host
+            echo tests/adapter/test_vllm_b.py host
+            echo tests/adapter/cases/vllm_c.py host
+            echo tests/adapter/test_model_mutation.py host
+            echo tests/kernels/test_vllm_d.py device
+            if [[ "${FAKE_TRANSFER:-}" == 1 ]]; then
+                echo tests/adapter/test_y.py::test_one contract
+            fi
             if [[ "${FAKE_NATIVE:-}" == 1 ]]; then
                 echo gfx938 architecture
                 echo tests/adapter/test_glm_flashmla_cpu.py native
@@ -139,6 +184,12 @@ case "$2" in
             exit 1
         fi ;;
     pytest)
+        if [[ "$5" == tests/adapter/test_y.py::test_one ]]; then
+            [[ "$HCU_ADAPTER_HOST" == none && "$VLLM_PLUGINS" == none ]] || exit 1
+            [[ -z "$_HCU_ADAPTER_ACTIVE_HOST" && -z "$PYTEST_ADDOPTS" ]] || exit 1
+            echo "VLLM-RESULT passed=${TRANSFER_PASSED:-10} incomplete=${TRANSFER_INCOMPLETE:-0}"
+            exit "${TRANSFER_RC:-0}"
+        fi
         [[ "$HCU_ADAPTER_HOST" == vllm ]] || exit 1
         missing=0
         if [[ "$5" == tests/adapter/test_vllm_a.py ]]; then missing=1; fi
@@ -162,6 +213,13 @@ esac
     native = run(FAKE_NATIVE="1", VLLM_PLUGINS="hcu_adapter",
                  _HCU_ADAPTER_ACTIVE_HOST="vllm", PYTEST_ADDOPTS="-k hidden")
     assert native.returncode == 0 and "GREEN (7 files)" in native.stdout, native
+    extra = dict(FAKE_TRANSFER="1", VLLM_LANE_MODE="observe",
+                 VLLM_PLUGINS="hcu_adapter", _HCU_ADAPTER_ACTIVE_HOST="vllm", PYTEST_ADDOPTS="-k hidden")
+    transferred = run(**extra)
+    assert transferred.returncode == 0 and "test_y.py::test_one PASS" in transferred.stdout, transferred
+    assert run(**extra, TRANSFER_PASSED="0").returncode != 0
+    assert run(**extra, TRANSFER_INCOMPLETE="1").returncode != 0
+    assert run(**extra, TRANSFER_RC="5").returncode != 0
     assert run(FAKE_NATIVE="1", NATIVE_INCOMPLETE="1").returncode != 0
     assert run(FAKE_NATIVE="1", NATIVE_RC="1", VLLM_LANE_MODE="observe").returncode != 0
     env.update(HCU_L1_SHARD_COUNT="2", HCU_L1_SHARD_DIR="run")

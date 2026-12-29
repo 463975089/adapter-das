@@ -9,8 +9,11 @@ other nonempty inputs retain native CT apply. Empty rows remain local.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import prod
+from types import MethodType
 
+from hcu_adapter.infra.native_namespace import bind_native
 from hcu_adapter.rms_int8_scope import lookup
 
 import torch
@@ -22,7 +25,10 @@ from vllm.model_executor.kernels.linear.int8.triton import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     ReplicatedLinear,
+    RowParallelLinear,
+    apply_flattened,
     register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
@@ -34,6 +40,33 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
     is_weak_contiguous,
 )
+
+
+def _apply_int8_flattened(fn, x):
+    # Core 0.36 restores leading dimensions with view(*leading, -1).
+    # With zero rows, the local output width cannot be inferred from numel.
+    if isinstance(x, QuantizedActivation):
+        if len(x.orig_shape) > 2 and x.data.numel() == 0:
+            out = fn(x.flatten())
+            return out.view(*x.orig_shape[:-1], out.shape[-1])
+    elif isinstance(x, torch.Tensor) and x.ndim > 2 and x.numel() == 0:
+        # The owned CT method checks the finalized weight and local partition
+        # dimensions before returning an empty result in the original rank.
+        return fn(x)
+    return apply_flattened(fn, x)
+
+
+@lru_cache(maxsize=3)
+def _empty_safe_forward(forward):
+    return bind_native(forward, {"apply_flattened": _apply_int8_flattened})
+
+
+def _bind_empty_rows(layer):
+    # Preserve Core's bias, TP collectives and return protocol. Do not replace
+    # class methods, external wrappers or a previous binding on reload.
+    forward = getattr(getattr(layer, "forward", None), "__func__", None)
+    if forward in (ReplicatedLinear.forward, ColumnParallelLinear.forward, RowParallelLinear.forward):
+        layer.forward = MethodType(_empty_safe_forward(forward), layer)
 
 
 @dataclass(frozen=True)
@@ -78,6 +111,7 @@ class HcuDSV41Int8LinearMethod(CompressedTensorsLinearMethod):
             TritonInt8LinearKernel,
             AiterInt8LinearKernel,
         ):
+            _bind_empty_rows(layer)
             weight = layer.weight
             layer._hcu_int8_empty_witness = _FinalizedINT8(
                 scheme, kernel, weight, tuple(weight.shape), tuple(weight.stride()),
