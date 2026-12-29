@@ -101,6 +101,8 @@ def option(command, name):
 
 def verify_daemon(path, daemon, directory):
     log = clean_log(path)
+    if "Exception ignored in atexit callback:" in log:
+        raise ValueError("preload daemon cleanup was interrupted")
     ready = [line for line in log.splitlines() if "Weight cache daemon READY:" in line]
     if (len(ready) != 1 or not ready[0].startswith(f"(MainProcess pid={daemon['pid']}) ")
             or not re.search(r"serving 2 daemon\(s\) in " + re.escape(directory) + r"(?: =+)?$", ready[0])):
@@ -171,6 +173,31 @@ def health(port):
             raise OSError(f"unhealthy service on {port}")
 
 
+def _stop_daemon(proc):
+    # Core 0.36 forwards TERM to every target and waits for outstanding
+    # copy leases (300 s + 30 s). Signalling the group first can interrupt
+    # torch.library cleanup with a second SystemExit in each child.
+    if proc.poll() is not None:
+        terminate_owned_group(proc)
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=360)
+        if os.name == "posix":
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("preload daemon left a surviving process group")
+                time.sleep(0.05)
+    except BaseException:
+        terminate_owned_group(proc)
+        raise
+
+
 @contextmanager
 def owned_daemon(command, env, out, record):
     record["command"] = command
@@ -183,8 +210,10 @@ def owned_daemon(command, env, out, record):
             if proc.poll() is not None:
                 raise RuntimeError(f"{out.name}: unexpected exit {proc.returncode}")
         finally:
-            terminate_owned_group(proc, grace=60)
-            record["exit_code"] = proc.returncode
+            try:
+                _stop_daemon(proc)
+            finally:
+                record["exit_code"] = proc.returncode
         if proc.returncode not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
             raise RuntimeError(f"{out.name}: shutdown failed ({proc.returncode})")
 

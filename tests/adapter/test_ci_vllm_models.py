@@ -2701,7 +2701,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     def test_real_http_process_four_gates_and_failure_artifacts(self):
         fake = Path(__file__).parent / "cases/ci_vllm_http_server.py"
         for mode, expected in (("good", "PASS"), ("thinking", "PASS"), ("short-context", "FAIL"),
-                               ("truncated", "FAIL"), ("foreign", "FAIL")):
+                               ("truncated", "FAIL"), ("warmup-limit", "FAIL"), ("foreign", "FAIL")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 (root/"weights").mkdir()
@@ -2722,6 +2722,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual(saved, result)
                 if mode == "truncated":
                     self.assertIn("finish_reason=length", saved["error"])
+                    self.assertEqual(set(saved["errors"]), {"warmup", *suite.GATES[1:]})
+                if mode == "warmup-limit":
+                    self.assertEqual(saved["gates"]["warmup"], "FAIL")
+                    self.assertEqual(set(saved["responses"]), set(suite.GATES[1:]))
+                    self.assertIn("finish_reason=length", saved["errors"]["warmup"])
+                    self.assertTrue(all(saved["gates"][key] == "PASS" for key in suite.GATES))
+                    self.assertEqual(suite._paired_gates(saved, saved)["warmup"], "FAIL")
                 if mode == "thinking":
                     self.assertEqual(saved["chat_options"], {"thinking": True, "max_tokens": 2048})
                     self.assertNotIn("private scratch", json.dumps(saved))

@@ -81,6 +81,7 @@ def test_preload_pythonpath_excludes_checkout(monkeypatch, external):
     "wrong-answer", "unstable", "wrong-alias", "truncated", "reuse-pid", "wrong-count",
     "disk", "socket-left", "unclean-exit", "stop-timeout", "worker-kill", "nanobind",
     "sigterm-exit", "wrong-engine", "wrong-api", "daemon-leak", "old-plugin",
+    "daemon-atexit", "daemon-timeout",
 ])
 def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
     model = tmp_path / "model"
@@ -123,6 +124,15 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
         proc = SimpleNamespace(pid=100 + index, returncode=None)
         proc.poll = lambda: proc.returncode
         if index == 0:
+            def stop_owner(timeout):
+                assert proc.terminated
+                if fault == "daemon-timeout":
+                    raise probe.subprocess.TimeoutExpired(command, timeout)
+                shutdown(proc)
+                return proc.returncode
+
+            proc.terminate = lambda: setattr(proc, "terminated", True)
+            proc.wait = stop_owner
             assert command[:3] == ["vllm", "preload", "--model"] and "--load-format" not in command
             for rank, path in enumerate(paths):
                 path.touch()
@@ -136,6 +146,9 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
                       file=stdout)
                 if fault == "daemon-leak":
                     print("nanobind: leaked 4 instances!", file=stdout)
+                if fault == "daemon-atexit":
+                    print("Exception ignored in atexit callback: <bound method finalize._exitfunc>", file=stdout)
+                    print("SystemExit: 143", file=stdout)
             else:
                 proc.returncode = 1
         else:
@@ -205,12 +218,15 @@ def test_two_serial_clients_one_live_daemon(monkeypatch, tmp_path, fault):
                              "message": {"content": text}}]}
 
     def check_group(pid, sig):
-        assert pid in (101, 102) and sig == 0
+        assert pid in (100, 101, 102) and sig == 0
         raise ProcessLookupError
 
     monkeypatch.setattr(os, "killpg", check_group, raising=False)
     monkeypatch.setattr(probe.subprocess, "Popen", launch)
-    monkeypatch.setattr(probe, "terminate_owned_group", shutdown)
+    def emergency(proc, grace=None):
+        assert fault is not None
+        shutdown(proc, grace)
+    monkeypatch.setattr(probe, "terminate_owned_group", emergency)
     monkeypatch.setattr(probe.suite, "terminate_owned_group", shutdown)
     monkeypatch.setattr(probe.suite, "wait_ready", ready)
     monkeypatch.setattr(probe.suite, "chat", chat)

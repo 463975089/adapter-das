@@ -1443,9 +1443,19 @@ cat results/vllm-preload/reuse/summary.json
   两轮 worker 进程独立，同一 rank 的张量数相等，短算术回答正确且一致。核对服务 PID、
   别名、端口、模型、精度、TP 和 IPC 配置。客户端须正常退出，检查原始日志中的强杀、
   绑定泄漏与设备故障。只对守护进程允许预期的 SIGTERM 退出码。
+- 停止 `vllm preload` 时先给主管进程发送一次 SIGTERM。Core 负责逐个通知目标进程，
+  处理尚未完成的权重复制并等待子进程退出。不要先给整个进程组发信号，重复的 SIGTERM
+  可能在 Python 退出回调中触发第二次 SystemExit。日志出现退出回调异常时，即使主管
+  进程返回 143 也判失败。控制器仅在异常或超时时清理本次拥有的进程组。
 - Actions 在 `results/vllm-preload/workflow-summary.json` 写入复核结果。缺少日志、
   回退到磁盘、进程异常或汇总与日志不符均判失败。此项只验证权重复用与短答，
   模型精度和双图调度另按对应门槛验收。
+
+### 预热耗尽生成预算
+
+当预热已经收到完整 HTTP 回复但 `finish_reason=length` 时，`errors.warmup` 记录截断原因，
+`gates.warmup` 和总结果均为 FAIL。服务仍存活时，继续检查后续请求并执行正常退出，
+后续通过不能抵消预热失败。MTP 指标的起点仍在预热之后。该处理不适用于网络超时或进程退出。
 
 ### 自动选择可扩展 KV 缓存
 

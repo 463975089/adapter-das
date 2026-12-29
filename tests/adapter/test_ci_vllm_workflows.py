@@ -506,6 +506,7 @@ class WorkflowTests(unittest.TestCase):
                 ("client2.log", "sharing", "sharing\nnanobind: leaked 4 instances!"),
                 ("daemon.log", "sent 430", "sent 0"),
                 ("daemon.log", "pid=100", "pid=200"),
+                ("daemon.log", "aliases)", "aliases)\nException ignored in atexit callback: finalize"),
             ):
                 path = directory / filename
                 good = path.read_text()

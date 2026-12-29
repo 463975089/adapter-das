@@ -57,6 +57,10 @@ class SuiteError(ValueError):
     pass
 
 
+class TruncatedCompletion(SuiteError):
+    """A completed HTTP response exhausted the generation budget."""
+
+
 def completion_text(response):
     try:
         choice = response["choices"][0]
@@ -66,7 +70,8 @@ def completion_text(response):
             if type(count) is not int or count < 0:
                 count = "unknown"
             status = truncation_status(choice.get("message"))
-            raise SuiteError(f"truncated completion (finish_reason=length, completion_tokens={count}, {status})")
+            raise TruncatedCompletion(
+                f"truncated completion (finish_reason=length, completion_tokens={count}, {status})")
         text = choice["message"]["content"]
         if choice["finish_reason"] != "stop" or not isinstance(text, str) or not text.strip():
             raise SuiteError("empty, incomplete or non-text completion")
@@ -1530,7 +1535,7 @@ def _same_batch_settings(first, second):
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
+             for key in (*GATES, "warmup", "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
                          "context-limit", *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
     if "context-limit" in gates or any("context_length" in arm for arm in (first, second)):
@@ -2064,7 +2069,17 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             if case.get("model_sampling"):
                 chat_options["model_sampling"] = True
             result["chat_options"] = chat_options
-            completion_text(chat(base, name, "Say hello in one short sentence.", **chat_options))
+            try:
+                chat(base, name, "Say hello in one short sentence.", **chat_options)
+            except TruncatedCompletion as exc:
+                # Keep a failed warmup fatal to acceptance, but don't discard
+                # independent probes or skip graceful teardown of a live server.
+                # Transport errors may leave live requests and still abort.
+                result["gates"]["warmup"] = "FAIL"
+                result["error"] = str(exc)
+                result.setdefault("errors", {})["warmup"] = str(exc)
+                if server.process.poll() is not None:
+                    raise
             if case.get("mtp"):
                 result["gates"]["MTP"] = "FAIL"
                 before_mtp = check_mtp(case, server, output, base, name)
