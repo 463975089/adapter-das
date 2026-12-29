@@ -488,6 +488,40 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     with self.assertRaisesRegex(suite.SuiteError, "attention"):
                         suite.runtime_evidence(case, log + invalid, {})
 
+    def test_packed_mla_requires_kv_on_every_target_and_verified_draft(self):
+        case = dict(attention_backend="FLASHMLA_SPARSE", kv_cache_dtype="fp8_ds_mla")
+        config = "Initializing a V1 LLM engine kv_cache_dtype=fp8_ds_mla\n"
+        row = "(Worker_TP0_EP0 pid=17) INFO attention | "
+        backend = "FLASHMLA_SPARSE [kv_cache=fp8_ds_mla] | model.layers."
+        target = row + "78 | " + backend + "[0-77].self_attn\n"
+        draft = row + "1 | " + backend + "[78].mtp_block.self_attn\n"
+        untagged = target.replace(" [kv_cache=fp8_ds_mla]", "")
+        suite.runtime_evidence(case, config + target, {})
+        for text in (target + untagged, untagged + target, untagged + draft, draft):
+            with self.subTest(text=text), self.assertRaisesRegex(suite.SuiteError, "attention"):
+                suite.runtime_evidence(case, config + text, {})
+        case.update(id="packed", path="local", tp=2, mtp=3, verify_mtp_attention=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            for kv in ("auto", "fp8_ds_mla"):
+                manifest.write_text(json.dumps({"schema_version": 1, "models": [dict(case, kv_cache_dtype=kv)]}))
+                if kv == "auto":
+                    with self.assertRaisesRegex(suite.SuiteError, "verify_mtp_attention"):
+                        suite.load_models(manifest)
+                else:
+                    suite.load_models(manifest)
+        prefixed = target.replace("model.layers.", "language_model.model.layers.")
+        for text in (target + draft, draft + target, prefixed + draft):
+            self.assertEqual(suite.runtime_evidence(case, config + text, {})["mtp_attention"],
+                             {"target": "FLASHMLA_SPARSE", "draft": "FLASHMLA_SPARSE"})
+        for text in (target, draft, target + untagged + draft,
+                     target + draft + untagged.replace(row, "  attention | "),
+                     target + draft + draft.replace(" [kv_cache=fp8_ds_mla]", ""),
+                     target + draft.replace("pid=17", "pid=18"), target + draft.replace("mtp_block.", ""),
+                     target + draft.replace("fp8_ds_mla", "fp8_e4m3")):
+            with self.subTest(text=text), self.assertRaisesRegex(suite.SuiteError, "attention"):
+                suite.runtime_evidence(case, config + text, {})
+
     def test_mtp_attention_requires_target_and_draft_rows(self):
         case = dict(mtp=3, verify_mtp_attention=True, attention_backend="FLASH_ATTN")
         prefix = "(Worker_TP0_EP0 pid=17) INFO [utils.py:486]   attention | "

@@ -516,16 +516,22 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
     )
     workers = {}
     tagged = False
+    packed = kv == "fp8_ds_mla"
     kind = "MTP" if mtp else "dense" if dense else "language"
     for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
         if not worker and (mtp or dense):
+            if packed and layer.search(paths):
+                raise SuiteError(f"{kind} attention requires a worker identity for packed KV")
             continue  # The existing per-worker contracts require a process identity.
         for match in layer.finditer(paths):
-            role = "draft" if match[2] or (mtp and not match[1]) else "target"
+            # Packed GLM names both models under model.layers; only the
+            # draft has mtp_block. Dense MTP uses a language_model prefix.
+            role = "draft" if match[2] or (mtp and not packed and not match[1]) else "target"
             if expected and backend != expected:
                 raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
-            if dtype and kv != "auto" and dtype != kv:
-                raise SuiteError(f"{kind} attention {role} expected KV {kv}, observed {dtype}")
+            require_tag = packed and (role == "target" or mtp)
+            if (dtype or require_tag) and kv != "auto" and dtype != kv:
+                raise SuiteError(f"{kind} attention {role} expected KV {kv}, observed {dtype or 'auto'}")
             if role == "target" and dtype:
                 tagged = True
             workers.setdefault(worker, {})[role] = backend
@@ -1869,11 +1875,11 @@ def load_models(path):
             "mtp" in model or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
         ):
             raise SuiteError(f"verify_dense_attention requires an explicit dense backend without MTP: {mid}")
-        if model.get("verify_mtp_attention") and (
-            "mtp" not in model
-            or model.get("attention_backend") not in ("FLASH_ATTN", "TRITON_ATTN")
-        ):
-            raise SuiteError(f"verify_mtp_attention requires MTP and an explicit dense backend: {mid}")
+        if model.get("verify_mtp_attention"):
+            backend = model.get("attention_backend")
+            packed = backend == "FLASHMLA_SPARSE" and model.get("kv_cache_dtype") == "fp8_ds_mla"
+            if "mtp" not in model or (backend not in ("FLASH_ATTN", "TRITON_ATTN") and not packed):
+                raise SuiteError(f"verify_mtp_attention requires MTP and a dense or packed sparse backend: {mid}")
         if (model.get("attention_backend") == "FLASHMLA_SPARSE"
                 and model.get("kv_cache_dtype") == "fp8_e5m2"):
             raise SuiteError(f"packed sparse MLA does not encode E5M2: {mid}")
