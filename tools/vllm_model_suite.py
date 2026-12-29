@@ -527,7 +527,7 @@ def _vllm_c_priorities(line, operators):
     return result
 
 
-def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
+def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla=False):
     """Check Core's language layer inventory, independent of CLI and prefill selection."""
     table = re.compile(
         r"^(?:\(((?:Worker|EngineCore)\S* pid=\d+)\)[^\r\n]*?)?[ \t]*\battention[ \t]*\|[ \t]*[1-9]\d*[ \t]*\|"
@@ -545,14 +545,21 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto"):
     kind = "MTP" if mtp else "dense" if dense else "language"
     for worker, backend, dtype, paths in table.findall(re.sub(r"\x1b\[[0-9;]*m", "", log)):
         if not worker and (mtp or dense):
-            if packed and layer.search(paths):
-                raise SuiteError(f"{kind} attention requires a worker identity for packed KV")
+            if (packed or dense_mla) and layer.search(paths):
+                raise SuiteError(f"{kind} attention requires a worker identity for MLA")
             continue  # The existing per-worker contracts require a process identity.
         for match in layer.finditer(paths):
-            # Packed GLM names both models under model.layers; only the
-            # draft has mtp_block. Dense MTP uses a language_model prefix.
-            role = "draft" if match[2] or (mtp and not packed and not match[1]) else "target"
-            if expected and backend != expected:
+            # Both packed GLM and dense DeepSeek MLA put the target under
+            # model.layers and the draft under mtp_block. Hybrid MTP uses
+            # language_model to distinguish the target instead.
+            hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
+            role = "draft" if match[2] or hybrid_draft else "target"
+            if dense_mla:
+                if backend not in ("FLASHMLA", "TRITON_MLA") or dtype not in ("", "bfloat16"):
+                    raise SuiteError("DCP requires dense BF16 MLA on target and draft")
+                if expected is None:
+                    expected = backend  # Auto selection must agree across every subsequent row.
+            if (dense_mla or expected) and backend != expected:
                 raise SuiteError(f"{kind} attention {role} expected {expected}, observed {backend}")
             require_tag = packed and (role == "target" or mtp)
             if (dtype or require_tag) and kv != "auto" and dtype != kv:

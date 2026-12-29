@@ -7,6 +7,16 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- **稠密 MLA 优先实测本机 FlashMLA**。适用的模型和卡型使用官方参数
+  `--attention-backend FLASHMLA`，含 DeepSeek R1 的 TP、EP、DCP2 和 MTP3。
+  `TRITON_MLA` 作为原生对照单独运行。禁止把 Triton 的结果写成 FlashMLA 通过。
+  按本机算子检查 KV 格式、页长、分片、LSE 和多 token 解码。当前稠密 DCP2
+  使用 BF16 计算和默认 BF16 KV。遇到不支持的组合，记录限制与复现命令。
+- 检查同一服务、同一 Worker 的主干及启用的 MTP 层表，核对实际后端与显式请求。
+  保持官方自动选择与总控语义。不得按模型名强制切换。预填充显示 `FLASH_ATTN`、
+  仅导入本地包或仅捕获图均不足以证明解码命中。另验真实请求和图调度。
+  稀疏 MLA 独立验证 `--attention-backend FLASHMLA_SPARSE`，不得混用两类 KV 布局。
+
 - **AITER MoE 自动选路是强制要求**。普通路径的 `--moe-backend aiter` 只指定本地
   AITER。不得按模型名或精度写死内部方案。主干、草稿与其他模型统一按生效配置、
   实际卡型、分片维度和 token 数调用 `aiter.moe.get_aiter_moe_config`，首次查询
@@ -1026,11 +1036,14 @@ L2 保留原有四道门，另记实际执行后端、题集、并行配置和�
 稠密 MLA 还要测试长前缀分块。显式指定与自动选择原生 TRITON_MLA 时，
 若 KV B 投影使用 CT W8A8，输入应保留浮点类型直到投影自行量化。
 用总开关开启和关闭两种状态检查，不能替换第三方后端或改动原本的浮点投影。
-对独占的单机 Python 服务，验证 BF16 计算、TRITON_MLA、TP2/4/8 同规模 EP、
+对独占的单机 Python 服务，验证 BF16 计算和 KV、稠密 MLA、TP2/4/8 同规模 EP、
 DCP2 和 MTP3 的长后缀。保留访问日志、默认图策略和 `--cudagraph-metrics`，
 DP、PP、PCP 均为 1，开启前缀缓存和分块预填充。R1 W4A8 V2 的实测命令见
 [CI 门禁](../../docs/frameworks/vllm-ci-gates.md#dcp2-稠密-mla-的长后缀与-mtp3)，
-这份权重须显式指定 V2_6 分词器和官方 R1 工具模板。八卡 AITER 组执行
+这份权重使用 V2_6 分词器和官方 R1 工具模板，直接给出模板路径。
+优先测本地 `--attention-backend FLASHMLA`，原生 `TRITON_MLA` 单独对照。
+按同一 Worker 的主干和 MTP 层表验证实际后端与显式请求一致，禁止用预填充日志或
+一个后端的通过记录代替另一个。八卡 AITER 组执行
 `python -m tools.vllm_prefix_probe --model /model/DeepSeek-R1-0528-W4A8-V2 --dcp-long-suffix dcp-server.log --tp 8 --expected-moe-backend aiter`。
 其他组按服务首个别名或模型路径及实际 TP 调整，仅显式约束 MoE 配置时传后端。
 两种后缀各测四次，核对设备命中、实际计算量、同输入输出 ID 和三位置草稿计数。

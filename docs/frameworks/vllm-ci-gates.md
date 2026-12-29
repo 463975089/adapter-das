@@ -801,26 +801,31 @@ CI 还会核对服务回显的输入 ID 与长度。若追加请求复用了预�
 
 ### DCP2 稠密 MLA 的长后缀与 MTP3
 
-在独占的单机 Python 服务上验证 BF16 计算、TRITON_MLA、TP 与 EP 同规模、
+在独占的单机 Python 服务上验证 BF16 计算和 KV、稠密 MLA、TP 与 EP 同规模、
 DCP2 和 MTP3。TP 可选 2、4、8，探针默认 8。DP、PP、PCP 均为 1，不接外部 KV。
 保留默认前缀缓存、分块预填充、访问日志和图策略。以下以八卡 R1 W4A8 为例。
-此处 V2 权重须搭配 V2_6 的分词器。将 `VLLM_SRC` 改成配套的 vLLM 0.36 源码目录，
-从中读取官方工具模板。在 Adapter 根目录执行，使用新的日志文件，整个探测期间
-不要发送其他推理请求。
+此处 V2 权重使用 V2_6 分词器。该分词器的默认模板不会传入工具定义，故显式使用
+vLLM 0.36 的 R1 模板。下面两条命令都在 Adapter 根目录执行，假设配套源码在同级
+`vllm` 目录。源码位置不同时只需修改 `--chat-template` 的文件路径。
+使用新日志文件，探测期间不要发送其他推理请求。
 
 ```bash
-VLLM_SRC=/path/to/vllm
 vllm serve /model/DeepSeek-R1-0528-W4A8-V2 \
   --tokenizer /model/DeepSeek-R1-0528-W4A8-V2_6 \
   -tp 8 --decode-context-parallel-size 2 --enable-expert-parallel \
   --max-model-len 16384 --max-num-seqs 64 \
-  --attention-backend TRITON_MLA --moe-backend aiter \
+  --attention-backend FLASHMLA --moe-backend aiter \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --reasoning-parser deepseek_r1 --enable-auto-tool-choice --tool-call-parser deepseek_v3 \
-  --chat-template "$VLLM_SRC/examples/tool_chat_template_deepseekr1.jinja" \
+  --chat-template ../vllm/examples/tool_chat_template_deepseekr1.jinja \
   --model-loader-extra-config '{"enable_multithread_load":true}' \
   --host 127.0.0.1 --cudagraph-metrics > dcp-server.log 2>&1
 ```
+
+验证原生 Triton 对照时，单独重启服务，只将 `FLASHMLA` 改为 `TRITON_MLA`，
+两轮分别保存日志与结果。探针从同一 Worker 的主干和 MTP 层表核对实际后端，
+同时检查显式指定的服务参数。未指定时以层表为准。MLA 预填充使用的
+`FLASH_ATTN` 不能证明解码使用了 `FLASHMLA`。
 
 服务就绪后，在同一目录另开终端执行。使用自定义端口时给探针加相同的
 `--port`。设置服务别名时，`--model` 填第一个别名。
@@ -1044,6 +1049,19 @@ HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=
 ```
 
 仅 AITER 专项指定 `HCU_AITER_AR=1`，不能同时开启 `VLLM_BATCH_INVARIANT=1`。
+普通 TP AllReduce 启用后默认只把不超过 8 MiB 的输入送给 AITER 判断，
+常规服务省略 `AITER_AR_MAX_SIZE_MB`。它是供应商配置，显式设置会改变其准入上限。
+保留原生拓扑、精度和布局检查。超出分发上限时继续沿用官方回退链。
+总控 `VLLM_HCU_USE_CUSTOM_OPS=0`、`HCU_DISABLE_OPS=aiter_ar` 或
+`VLLM_ROCM_USE_AITER_CUSTOM_AR=0` 均可否决启用。MoE 后端与 TP 归约独立。
+可在两张空闲卡上单独验证 8 MiB 前后各 16 字节的选路、结果与图重放。
+
+```bash
+HCU_AITER_AR=1 python -B -m torch.distributed.run --standalone --nproc-per-node=2 \
+  -m tools.vllm_ar_probe --adapter
+```
+
+四卡 `tools.vllm_tp_reduction` 的判定如下。
 检查 `TP_REDUCTION` 行中的后端、四个 rank 的调用数、重放次数及比较元素数。
 AITER 组要求 `backend=AITER_CUSTOM`，每个 rank 的 `pynccl_calls` 均为 0。
 总控或算子关闭、通信器不可用、未实际调用或回退均不能计为通过。

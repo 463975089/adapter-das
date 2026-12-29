@@ -248,7 +248,7 @@ class PrefixProbeTests(unittest.TestCase):
 
 class LongSuffixTests(unittest.TestCase):
     @staticmethod
-    def startup(**overrides):
+    def startup(*, attention="TRITON_MLA", **overrides):
         opts = dict(model="test", served_model_name=["r1"], tensor_parallel_size=2, enable_expert_parallel=True,
                     decode_context_parallel_size=2, cudagraph_metrics=True, moe_backend="aiter",
                     speculative_config=dict(method="mtp", num_speculative_tokens=3))
@@ -260,14 +260,16 @@ class LongSuffixTests(unittest.TestCase):
                 "(v0.36.0+dtk) with config: model='test', speculative_config=SpeculativeConfig(method='mtp', "
                 "model='test', num_spec_tokens=3), dtype=torch.bfloat16, max_seq_len=16384, tensor_parallel_size=2, "
                 "pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=2, "
-                "dcp_comm_backend=ag_rs, "
+                "dcp_comm_backend=ag_rs, kv_cache_dtype=auto, "
                 "enforce_eager=False, served_model_name=r1, enable_prefix_caching=True, enable_chunked_prefill=True, "
                 "compilation_config={'prefill_cudagraph_capture_token_sizes': [8, 216, 224, 352]}, "
                 "kernel_config=KernelConfig(moe_backend='aiter')\n"
                 "(Worker pid=13) INFO 12-27 12:00:01 [parallel_state.py:2511] rank 0 in world size 2 is assigned "
                 "as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank 0, EPLB rank N/A\n"
-                "(Worker_TP0_DCP0_EP0 pid=13) INFO attention | 61 | TRITON_MLA | "
+                f"(Worker_TP0_DCP0_EP0 pid=13) INFO attention | 61 | {attention} | "
                 "model.layers.[0-60].self_attn.mla_attn\n"
+                f"(Worker_TP0_DCP0_EP0 pid=13) INFO attention | 1 | {attention} | "
+                "model.layers.[61].mtp_block.self_attn.mla_attn\n"
                 "(Worker_TP1_DCP1_EP1 pid=14) INFO model loaded\n"
                 "Graph capturing finished in 2 secs\nINFO:     Started server process [11]\n")
 
@@ -349,6 +351,32 @@ class LongSuffixTests(unittest.TestCase):
         for fault in ("none", "padding", "decode", "computed"):
             with self.subTest(fault=fault):
                 self.assertEqual(self.replay(fault)[0]["verdict"], "FAIL")
+
+    def test_long_suffix_dense_mla_matches_target_and_draft(self):
+        for attention in ("FLASHMLA", "TRITON_MLA"):
+            with self.subTest(attention=attention):
+                result, _ = self.replay(startup=dict(attention=attention, attention_backend=attention))
+                self.assertEqual(result["verdict"], "PASS")
+                self.assertEqual(result["launch"]["attention"], attention)
+        raw = self.startup(attention="FLASHMLA", attention_backend="FLASHMLA")
+        auto = self.startup(attention="FLASHMLA")
+        self.assertEqual(probe._dcp_launch(auto, "r1", 8000, 2, "aiter")["attention"], "FLASHMLA")
+        for wrong in (
+            auto.replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+            self.startup(kv_cache_dtype="fp8_e5m2"),
+            raw.replace("kv_cache_dtype=auto", "kv_cache_dtype=fp8_e4m3"),
+            raw.replace("61 | FLASHMLA", "61 | TRITON_MLA"),
+            raw.replace(" 1 | FLASHMLA", " 1 | TRITON_MLA"),
+            raw.replace("FLASHMLA", "FLASHMLA_SPARSE"),
+            raw.replace("FLASHMLA", "FLASH_MLA"),
+            raw.replace("61 | FLASHMLA", "61 | FLASHMLA [kv_cache=fp8_e5m2]"),
+            raw.replace("model.layers.[0-60]", "model.layers.[0-60].mtp_block"),
+            raw.replace("mtp_block.", ""),
+            raw.replace("pid=13) INFO attention | 1", "pid=14) INFO attention | 1"),
+            raw.replace("'attention_backend': 'FLASHMLA'", "'attention_backend': 'TRITON_MLA'"),
+        ):
+            with self.subTest(raw=wrong), self.assertRaises(ValueError):
+                probe._dcp_launch(wrong, "r1", 8000, 2, "aiter")
 
     def test_long_suffix_decode_budget(self):
         # The prefill yields one token. The last verification can be trimmed,

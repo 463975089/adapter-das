@@ -211,15 +211,19 @@ def _dcp_launch(log, model, port, tp, backend):
     depth = options.get("async_scheduling_depth", 2)
     if type(depth) is not int or depth < 2:
         raise ValueError("invalid async scheduling depth")
-    suite.runtime_evidence(dict(attention_backend="TRITON_MLA", expected_dtype="bfloat16", rust=False), text, {})
-    # A DeepSeek draft names mtp_block.self_attn. Require a target row too.
-    if not re.search(r"\battention\s*\|\s*[1-9]\d*\s*\|\s*TRITON_MLA\b[^\n]*\|[^\n]*"
-                     r"model\.layers\.(?:\d+|\[[^\]]+\])\.self_attn\b", text):
-        raise ValueError("missing dense target TRITON_MLA layer")
+    suite.runtime_evidence(dict(expected_dtype="bfloat16", rust=False), text, {})
+    kv = re.findall(r"\bkv_cache_dtype=([^,\s)]+)", config)
+    if kv not in (["auto"], ["bfloat16"]) or options.get("kv_cache_dtype", "auto") not in ("auto", "bfloat16"):
+        raise ValueError("DCP dense MLA probe requires auto or BF16 KV")
+    # Resolve automatic selection from the actual target and MTP layer table.
+    # An explicit CLI request must agree with both rows, including the draft.
+    attention = suite._attention_evidence(
+        text, options.get("attention_backend"), mtp=True, dense_mla=True,
+    )
     return dict(vllm=version, tp=tp, ep=tp, dcp=2, workers=len(groups["worker_pids"]),
                 dcp_comm_backend=groups["dcp_comm_backend"], max_seq_len=int(limit[1]),
                 max_in_flight=1 if options.get("async_scheduling") is False else depth,
-                frontend="python", dtype="bfloat16", attention="TRITON_MLA",
+                frontend="python", dtype="bfloat16", attention=attention["target"],
                 requested_moe_backend=requested, configured_moe_backend=resolved[0] if len(resolved) == 1 else None,
                 prefill_sizes=suite._engine_prefill_sizes([config]))
 
