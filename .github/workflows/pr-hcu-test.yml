@@ -467,6 +467,8 @@ jobs:
         # + manifest collect 30min）；暖缓存时全车 ~20-30 分钟，上限只裁剪冷容器
         timeout-minutes: 300
         env:
+          L1_COVERAGE_ROOT: ${{ vars.L1_COVERAGE_ROOT || '/public/home/zhangang/za_coverage_model' }}
+          ZA_MODEL: ${{ vars.L1_COVERAGE_MODEL || '/public/home/zhangang/coverage-model/hf' }}
           # 上一步的选集；文件不存在时 kernels 段跑全量（与 nightly 相同）
           L1_AFFECTED_FILE: ${{ runner.temp }}/l1_affected.txt
         # 容器里只有分到的那张卡，编号固定为 0；直接传 0，跳过 rocm-smi 的空闲卡探测。
