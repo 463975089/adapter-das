@@ -102,19 +102,7 @@ TORCH_TAG="$("$PY" -c 'import re, torch; print("torch" + "".join(re.findall(r"\d
 DAS_PLATFORM_TAG="dtk${DTK_TAG}.${TORCH_TAG}"
 export DAS_PLATFORM_TAG
 
-if (( WITH_VLLM )); then
-    VLLM_TARGETS="${VLLM_AMDGPU_TARGETS:-${AMDGPU_TARGETS:-}}"
-    : "${VLLM_TARGETS:?set VLLM_AMDGPU_TARGETS or AMDGPU_TARGETS for a reproducible vLLM build}"
-    export ROCM_PATH="${ROCM_PATH:-/opt/dtk}"
-    export DTKROOT="${DTKROOT:-$ROCM_PATH}"
-    if [[ -x "$ROCM_PATH/aillvm/bin/clang++" ]]; then
-        LLVM_ROOT="$ROCM_PATH/aillvm"
-        export PYTORCH_NVCC="${PYTORCH_NVCC:-$LLVM_ROOT/bin/clang++ -x hip --rocm-path=$ROCM_PATH --rocm-device-lib-path=$LLVM_ROOT/amdgcn/bitcode}"
-    fi
-    AMDGPU_TARGETS="$VLLM_TARGETS" "$PY" "$ROOT/third_party/vllm/build.py" "${VLLM_ARGS[@]}"
-fi
-
-# one stamp for both wheels: <YYMMDDHHMM>.g<commit6>[.<host><version>];
+# one stamp for all wheels: <YYMMDDHHMM>.g<commit6>[.<host><version>];
 # --no-stamp keeps the ABI platform label but drops the per-build suffix.
 # The host/version part is present only on a release line whose
 # ci/line_card.json sets "kind": "release" (governance §7.5), e.g.
@@ -147,6 +135,18 @@ fi
 LOCAL_SUFFIX="${DAS_PLATFORM_TAG}${DAS_BUILD_STAMP:+.$DAS_BUILD_STAMP}"
 KERNEL_BUILD_VERSION="${VERSION%%+*}+${LOCAL_SUFFIX}"
 ADAPTER_BUILD_VERSION="${ADAPTER_VERSION%%+*}+${LOCAL_SUFFIX}"
+
+if (( WITH_VLLM )); then
+    VLLM_TARGETS="${VLLM_AMDGPU_TARGETS:-${AMDGPU_TARGETS:-}}"
+    : "${VLLM_TARGETS:?set VLLM_AMDGPU_TARGETS or AMDGPU_TARGETS for a reproducible vLLM build}"
+    export ROCM_PATH="${ROCM_PATH:-/opt/dtk}"
+    export DTKROOT="${DTKROOT:-$ROCM_PATH}"
+    if [[ -x "$ROCM_PATH/aillvm/bin/clang++" ]]; then
+        LLVM_ROOT="$ROCM_PATH/aillvm"
+        export PYTORCH_NVCC="${PYTORCH_NVCC:-$LLVM_ROOT/bin/clang++ -x hip --rocm-path=$ROCM_PATH --rocm-device-lib-path=$LLVM_ROOT/amdgcn/bitcode}"
+    fi
+    AMDGPU_TARGETS="$VLLM_TARGETS" "$PY" "$ROOT/third_party/vllm/build.py" "${VLLM_ARGS[@]}"
+fi
 
 # pin check: _pin.py is the build-time interlock source, ci/l0_gate re-checks
 EXPECTED_PIN="sgl-kernel==${VERSION%%+*}"

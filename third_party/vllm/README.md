@@ -25,6 +25,7 @@ python -m pip show wheel >/dev/null || python -m pip install --no-deps "wheel==0
 python -m pip show setuptools-scm >/dev/null || python -m pip install --no-deps setuptools-scm
 python -m pip show setuptools-rust >/dev/null || python -m pip install --no-deps setuptools-rust
 python -m pip show ninja >/dev/null || python -m pip install --no-deps ninja
+python -m pip show auditwheel >/dev/null || python -m pip install auditwheel patchelf
 python -c 'import torch; print(torch.__version__, torch.version.hip); assert torch.version.hip'
 cmake --version
 ninja --version
@@ -83,8 +84,23 @@ python third_party/vllm/build.py --check-source --mirror "$PWD/../vllm-mirror"
 bash packaging/build.sh --with-vllm --vllm-mirror="$PWD/../vllm-mirror"
 ```
 
+vLLM 构建先产出带戳的 `linux_x86_64` wheel。manylinux 修复是独立的系统相关步骤：
+在 glibc 2.28 的 Rocky 8 DTK 容器里 `source /opt/dtk/env.sh` 后运行
+`bash third_party/vllm/repair_manylinux.sh dist/vllm-*.whl`，生成
+`dist/vllm-0.36.0+dtk2610.torch2130.<stamp>-cp312-cp312-manylinux_2_28_x86_64.whl`
+并移除原始 wheel。排除项复用 torch HCU wheel 的 reviewed manylinux 清单。
+
 从无 Git 元数据的 Adapter 源码归档构建时，在构建命令末尾加 `--no-stamp`。
-此参数只去掉 Adapter 和配套内核的时间与提交后缀。Rust 前端与 vLLM 共用 DTK 和 PyTorch 版本标签。
+此参数去掉 Adapter、配套内核和 vLLM wheel 的时间与提交后缀；Rust 前端与 vLLM
+共用 DTK 和 PyTorch 版本标签。
+
+没有 GitHub Actions 时，在任意 Linux DTK 容器、仓库根目录运行
+`bash third_party/vllm/build_wheel.sh`：脚本安装 torch/AICC/Rust 1.95.0、
+配置 rsproxy-sparse Cargo 源并只调用 `third_party/vllm/build.py` 产出 raw vLLM
+wheel，不构建 adapter/sgl-kernel，也不做系统相关的 manylinux 修复。
+Rocky 8 上脚本发现缺少 Perl IPC::Cmd 时会自动 `dnf install -y perl-IPC-Cmd`；
+随后按上面的 `repair_manylinux.sh` 步骤单独修复 manylinux。可用 `VLLM_MIRROR`
+指定本地 vLLM 源码镜像，用 `DAS_BUILD_STAMP` 固定版本戳。
 
 ## 4. 验证产物并安装
 

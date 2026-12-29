@@ -22,6 +22,19 @@ class ThirdPartyVllmTests(unittest.TestCase):
         self.assertRegex(lock["patched_tree"], r"^[a-f0-9]{40}$")
         self.assertTrue(build.checked_patch(target, lock, build.PATCH))
 
+    def test_wheel_version_uses_shared_build_stamp(self):
+        with patch.dict(os.environ, {
+            "DAS_PLATFORM_TAG": "dtk2610.torch2130",
+            "DAS_BUILD_STAMP": "2612281400.g81afaa",
+        }, clear=True):
+            self.assertEqual(
+                build.wheel_version({"version": "0.36.0"}),
+                "0.36.0+dtk2610.torch2130.2612281400.g81afaa",
+            )
+        with patch.dict(os.environ, {"DAS_PLATFORM_TAG": "dtk2610.torch2130"}, clear=True):
+            self.assertEqual(build.wheel_version({"version": "0.36.0"}),
+                             "0.36.0+dtk2610.torch2130")
+
     def test_invalid_inputs_stop_before_fetch(self):
         target = json.loads((build.ROOT / "ci/line_card.json").read_text())["targets"]["vllm"]
         with TemporaryDirectory() as tmp, patch.object(subprocess, "Popen", side_effect=AssertionError):

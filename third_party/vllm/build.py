@@ -49,6 +49,12 @@ def checked_patch(target, lock, path):
     return data
 
 
+def wheel_version(target):
+    version = target["version"] + "+" + os.environ["DAS_PLATFORM_TAG"].strip().strip(".")
+    stamp = os.environ.get("DAS_BUILD_STAMP", "").strip().strip(".")
+    return f"{version}.{stamp}" if stamp else version
+
+
 def prepare(src, target, mirror=None, *, lock_path=LOCK, patch_path=PATCH):
     """Fetch only upstream. Check the exact bytes applied and the complete tree."""
     lock = json.loads(lock_path.read_text())
@@ -129,7 +135,7 @@ def main():
         with TemporaryDirectory(prefix="vllm-check-") as folder:
             prepare(Path(folder), target, mirror)
         return
-    version = target["version"] + "+" + os.environ["DAS_PLATFORM_TAG"]
+    version = wheel_version(target)
     env = build_environment(version)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)

@@ -48,7 +48,9 @@ jobs:
     # 在本 job 里从 nightly 归档安装。候选镜像在 registry 内固定，
     # 换镜像只影响工具链版本，不改变版本戳规则。
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-ubuntu22.04-py3.12
+      # vLLM wheel 必须标成 manylinux_2_28；Ubuntu 22.04 的 glibc 2.35
+      # 会产生 too-recent symbols，因此整条 wheel 构建统一用 Rocky 8 (glibc 2.28)。
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
 
     env:
       PYPI_URL: ${{ vars.PYPI_URL }}
@@ -109,32 +111,6 @@ jobs:
             -i "${PYPI_URL}/nightly/dtk${DTK_VER}/+simple/" \
             --trusted-host "${PYPI_HOST}"
 
-      - name: Prepare vLLM build toolchain
-        if: steps.vllm_changes.outputs.build_vllm == '1'
-        run: |
-          set -euo pipefail
-          # 官方 vLLM 的 HCU 联编需要 AI LLVM 22 与 Rust 1.95.0。基础镜像里只有
-          # 旧版 Rust；仅在本次确实要构建 vLLM 时补装，正常双包构建不受影响。
-          if [[ ! -x /opt/dtk/aillvm/bin/clang++ ]]; then
-            : "${RESOURCE_SERVER_URL:?RESOURCE_SERVER_URL is required to install AI LLVM}"
-            wget -q "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh" -O /tmp/hcu_llvm_installer.sh
-            bash /tmp/hcu_llvm_installer.sh
-            rm -f /tmp/hcu_llvm_installer.sh
-          fi
-          export CARGO_HOME="$HOME/.cargo"
-          export RUSTUP_HOME="$HOME/.rustup"
-          if [[ ! -x "${CARGO_HOME}/bin/rustup" ]]; then
-            wget -q -O /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
-            chmod +x /tmp/rustup-init
-            /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0
-            rm -f /tmp/rustup-init
-          fi
-          echo "CARGO_HOME=${CARGO_HOME}" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=${RUSTUP_HOME}" >> "$GITHUB_ENV"
-          echo "RUSTUP_TOOLCHAIN=1.95.0" >> "$GITHUB_ENV"
-          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
-          python3 -m pip install --no-cache-dir "setuptools>=78.1.1,<81" "wheel==0.45.1" setuptools-scm setuptools-rust
-
       # AMDGPU_TARGETS 由基础镜像/runner 环境提供，setup_hip.py 会为其中
       # 每个目标生成 --offload-arch；--no-stamp/时间戳由 build.sh 统一管理。
       # vLLM 的 HCU patch 只支持 gfx928;gfx92a;gfx936;gfx938;gfx946，不能继承
@@ -146,12 +122,20 @@ jobs:
         run: |
           if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
           if [[ "${BUILD_VLLM}" == "1" ]]; then
-            bash packaging/build.sh --with-vllm
+            bash third_party/vllm/build_wheel.sh
+            export DAS_BUILD_STAMP="$(cat dist/.das_build_stamp)"
+            bash packaging/build.sh
           else
             bash packaging/build.sh
           fi
           echo "=== wheels ==="
           ls -lh dist/*.whl
+
+      # manylinux 修复依赖 glibc 2.28 构建环境，单独执行；脚本替换 dist 中的 vLLM 本体。
+      - name: Repair vLLM wheel for manylinux_2_28
+        if: steps.vllm_changes.outputs.build_vllm == '1'
+        run: |
+          bash third_party/vllm/repair_manylinux.sh dist/vllm-*.whl
 
       - name: Upload nightly
         env:
