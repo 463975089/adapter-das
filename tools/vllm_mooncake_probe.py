@@ -40,24 +40,93 @@ _DSPARK_WORKER = (
     r"\(Worker_DP(?P<dp>0|[1-9][0-9]*)_EP(?P=dp) pid=(?P<pid>[1-9][0-9]*)\) "
     r"INFO [0-9:., -]+\[mooncake_layer_split\.py:[0-9]+\] DSpark Mooncake "
 )
-_DSPARK_LAYOUT = re.compile(
-    _DSPARK_WORKER + r"groups producer=False rank=0 draft=\(([0-9, ]+)\) main=\(([0-9, ]+)\)"
-)
+_GROUP_IDS = r"(?:0|[1-9]\d*)(?:, *(?:0|[1-9]\d*))*,?"
+_CACHE_GROUPS = rf"draft=\((?P<draft>{_GROUP_IDS})\) main=\((?P<main>{_GROUP_IDS})\)"
+_DSPARK_LAYOUT = re.compile(_DSPARK_WORKER + r"groups producer=False rank=0 " + _CACHE_GROUPS)
+_TRANSFER_KEY = r"(?P<key>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
 _DSPARK_RECEIPT = re.compile(
-    _DSPARK_WORKER + r"received req=chatcmpl-(?P<key>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"
+    _DSPARK_WORKER + r"received req=chatcmpl-" + _TRANSFER_KEY +
     r"-[0-9a-f]{8} transfer=xfer-(?P=key) draft_pages=\{(?P<pages>[0-9:, ]+)\} bytes=(?P<size>[1-9][0-9]*)"
 )
+_SCHEDULER = r"\(EngineCore(?:_DP(?P<dp>0|[1-9]\d*))? pid=(?P<pid>[1-9]\d*)\) INFO [0-9:., -]+"
+_CACHE_READY = re.compile(_SCHEDULER + r"\[kv_cache_utils\.py:\d+\] GPU KV cache size: ")
+_DRAFT_WINDOW = re.compile(
+    _SCHEDULER + r"\[mooncake_layer_split\.py:\d+\] DSpark Mooncake window "
+    r"producer=(?P<producer>True|False) transfer=xfer-" + _TRANSFER_KEY +
+    r" group=(?P<group>0|[1-9]\d*) context_tokens=(?P<context>[1-9]\d*) "
+    r"logical_pages=\[(?P<start>0|[1-9]\d*),(?P<end>[1-9]\d*)\) block_size=(?P<block>[1-9]\d*)"
+)
+_PREFILL_LAYOUT = re.compile(
+    r"\((?:Worker(?:_PCP\d+)?(?:_TP\d+)?(?:_EP\d+)?|EngineCore) pid=[1-9]\d*\) "
+    r"INFO [0-9:., -]+\[mooncake_layer_split\.py:\d+\] DSpark Mooncake groups producer=True "
+    r"rank=\d+ " + _CACHE_GROUPS
+)
 
 
-def dspark_receipt_window(before: str, after: str, *, expected_requests: int, expected_decode_engines: int):
-    """Check completed D-side requests independently of producer RDMA submissions."""
+def _cache_layout(match):
+    draft, main = (tuple(map(int, s.rstrip(",").split(","))) for s in match.group("draft", "main"))
+    if sorted(draft + main) != list(range(len(draft) + len(main))):
+        raise ValueError("inconsistent DSpark cache group layout")
+    return draft, main
+
+
+def _snapshot_parts(before, after):
+    if not before.endswith("\n") or not after.startswith(before) or not after.endswith("\n"):
+        raise ValueError("expected complete, append-only DSpark log snapshots")
+    return tuple(re.sub(r"\x1b\[[0-9;]*m", "", part) for part in (before, after[len(before):]))
+
+
+def _dspark_windows(baseline, delta, *, producer, engines):
+    """Index the scheduler's logical windows within a single endpoint capture."""
+    owners, layouts, windows = {}, set(), {}
+    for line in baseline.splitlines():
+        owner = _CACHE_READY.match(line.strip())
+        if owner:
+            dp = owner["dp"] or "0"
+            if owners.setdefault(dp, owner["pid"]) != owner["pid"]:
+                raise ValueError("ambiguous DSpark scheduler identity")
+        if producer and "DSpark Mooncake groups" in line:
+            match = _PREFILL_LAYOUT.fullmatch(line.strip())
+            if not match:
+                raise ValueError("invalid DSpark producer layout")
+            layouts.add(_cache_layout(match))
+    if set(owners) != engines or len(set(owners.values())) != len(engines):
+        raise ValueError("missing or inconsistent DSpark scheduler set")
+    if producer:
+        if len(layouts) != 1:
+            raise ValueError("missing or inconsistent DSpark producer layout")
+        draft_groups = set(map(str, layouts.pop()[0]))
+    previous = set(re.findall(r"DSpark Mooncake window .*?transfer=xfer-(\S+)", baseline))
+    for line in delta.splitlines():
+        if "DSpark Mooncake groups" in line or _CACHE_READY.match(line.strip()):
+            raise ValueError("DSpark endpoint restarted during scoring")
+        if "DSpark Mooncake window" not in line:
+            continue
+        row = _DRAFT_WINDOW.fullmatch(line.strip())
+        if not row or row["producer"] != str(producer):
+            raise ValueError("invalid DSpark window or endpoint role")
+        dp, key = row["dp"] or "0", row["key"]
+        if owners.get(dp) != row["pid"] or key in previous:
+            raise ValueError("foreign scheduler or reused DSpark transfer")
+        length, start, end, block = map(int, row.group("context", "start", "end", "block"))
+        if start >= end or end != (length + block - 1) // block:
+            raise ValueError("invalid DSpark logical page range")
+        engine, context, groups = windows.setdefault(key, (dp, length, {}))
+        if dp != engine or length != context or row["group"] in groups:
+            raise ValueError("conflicting or duplicate DSpark group window")
+        groups[row["group"]] = (block, end - start)
+    if producer and any(groups.keys() != draft_groups for _, _, groups in windows.values()):
+        raise ValueError("incomplete DSpark producer groups")
+    return windows
+
+
+def dspark_receipt_window(before: str, after: str, *, expected_requests: int, expected_decode_engines: int,
+                          prefill_logs: tuple[str, str] | None = None):
+    """With both endpoints, require an unbroken P scheduler → D scheduler → D worker chain."""
     if (type(expected_requests) is not int or type(expected_decode_engines) is not int
             or not 0 < expected_decode_engines <= expected_requests):
         raise ValueError("expected positive request and active decode engine counts")
-    if not before.endswith("\n") or not after.startswith(before) or not after.endswith("\n"):
-        raise ValueError("expected complete, append-only DSpark log snapshots")
-    delta = re.sub(r"\x1b\[[0-9;]*m", "", after[len(before):])
-    baseline = re.sub(r"\x1b\[[0-9;]*m", "", before)
+    baseline, delta = _snapshot_parts(before, after)
     workers, layout = {}, None
     for line in baseline.splitlines():
         if "DSpark Mooncake groups" not in line:
@@ -66,18 +135,17 @@ def dspark_receipt_window(before: str, after: str, *, expected_requests: int, ex
         if not match or match["dp"] in workers or match["pid"] in workers.values():
             raise ValueError("missing or ambiguous DSpark decode worker")
         workers[match["dp"]] = match["pid"]
-        draft, main = (tuple(map(int, s.rstrip(",").split(","))) for s in match.groups()[-2:])
-        if (sorted(draft + main) != list(range(len(draft) + len(main)))
-                or layout is not None and layout != (draft, main)):
+        groups = _cache_layout(match)
+        if layout is not None and layout != groups:
             raise ValueError("inconsistent DSpark cache group layout")
-        layout = draft, main
+        layout = groups
     if set(workers) != set(map(str, range(expected_decode_engines))):
         raise ValueError("incomplete DSpark decode engine set")
 
     # The proxy's transfer UUID is the external chat request ID. Core adds
     # an eight-hex suffix to its internal request ID. Never publish either.
     previous = set(re.findall(r"DSpark Mooncake received req=\S+ transfer=xfer-(\S+)", baseline))
-    seen = set()
+    seen = {}
     pages = dict.fromkeys(map(str, layout[0]), 0)
     counts, sizes = dict.fromkeys(workers, 0), dict.fromkeys(workers, 0)
     for line in delta.splitlines():
@@ -90,19 +158,19 @@ def dspark_receipt_window(before: str, after: str, *, expected_requests: int, ex
             raise ValueError("invalid DSpark receipt or worker identity")
         if match["key"] in previous or match["key"] in seen:
             raise ValueError("duplicate DSpark request or transfer")
-        seen.add(match["key"])
-        groups = set()
+        groups = {}
         page_count = 0
         for pair in match["pages"].split(","):
             item = re.fullmatch(r"\s*([0-9]+):\s*([1-9][0-9]*)", pair)
             if not item or item[1] not in pages or item[1] in groups:
                 raise ValueError("invalid DSpark draft group or page count")
-            groups.add(item[1])
             count = int(item[2])
+            groups[item[1]] = count
             pages[item[1]] += count
             page_count += count
-        if groups != pages.keys():
+        if groups.keys() != pages.keys():
             raise ValueError("missing DSpark draft groups")
+        seen[match["key"]] = (match["dp"], groups)
         # Each registered draft page carries a nonempty block. Its actual
         # byte size depends on the checkpoint and may differ between groups.
         size = int(match["size"])
@@ -112,7 +180,27 @@ def dspark_receipt_window(before: str, after: str, *, expected_requests: int, ex
         sizes[match["dp"]] += size
     if len(seen) != expected_requests or not all(counts.values()):
         raise ValueError("unexpected DSpark request count or inactive decode engine")
-    return dict(verdict="PASS", requests=sum(counts.values()), unique_transfers=len(seen),
+    paired = {}
+    if prefill_logs is not None:
+        sends = _dspark_windows(*_snapshot_parts(*prefill_logs), producer=True, engines={"0"})
+        pulls = _dspark_windows(baseline, delta, producer=False, engines=set(workers))
+        if sends.keys() != seen.keys() or pulls.keys() != seen.keys():
+            raise ValueError("DSpark producer, consumer and receipt transfer IDs differ")
+        for key, receipt in seen.items():
+            dp, context, groups = pulls[key]
+            # PCP and DP group numbers can differ. Cached prefixes shorten the
+            # consumer tail. Compare the common boundary and D's actual pages.
+            _, boundary, available = sends[key]
+            received = {group: count for group, (_, count) in groups.items()}
+            if context != boundary or (dp, received) != receipt:
+                raise ValueError("DSpark context, decode engine or received pages disagree")
+            # A single P group may feed several D groups. Each D tail must
+            # fit in a published window of the same block size.
+            if any(not any(b == block and n >= count for b, n in available.values())
+                   for block, count in groups.values()):
+                raise ValueError("DSpark decode tail exceeds producer window")
+        paired["paired_transfers"] = len(seen)
+    return dict(**paired, verdict="PASS", requests=sum(counts.values()), unique_transfers=len(seen),
                 decode_engines=len(workers), draft_groups=list(layout[0]), draft_pages=pages,
                 draft_bytes=sum(sizes.values()), requests_per_engine=counts, draft_bytes_per_engine=sizes)
 

@@ -71,6 +71,87 @@ def _receipt(dp, index):
             "draft_pages={5: 5, 7: 5, 9: 5} bytes=280320\n")
 
 
+def _scheduler(dp=None):
+    name = "EngineCore pid=900" if dp is None else f"EngineCore_DP{dp} pid={700 + dp}"
+    return f"({name}) INFO 12-30 02:01:04 "
+
+
+def _windows(index, dp=None):
+    groups, start = ((1,), 0) if dp is None else ((5, 7, 9), 1)
+    return "".join(
+        _scheduler(dp) + f"[mooncake_layer_split.py:1894] DSpark Mooncake window producer={dp is None} "
+        f"transfer=xfer-656bc562-d0f4-4880-995f-{index:012x} group={group} "
+        f"context_tokens=171 logical_pages=[{start},6) block_size=32\n" for group in groups)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "foreign-p", "foreign-d", "wrong-dp", "wrong-pid", "ambiguous", "restarted", "rotated",
+    "reused-p", "reused-d", "partial", "wrong-role", "wrong-context", "wrong-tail", "wrong-end",
+    "missing-group", "duplicate-group", "invalid-layout", "wrong-layout", "missing-owner", "missing-p",
+    "short-p", "wrong-block",
+])
+def test_dspark_matches_both_schedulers_to_each_worker_receipt(fault):
+    ready = "[kv_cache_utils.py:1200] GPU KV cache size: 100 tokens\n"
+    p = (_scheduler() + ready + "(Worker_PCP0_EP0 pid=1010) INFO 12-30 01:41:21 "
+         "[mooncake_layer_split.py:562] DSpark Mooncake groups producer=True rank=0 draft=(1,) main=(0, 2, 3)\n")
+    d = _startup() + "".join(_scheduler(i) + ready for i in range(2))
+    sends = _windows(1) + _windows(0)
+    pulls = _windows(0, 0) + _windows(1, 1)
+    if fault == "foreign-p":
+        sends = _windows(2) + _windows(0)
+    elif fault == "foreign-d":
+        pulls = _windows(2, 0) + _windows(1, 1)
+    elif fault == "wrong-dp":
+        pulls = _windows(1, 0) + _windows(0, 1)
+    elif fault == "wrong-pid":
+        pulls = pulls.replace("pid=700", "pid=701")
+    elif fault == "ambiguous":
+        p += _scheduler().replace("pid=900", "pid=888") + ready
+    elif fault == "restarted":
+        pulls += _scheduler(0) + ready
+    elif fault == "reused-p":
+        p += _windows(1)
+    elif fault == "reused-d":
+        d += _windows(0, 0)
+    elif fault == "partial":
+        sends = sends.rstrip()
+    elif fault == "wrong-role":
+        sends = sends.replace("producer=True", "producer=False")
+    elif fault == "wrong-context":
+        sends = sends.replace("171", "172", 1)
+    elif fault == "wrong-tail":
+        pulls = pulls.replace("[1,6)", "[0,6)", 1)
+    elif fault == "wrong-end":
+        pulls = pulls.replace("[1,6)", "[2,7)", 1)
+    elif fault == "missing-group":
+        pulls = pulls.split("\n", 1)[1]
+    elif fault == "duplicate-group":
+        pulls += _windows(1, 1)
+    elif fault == "invalid-layout":
+        p = p.replace("(1,)", "(1, 1)")
+    elif fault == "wrong-layout":
+        sends = sends.replace("group=1", "group=2")
+    elif fault == "missing-owner":
+        d = d.replace(_scheduler(0) + ready, "")
+    elif fault == "missing-p":
+        sends = ""
+    elif fault == "short-p":
+        sends = sends.replace("[0,6)", "[2,6)", 1)
+    elif fault == "wrong-block":
+        sends = sends.replace("[0,6) block_size=32", "[0,11) block_size=16", 1)
+    p_end = ("" if fault == "rotated" else p) + sends.replace("INFO", "\x1b[32mINFO\x1b[0m")
+    d_end = d + pulls + _receipt(1, 1) + _receipt(0, 0)
+    opts = dict(expected_requests=2, expected_decode_engines=2, prefill_logs=(p, p_end))
+    if fault:
+        with pytest.raises(ValueError) as error:
+            probe.dspark_receipt_window(d, d_end, **opts)
+        assert "656bc562" not in str(error.value)
+    else:
+        result = probe.dspark_receipt_window(d, d_end, **opts)
+        assert result["paired_transfers"] == 2 and result["draft_pages"] == {"5": 10, "7": 10, "9": 10}
+        assert "656bc562" not in json.dumps(result)
+
+
 def test_dspark_receipts_use_only_appended_logs_without_publishing_ids():
     before = _startup(8) + _receipt(0, 99) + "warmup done\n"
     delta = "".join(_receipt(i % 8, i) for i in range(32))
@@ -78,6 +159,7 @@ def test_dspark_receipts_use_only_appended_logs_without_publishing_ids():
     delta = delta.replace("INFO", "\x1b[32mINFO\x1b[0m")
     result = probe.dspark_receipt_window(before, before + delta, expected_requests=32, expected_decode_engines=8)
     assert result["verdict"] == "PASS" and result["requests"] == result["unique_transfers"] == 32
+    assert "paired_transfers" not in result
     assert result["decode_engines"] == 8 and result["draft_groups"] == [5, 7, 9]
     assert result["draft_pages"] == {"5": 159, "7": 159, "9": 159}
     assert result["requests_per_engine"] == {str(i): 4 for i in range(8)}

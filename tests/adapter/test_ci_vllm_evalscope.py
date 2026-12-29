@@ -2275,7 +2275,7 @@ def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, cap
     assert result["prefill_chat_window"]["successful_chat"] == 32
     assert result["prefill_chat_window"]["frontend"] == frontend
     assert result["dspark_receipts"] == receipts.return_value
-    receipts.assert_called_once_with(start, end,
+    receipts.assert_called_once_with(start, end, prefill_logs=tuple(marked),
                                      expected_requests=32, expected_decode_engines=8)
     reused = vllm_evalscope.parse_args(flags[1:])
     reused.prefill_logs = reused.graph_logs

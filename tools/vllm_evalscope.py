@@ -517,8 +517,8 @@ def parse_args(argv=None):
                         help="Require one logged HTTP 200 chat request per task and "
                              "no extra generation requests in the graph window")
     parser.add_argument("--verify-dspark-receipts", action="store_true",
-                        help="Verify one DSpark receive per scored request on the decode workers "
-                             "in addition to the independent producer transfer count")
+                        help="Match DSpark transfers across prefill and decode scheduler windows "
+                             "and decode worker receipts, independently of producer transfer counts")
     parser.add_argument("--expected-frontend", choices=("python", "rust"),
                         help="Bind --verify-chat-window to the selected frontend, "
                              "its startup records and the expected graph source")
@@ -770,6 +770,7 @@ def validate(args):
                 result["mooncake"]["dspark_receipts"] = dspark_receipt_window(
                     before, after, expected_requests=result["total"],
                     expected_decode_engines=args.expected_decode_engines,
+                    prefill_logs=(start, end),
                 )
                 receipts = result["mooncake"]["dspark_receipts"]["requests_per_engine"]
                 if receipts != result["mooncake"]["request_window"]["decode"]["requests_per_engine"]:

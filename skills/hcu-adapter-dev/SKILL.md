@@ -926,8 +926,11 @@ TP2+EP 对称双机 MooncakeConnector 每个生产 rank 提交一次，使用
 V4.1 Flash 的 PCP8 → DP8 分层传输已观测到 P 暴露 1 个引擎、D 暴露 8 个。
 这个拓扑的 DSpark5 验收使用 `--draft-width 5 --transfers-per-task 8 --expected-decode-engines 8`。
 对输出 DSpark 回执的 Layer Split 路径，给 EvalScope 验证器加
-`--verify-chat-window --verify-dspark-receipts`，使用同一个 D 端完整日志窗口。
-按启动记录锁定各引擎 PID 和草稿组，逐条匹配请求与传输，检查 32 个唯一回执。
+`--verify-chat-window --verify-dspark-receipts`，保留同轮 P、D 两端从启动开始的完整日志。
+按启动记录锁定两端调度器 PID、D 端工作进程和草稿组。用传输 ID 对齐 P、D 调度
+窗口和 D 端唯一回执，核对上下文边界、块大小、DP 归属和各组页数。允许组号不同
+和前缀命中导致的 D 端尾部缩短。32 题应得到 `paired_transfers=32`。
+只核对 D 端的结果不能证明两端已配对。负例须覆盖请求数相同但 ID 不同或 DP 互换。
 逐条和汇总回执的草稿字节数都不能小于页数。每组页数和每页大小可不同。
 P 端计数反映传输提交次数，合批可能影响次数。D 端回执和传输字节数可用于定位差异，
 不得代替 256 次提交的独立检查。单独诊断命令见 `docs/frameworks/vllm-ci-gates.md`。

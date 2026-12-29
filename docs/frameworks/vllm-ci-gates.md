@@ -236,20 +236,29 @@ python -m tools.vllm_evalscope "$RUN" --model "$SERVED_MODEL" \
   --rdma-tx-counters "$RUN/tx.before" "$RUN/tx.after"
 ```
 
-P 端的传输计数按提交批次统计。D 端按请求核对独立回执、工作进程、草稿组与字节数。
-同一批可包含多个请求，两种计数需要分别保留。若提交次数不足，即使 32 题完成，
-该窗口也不通过严格验收。用下列命令单独诊断 D 端，汇总结果不含请求 ID。
+P 端的传输计数按提交批次统计。同一批可包含多个请求。严格验收分别检查提交次数、
+逐请求回执和图覆盖。任一项不足，即使 32 题全部答对也不能通过。
+
+`--verify-dspark-receipts` 从两端启动日志的 `GPU KV cache size` 记录识别调度进程，
+再按传输 ID 关联两端调度窗口和 D 端工作进程的回执。两端的上下文边界须相同。
+P 和 D 可以使用不同的组号，D 命中前缀缓存后只接收尾部。每组接收页数须符合
+本地调度记录，且在 P 端相同块大小的可用范围内。该检查不证明每个发送 rank
+均参与了传输，逐 rank 归属需要额外的分层日志。
+
+可用下列命令单独诊断两端回执。汇总结果中的 `paired_transfers` 给出配对数，
+不输出原始 ID。只有 D 端日志时，可省略 `prefill_logs` 参数做本地诊断，
+此时结果没有 `paired_transfers`，不能据此判定两端配对成功。
 
 ```bash
-python - "$RUN/graph.before" "$RUN/graph.after" <<'PY'
+python - "$RUN/pgraph.before" "$RUN/pgraph.after" "$RUN/graph.before" "$RUN/graph.after" <<'PY'
 import json
 import sys
 from pathlib import Path
 from tools.vllm_mooncake_probe import dspark_receipt_window
 
-before, after = (Path(p).read_text(encoding="utf-8", errors="replace") for p in sys.argv[1:])
+p0, p1, d0, d1 = (Path(p).read_text(encoding="utf-8") for p in sys.argv[1:])
 print(json.dumps(dspark_receipt_window(
-    before, after, expected_requests=32, expected_decode_engines=8
+    d0, d1, expected_requests=32, expected_decode_engines=8, prefill_logs=(p0, p1)
 ), indent=2))
 PY
 ```
