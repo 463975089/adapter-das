@@ -13,6 +13,7 @@ from functools import lru_cache, wraps
 from math import prod
 from types import FunctionType, MethodType
 
+from hcu_adapter.bridges import vllm_empty_linear
 from hcu_adapter.rms_int8_scope import lookup
 
 import torch
@@ -79,17 +80,13 @@ def _empty_safe_forward(forward):
 def _bind_empty_rows(layer):
     # Preserve Core's bias, TP collectives and return protocol. Do not replace
     # class methods, external wrappers or a previous binding on reload.
-    if getattr(linear.apply_flattened, "_hcu_empty_linear", False):
-        # Normal 0.36 startup already handles zero rows inside Core forward.
-        # Keep class lookup live for instrumentation installed at any time.
-        return
     if "forward" in vars(layer):
         return
     owner = next((cls for cls in type(layer).__mro__ if "forward" in vars(cls)), None)
     if owner not in (ReplicatedLinear, ColumnParallelLinear, RowParallelLinear):
         return
     forward = vars(owner)["forward"]
-    if not isinstance(forward, FunctionType):
+    if not isinstance(forward, FunctionType) or vllm_empty_linear.patch_target(linear) is None:
         return
     layer.forward = MethodType(_empty_safe_forward(forward), layer)
 

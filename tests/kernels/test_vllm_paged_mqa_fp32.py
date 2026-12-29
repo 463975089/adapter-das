@@ -126,32 +126,37 @@ def test_vllm_bridge_abi_registration_and_kill_switch(monkeypatch):
         bridge.get_paged_mqa_provider()
 
 
-def test_fresh_process_provider_selection_stays_light(tmp_path):
+@pytest.mark.parametrize("master", [None, "0"])
+def test_fresh_process_provider_selection_stays_light(tmp_path, master):
     import os
     from pathlib import Path
     import subprocess
     import sys
 
-    # This is a default-aiter identity check. Do not inherit an operator choice
-    # from the developer's explicit native benchmark configuration or home.
+    # Test the default and rollback in isolation from the caller's policy.
     config = tmp_path / "hcu_adapter.json"
     config.write_text('{"version":1,"ops":{}}', encoding="utf-8")
     env = dict(os.environ, HCU_CONFIG=str(config),
                HCU_ADAPTER_HOST="none", _HCU_ADAPTER_ACTIVE_HOST="none",
                CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", HCU_DISABLE_OPS="")
+    if master is None:
+        env.pop("VLLM_HCU_USE_CUSTOM_OPS", None)
+    else:
+        env["VLLM_HCU_USE_CUSTOM_OPS"] = master
     code = """
 import sys
 from hcu_adapter.bridges.vllm_paged_mqa import (
-    aiter_paged_mqa_logits as existing_alias,
+    aiter_paged_mqa_logits,
+    triton_paged_mqa_logits,
     get_paged_mqa_provider,
 )
 metadata, score = get_paged_mqa_provider()
-assert score is existing_alias
+assert score is (triton_paged_mqa_logits if sys.argv[1] == "0" else aiter_paged_mqa_logits)
 assert get_paged_mqa_provider() == (metadata, score)
 assert not any(name == 'torch' or name.startswith(('torch.', 'vllm.')) for name in sys.modules)
 """
     # Disable sitecustomize to measure the explicit bridge, not host bootstrap.
-    result = subprocess.run([sys.executable, "-S", "-c", code], env=env,
+    result = subprocess.run([sys.executable, "-S", "-c", code, master or "default"], env=env,
                             cwd=Path(__file__).resolve().parents[2],
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -237,11 +242,25 @@ def test_triton_config_seam_is_explicit_and_kill_switch_wins(monkeypatch):
         bridge.get_paged_mqa_provider()
 
 
-def test_triton_changing_input_graph_replay(official_workspace):
-    from hcu_adapter.kernels.vllm_paged_mqa_triton import fp32_paged_mqa_logits
+@pytest.mark.parametrize("requested", ["triton", None, "aiter", "deepgemm"])
+def test_triton_changing_input_graph_replay(official_workspace, monkeypatch, requested):
+    from hcu_adapter.bridges import vllm_paged_mqa as bridge
+    from hcu_adapter.infra import hcu_config, registry
+
+    # Exercise the normal Core route and every native choice with the
+    # master switch off. A silent fallback to the Torch reference must fail.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1" if requested == "triton" else "0")
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    monkeypatch.setattr(registry, "_RECORDS", dict(registry._RECORDS))
+    monkeypatch.setattr(registry, "_BOUND", dict(registry._BOUND))
+    monkeypatch.setitem(hcu_config.load(), "ops", {} if requested is None else {bridge.OP: requested})
+    metadata, scorer = bridge.get_paged_mqa_provider()
+    assert scorer is bridge.triton_paged_mqa_logits
+    monkeypatch.setattr(emu, "fp8_fp4_paged_mqa_logits",
+                        lambda *args, **kwargs: pytest.fail("unexpected Torch fallback"))
     q, cache, w, lens, table, keys, scales = inputs(device="cuda", padded=True, heads=32)
     def run():
-        return fp32_paged_mqa_logits((q, None), cache, w, lens, table, None, 129)
+        return scorer((q, None), cache, w, lens, table, metadata(lens, 64, 2), 129)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):

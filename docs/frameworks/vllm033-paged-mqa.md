@@ -64,12 +64,15 @@ keys; it adds no data-dependent host reads or synchronization.
 
 ## Governance and rollback
 
-Catalog: `vllm_paged_mqa_logits`, backends `aiter`, `emu`, and `triton`, all **candidate**.
-The snapshot and generated tier matrix track the same entry. Runtime
-selection is visible through `registry.register`/adapter dump. No new env
-variable is introduced. `HCU_DISABLE_OPS=vllm_paged_mqa_logits` refuses
-provider selection in a fresh process; it does not fall back to CUDA and
-cannot hot-rewrite already captured graphs.
+The `vllm_paged_mqa_logits` catalog lists four **candidate** backends.
+The default is `aiter`. Setting `VLLM_HCU_USE_CUSTOM_OPS=0` routes both
+default and explicit `aiter` and explicit `deepgemm` to the Core `triton`
+interface. Explicit `emu` and `triton` selections remain unchanged.
+The adapter registry reports the selected provider. The Triton interface
+can still delegate unsupported inputs to Torch.
+
+`HCU_DISABLE_OPS=vllm_paged_mqa_logits` takes precedence and rejects provider
+selection at startup. Restart the service after changing either switch.
 
 The Torch route is deliberately a correctness baseline. Serving-memory footprint
 and throughput have not been qualified; do not advertise this candidate
@@ -79,6 +82,7 @@ as equivalent to the existing optimized SGLang or C4 indexer routes.
 
 ```sh
 python -m pytest tests/kernels/test_vllm_paged_mqa_fp32.py
+python -m pytest tests/adapter/test_paged_deepgemm_cpu.py
 python -m pytest tests/test_ops_cpu.py
 python tools/gen_tier_matrix.py --check
 ```

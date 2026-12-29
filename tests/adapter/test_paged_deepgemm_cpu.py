@@ -14,25 +14,32 @@ from hcu_adapter.infra import registry
 from hcu_adapter.kernels import vllm_paged_mqa_dtk as native
 
 
-@pytest.mark.parametrize("mode", ["default", "enabled", "master_off", "op_off"])
-def test_selection(monkeypatch, mode):
-    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if mode == "master_off" else "1")
-    monkeypatch.setenv("HCU_DISABLE_OPS", api.OP if mode == "op_off" else "")
+@pytest.mark.parametrize("requested", [None, "aiter", "deepgemm", "triton", "emu"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_selection(monkeypatch, requested, enabled):
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1" if enabled else "0")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "")
     monkeypatch.setattr(registry, "_RECORDS", dict(registry._RECORDS))
     monkeypatch.setattr(registry, "_BOUND", dict(registry._BOUND))
-    ops = {} if mode == "default" else {api.OP: "deepgemm"}
+    ops = {} if requested is None else {api.OP: requested}
     monkeypatch.setitem(api.hcu_config.load(), "ops", ops)
-    if mode == "op_off":
-        with pytest.raises(NotImplementedError, match=api.OP):
-            api.get_paged_mqa_provider()
-        return
-    meta, score = api.get_paged_mqa_provider()
-    assert meta(None, 64, 80) is None
-    assert score is {
-        "master_off": api.triton_paged_mqa_logits,
-        "default": api.aiter_paged_mqa_logits,
-        "enabled": api.deepgemm_paged_mqa_logits,
-    }[mode]
+    expected = requested or "aiter"
+    if not enabled and expected != "emu":
+        expected = "triton"
+    providers = {
+        "aiter": (api.get_triton_paged_mqa_metadata, api.aiter_paged_mqa_logits),
+        "deepgemm": (api.get_triton_paged_mqa_metadata, api.deepgemm_paged_mqa_logits),
+        "triton": (api.get_triton_paged_mqa_metadata, api.triton_paged_mqa_logits),
+        "emu": (api.get_paged_mqa_logits_metadata, api.fp8_fp4_paged_mqa_logits),
+    }
+    assert api.get_paged_mqa_provider() == providers[expected]
+    assert registry.get(api.OP)["implementation"] == expected
+    assert ops == ({} if requested is None else {api.OP: requested})
+    if expected != "emu":
+        assert providers[expected][0](None, 64, 80) is None
+    monkeypatch.setenv("HCU_DISABLE_OPS", api.OP)
+    with pytest.raises(NotImplementedError, match=api.OP):
+        api.get_paged_mqa_provider()
 
 
 @pytest.mark.parametrize("case", ["missing", "legacy", "stub", "wrong_plan", "wrong_score", "supported"])

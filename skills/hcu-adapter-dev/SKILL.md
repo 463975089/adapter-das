@@ -26,6 +26,9 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   `prefill_logits_provider` 参数的旧 LightOp 路径单独判定。
   对分页 MQA，从缓存写入方确认整页行优先键和页尾缩放，再复用
   `hcu_adapter.bridges.vllm_paged_mqa.get_paged_mqa_provider()`。
+  验证默认和显式后端。总控关闭时默认 AITER、显式 AITER 和 DeepGEMM 均选
+  Core Triton 接口。显式 Torch 参考路径保持不变。单算子禁用时拒绝选择。
+  对照原始配置、注册结果及实际调用，禁止只测试新增的可选后端。
   不凭 shape 推测字节布局，分别验证空行、跨页、页跨度、无效列和输出所有权。
   分开记录配置选择与实际执行。DeepGEMM 成功返回才计为命中，回退需给出原因与
   接收调用的实现。Triton 接口仍可转交 Torch，不能仅凭接口名判定设备内核。
@@ -109,7 +112,10 @@ EvalScope 联合验收先用 `python -m tools.vllm_metric_window before --server
 单个请求超时应保留其他编号、结束指标和可用日志边界，失败项只记编号和错误类型。
 禁止删掉失败项后重算通过率。GSM8K 的独立观测失败与 L2 结果分开报告。
 v0.36 已安装通用空批次修复时，INT8 保留类级方法查找，在包装生效和解除后都测试
-三维空批次。缺少通用修复时，只在 Core 定义的 Linear 类上适配空输入，保留实际
+三维空批次。通用修复和实例绑定共用总控、单算子开关与 Core 能力检查。关闭任一
+开关或上游已支持时，禁止给实例另绑 `forward`。旧 Core 关闭修复后可能仍有
+零元素推断宽度异常，须区分关闭验证与正常推理。仅在需要本地兼容且通用修复
+未安装时，在 Core 定义的 Linear 类上适配空输入，保留实际
 输出宽度、偏置返回约定与 TP 通信。覆盖类级 `forward` 在层构造前后
 被包装及恢复的情况，包含带或不带 `functools.wraps` 的包装、继承和重复加载。
 保留外部包装的调用路径，并以 `test_int8_empty_layer_contract.py` 验证。

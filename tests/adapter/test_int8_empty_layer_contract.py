@@ -216,6 +216,39 @@ def test_empty_binding_is_local_and_preserves_batched_nonempty():
     assert torch.equal(out, expected)
 
 
+@pytest.mark.parametrize("policy", ["master_off", "op_off", "fixed_core", "legacy_core"])
+def test_int8_binding_obeys_empty_linear_policy(monkeypatch, policy):
+    from hcu_adapter.bridges import vllm_empty_linear
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0" if policy == "master_off" else "1")
+    monkeypatch.setenv("HCU_DISABLE_OPS", "vllm_empty_linear" if policy == "op_off" else "")
+    probes = []
+
+    def flatten(fn, x):
+        if x.device.type == "meta":
+            probes.append(x.shape)
+        if x.ndim <= 2:
+            return fn(x)
+        out = fn(x.view(-1, x.shape[-1]))
+        return out.view(*x.shape[:-1], out.shape[-1] if policy == "fixed_core" else -1)
+
+    monkeypatch.setattr(linear, "apply_flattened", flatten)
+    if policy != "legacy_core":
+        assert not vllm_empty_linear.install()
+    before = len(CALLS)
+    for kind in ("column", "row", "replicated", "merged"):
+        obj, _, _ = build(kind)
+        assert ("forward" in vars(obj)) == (policy == "legacy_core")
+        assert linear.apply_flattened is flatten
+        out, _ = obj(torch.empty((0, K), dtype=torch.bfloat16))
+        assert out.shape == (0, N)
+        if policy in ("fixed_core", "legacy_core"):
+            out, _ = obj(torch.empty((2, 0, K), dtype=torch.bfloat16))
+            assert out.shape == (2, 0, N)
+    assert len(CALLS) == before
+    assert len(probes) == (1 if policy in ("fixed_core", "legacy_core") else 0)
+
+
 @pytest.mark.parametrize("kind,owner", [
     ("replicated", linear.ReplicatedLinear),
     ("merged", linear.ColumnParallelLinear),
