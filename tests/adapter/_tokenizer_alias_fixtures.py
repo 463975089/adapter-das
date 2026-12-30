@@ -35,6 +35,20 @@ def isolated_patterns(monkeypatch):
     )
 
 
+def install_or_check_native_routing():
+    """Exercise the normal entry point. A native route must keep its owners."""
+    from transformers.models.auto import tokenization_auto as auto
+    from hcu_adapter.bridges import vllm_tokenizer_aliases as bridge
+
+    patterns = tuple(auto.MODEL_IDS_TO_TOKENIZERS_BACKEND)
+    matcher, reader = auto.fnmatch, auto.get_tokenizer_config
+    if not bridge.install():
+        assert tuple(auto.MODEL_IDS_TO_TOKENIZERS_BACKEND) == patterns
+        assert auto.fnmatch is matcher
+        assert auto.get_tokenizer_config is reader
+    # Callers must still check the actual token IDs and decoded text.
+
+
 @pytest.fixture
 def checkpoint(tmp_path):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
