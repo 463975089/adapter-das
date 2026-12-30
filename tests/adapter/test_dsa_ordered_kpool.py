@@ -6,11 +6,13 @@
 import ctypes
 import shutil
 import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from hcu_adapter.features.dsa import dsa_topk
+from hcu_adapter.features.dsa import dsa_topk, dsa_topk_v2
 from hcu_adapter.features.glm53_determinism import kpool_topk as pool
 
 
@@ -222,3 +224,183 @@ def test_ordinary_dsa_stable_ties_and_default(monkeypatch):
     expanded = dsa_topk.fast_topk_transform_fused(scores, n, pages, _i([0, 2]), 3, starts)
     assert expanded.tolist() == [[12, 6, 9], [72, 16, -1]]
     assert dsa_topk.fast_topk_v2(torch.zeros(1, 2597), _i([2597]), 2048).tolist()[0] == list(range(2048))
+
+
+def _full_dsa_reference(scores, lengths, starts, topk, ordered):
+    """Original full-mask selector, including the two distinct ordering modes."""
+    width = scores.shape[1]
+    k = min(topk, width)
+    cols = torch.arange(width, dtype=torch.int32)
+    valid = (cols >= starts[:, None]) & (cols < (starts + lengths)[:, None])
+    masked = scores.masked_fill(~valid, -torch.inf)
+    if ordered:
+        idx = torch.argsort(masked, descending=True, stable=True)[:, :k]
+        valid_idx = masked.gather(1, idx) != -torch.inf
+        idx = idx.masked_fill(~valid_idx, width).sort(dim=1).values
+        local = (idx.int() - starts[:, None]).masked_fill(idx == width, -1)
+    else:
+        values, idx = torch.topk(masked, k, dim=-1)
+        local = (idx.int() - starts[:, None]).masked_fill(values == -torch.inf, -1)
+    return torch.nn.functional.pad(local, (0, topk - k), value=-1)
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("topk", [3, 11])
+def test_dsa_chunked_transforms_and_sparse_mask(monkeypatch, ordered, topk):
+    monkeypatch.setattr(dsa_topk, "_ordered", ordered)
+    monkeypatch.setattr(dsa_topk, "_TEMP_BYTES", 1024)
+    scores = torch.tensor([
+        [99., 2., 3., 2., 3., 3., 4., 99.],
+        [5.] * 8,
+        [torch.nan, 5., -0., +0., -0., +0., 99., 99.],
+        [torch.inf, -torch.inf, 4., torch.nan, 0., torch.inf, torch.nan, 8.],
+        [torch.nan] * 8,
+        [-torch.inf] * 8,
+        [9., 8., 7., 6., 5., 4., 3., 2.],
+    ])
+    sparse_mask = torch.zeros_like(scores, dtype=torch.bool)
+    sparse_mask[0, [2, 4, 5]] = True
+    sparse_mask[6, 2:6] = True
+    scores.masked_fill_(sparse_mask, -torch.inf)
+    starts = _i([1, 1, 2, 1, 3, 0, 2])
+    lengths = _i([6, 7, 4, 6, 0, 8, 5])
+    local = _full_dsa_reference(scores, lengths, starts, topk, ordered)
+    if ordered:
+        assert local[1:3, :3].tolist() == [[0, 1, 2], [0, 1, 2]]
+    assert (local[4:6] == -1).all() and local[6, :3].tolist() == [4, -1, -1]
+
+    seen = []
+    select = dsa_topk._select_local
+
+    def record(block, *args):
+        seen.append(len(block))
+        return select(block, *args)
+
+    monkeypatch.setattr(dsa_topk, "_select_local", record)
+    chunk = dsa_topk._chunk_rows(8, topk, scores.element_size())
+    assert 0 < chunk < len(scores)
+
+    def check(result, expected):
+        assert seen == [min(chunk, len(scores) - r) for r in range(0, len(scores), chunk)]
+        seen.clear()
+        assert result.dtype == torch.int32 and torch.equal(result, expected)
+
+    check(dsa_topk.fast_topk_v2(scores, lengths, topk, starts), local)
+    offsets = torch.arange(len(scores)) * 19
+    ragged = torch.where(local < 0, -1, local + offsets.int()[:, None])
+    for transform in (dsa_topk.fast_topk_transform_ragged_fused,
+                      dsa_topk.fast_topk_transform_fused_ragged):
+        check(transform(scores, lengths, offsets, topk, starts), ragged)
+
+    pages = torch.arange(56).reshape(7, 8).flip(1) + 20
+    cu = _i([0, 0, 3, 3, 5, 6, 6, 7])
+    gather = dsa_topk._page_indices
+
+    def check_block(indices, table, counts, r0):
+        assert (r0, len(indices)) == (sum(seen[:-1]), seen[-1])
+        return gather(indices, table, counts, r0)
+
+    monkeypatch.setattr(dsa_topk, "_page_indices", check_block)
+    for counts, table in [(None, pages), (cu, pages[[1, 1, 1, 3, 3, 4, 6]])]:
+        slots = table.int().gather(1, local.clamp_min(0).long())
+        check(dsa_topk.fast_topk_transform_fused(scores, lengths, pages, counts, topk, starts),
+              slots.masked_fill(local < 0, -1))
+
+
+@pytest.mark.parametrize("width,expected_rows", [
+    (131072, [218] * 18 + [172]),
+    (16384, [1364] * 3 + [4]),
+])
+def test_dsa_wide_scores_really_split(monkeypatch, width, expected_rows):
+    rows, k = 4096, 2048
+    monkeypatch.setattr(dsa_topk, "_ordered", False)
+    assert dsa_topk._TEMP_BYTES == 512 * 1024 * 1024
+    scores = torch.arange(width, dtype=torch.float32).expand(rows, -1)
+    seen = []
+    topk = torch.topk
+
+    def record(masked, *args, **kwargs):
+        seen.append(tuple(masked.shape))
+        return topk(masked, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "topk", record)
+    result = dsa_topk.fast_topk_v2(scores, _i([width] * rows), k)
+    assert seen == [(n, width) for n in expected_rows]
+    assert torch.equal(result, torch.arange(width - 1, width - k - 1, -1).expand(rows, -1))
+
+
+@pytest.mark.parametrize("rows,width,k", [(0, 9, 3), (3, 0, 4), (3, 8, 0)])
+def test_dsa_empty_dimensions(rows, width, k):
+    scores = torch.empty(rows, width)
+    lengths = _i([width] * rows)
+    pages = torch.empty(rows, width, dtype=torch.int32)
+    expected = torch.full((rows, k), -1, dtype=torch.int32)
+    for out in (
+        dsa_topk.fast_topk_v2(scores, lengths, k),
+        dsa_topk.fast_topk_transform_fused(scores, lengths, pages, topk=k),
+        dsa_topk.fast_topk_transform_ragged_fused(scores, lengths, lengths, k),
+    ):
+        assert out.dtype == torch.int32 and torch.equal(out, expected)
+
+
+def test_dsa_paged_v2_chunk_plan_and_outputs(monkeypatch):
+    monkeypatch.setattr(dsa_topk, "_TEMP_BYTES", 128)
+    calls = []
+
+    def kernel(scores, lens, pages, out, size, plan, raw=None, **kwargs):
+        assert scores.shape == (len(lens), 8) and (scores[:, 5:] == -torch.inf).all()
+        assert size == 1 and torch.equal(plan, lens)
+        assert kwargs == options
+        calls.append(len(lens))
+        indices = scores.argmax(dim=1, keepdim=True)
+        out.copy_(indices if pages is None else pages.gather(1, indices))
+        if raw is not None:
+            raw.copy_(indices)
+
+    paged = dsa_topk_v2._wrap_paged_v2(kernel)
+    monkeypatch.setitem(sys.modules, dsa_topk_v2._TOPK_MOD, SimpleNamespace(
+        plan_topk_v2=torch.clone, topk_transform_paged_v2=paged,
+    ))
+    monkeypatch.setitem(sys.modules, dsa_topk_v2._SCORING_MOD, SimpleNamespace(
+        PagedDecodeScores=type("PagedDecodeScores", (), {}),
+    ))
+    lens = _i([1, 2, 3, 4, 5])
+    scores = torch.eye(5)
+    pages = torch.arange(25).reshape(5, 5)
+    out = torch.full((5, 1), -1, dtype=torch.int32)
+    raw = torch.full_like(out, -1)
+    paged(scores[:0], lens[:0], pages[:0], out[:0], 1, lens[:0])
+    assert not calls
+    options = {"deterministic": True, "trigger_at_entry": True}
+    paged(scores, lens, pages.int(), out, 1, lens, raw, **options)
+    assert calls == [4, 1]
+    assert torch.equal(raw[:, 0], lens - 1) and torch.equal(out[:, 0], pages.diag())
+
+    for count, expected in ((5, [4, 1]), (4, [4])):
+        calls.clear()
+        out.fill_(-1)
+        paged(scores[:count], lens[:count], None, out[:count], 1, lens[:count], **options)
+        assert calls == expected
+        assert torch.equal(out[:count, 0], lens[:count] - 1)
+
+    calls.clear()
+    decode = dsa_topk_v2._wrap_select_decode(lambda *_: pytest.fail("unexpected fallback"), True)
+    d = SimpleNamespace(lmax=5, bs=5, scores=scores, slots=pages, lens=lens.long())
+    output = torch.full((6, 2), -1, dtype=torch.int32)
+    decode(SimpleNamespace(out_page_indices=output), d, 1, **options)
+    assert calls == [2, 2, 1]
+    assert torch.equal(output[:5, 0], pages.diag())
+    assert (output[:, 1] == -1).all() and output[5, 0] == -1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dsa_select_decode_forwards_selector(enabled):
+    inputs = object()
+    d = SimpleNamespace(lmax=5, bs=1, scores=torch.eye(1, 5))
+    selector = object()
+
+    def original(inputs, d, topk, **kwargs):
+        return inputs, d, topk, kwargs
+
+    decode = dsa_topk_v2._wrap_select_decode(original, enabled)
+    assert decode(inputs, d, 1, selector=selector) == (inputs, d, 1, {"selector": selector})
