@@ -102,6 +102,7 @@ class _CoreAttention:
 
 def _config(selected=True, *, dtype="fp8_ds_mla", fp8_query=False):
     return NS(selected=selected, dtype=dtype, fp8_query=fp8_query,
+              cache_config=NS(cache_dtype=dtype),
               selected_backend=NS(get_name=lambda: "FLASHMLA_SPARSE"))
 
 
@@ -191,3 +192,71 @@ def test_target_core_constructor_and_query_contract(module):
     assert layer.attn_backend.get_name() == "FLASHMLA_SPARSE"
     assert not layer._fp8_kv
     assert layer._build_q_for_attn([1, 2], [3, 4], 1) == ([1], [3])
+
+
+@pytest.mark.parametrize("family", ["glm_loop_text", "glm_loop_mtp"])
+@pytest.mark.parametrize("backend", [None, "FLASHMLA_SPARSE"])
+@pytest.mark.parametrize("dtype", ["fp8_ds_mla", "bfloat16", "auto"])
+def test_dual_bank_constructor_delegates_per_layer(monkeypatch, family, backend, dtype):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(bridge, "require_available", lambda: None)
+    monkeypatch.setattr(bridge, "op_disabled", lambda op: False)
+    cfg = _engine(family)
+    cfg.attention_config.backend = backend
+    cfg.cache_config.cache_dtype = dtype
+    cfg.cache_config.kv_cache_dtype_skip_layers = ["0"]
+    cfg.fp8_query = False
+    cfg.selected_backend = NS(get_name=lambda: "FLASHMLA_SPARSE")
+
+    class Layer(_CoreAttention):
+        supports_packed_sparse_banks = True
+
+        def __init__(self, vllm_config, prefix):
+            super().__init__(vllm_config, None, prefix, None,
+                             attn_backend=ROCMAiterMLASparseBackend, index_group_builder=None)
+            self._fp8_kv_needs_view = False
+            self._fp8_kv = self.kv_cache_dtype == "fp8_ds_mla"
+
+    v32_flashmla.install(NS(DeepseekV32MLAAttention=Layer,
+                            ROCMAiterMLASparseBackend=ROCMAiterMLASparseBackend))
+    for index, layer_dtype in enumerate(("auto", dtype)):
+        cfg.dtype = layer_dtype
+        layer = Layer(cfg, f"model.layers.{index}")
+        assert layer.attn_backend is cfg.selected_backend
+        assert layer.kv_cache_dtype == cfg.dtype
+        assert layer._fp8_kv is False
+    assert cfg.attention_config.backend == backend
+    assert cfg.cache_config.cache_dtype == dtype
+
+
+def test_skip_quantization_keeps_ordinary_v32_layer_unpacked(module):
+    v32_flashmla.install(module)
+    cfg = _config(dtype="auto", fp8_query=True)
+    cfg.cache_config = NS(cache_dtype="fp8_ds_mla", kv_cache_dtype_skip_layers=["0"])
+    skipped = module.DeepseekV32MLAAttention(cfg, None, "model.layers.0")
+    assert not skipped._fp8_kv
+    cfg.dtype = "fp8_ds_mla"
+    packed = module.DeepseekV32MLAAttention(cfg, None, "model.layers.1")
+    assert packed._fp8_kv
+
+
+def test_auto_dual_banks_preserve_platform_boundaries(monkeypatch):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+
+    cfg = _engine("glm_loop_text")
+    cfg.attention_config.backend = None
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.setattr(bridge, "require_available", lambda: pytest.fail("not applicable"))
+    cfg.cache_config.cache_dtype = "fp8_e5m2"
+    assert not v32_flashmla._selected(cfg, packed_banks=True)
+    cfg.cache_config.cache_dtype = "auto"
+    cfg.parallel_config.decode_context_parallel_size = 2
+    assert not v32_flashmla._selected(cfg, packed_banks=True)
+    cfg.parallel_config.decode_context_parallel_size = 1
+    monkeypatch.setattr(bridge, "op_disabled", lambda op: True)
+    assert not v32_flashmla._selected(cfg, packed_banks=True)
+    monkeypatch.setattr(bridge, "op_disabled", lambda op: False)
+    cfg.attention_config.backend = NS(name="OTHER")
+    assert not v32_flashmla._selected(cfg, packed_banks=True)
