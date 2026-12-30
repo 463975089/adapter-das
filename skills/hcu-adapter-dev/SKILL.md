@@ -7,6 +7,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- 禁止按模型名或卡号强行指定注意力后端。保留用户显式选择，让 Core 验证真实层参数。
+  稀疏 MLA 的自动选择只在提供者已注册、总开关及算子开关开启、Core 认可层配置时
+  优先 FLASHMLA_SPARSE。保留 E5M2 的独立缓存布局，分别核对默认、显式及回退路径。
+
 - 升级时先检查宿主镜像。SGLang 读 `ci/ci_docker_image`，vLLM 读可信基线的
   `ci/ci_docker_image_vllm`。从镜像发布作业核对版本和 manifest digest，
   与 `ci/line_card.json` 同步更新。构建和验收前执行

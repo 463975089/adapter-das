@@ -705,6 +705,12 @@ def _hcu_platform_class() -> type:
             )
             if selected_backend is None and not (uses_mla or uses_sparse):
                 selected_backend = AttentionBackendEnum.TRITON_ATTN
+            if selected_backend is None and uses_mla and uses_sparse:
+                version = _installed_vllm_version()
+                if version and Version(version).release[:2] == (0, 36):
+                    from .vllm_sparse_flashmla import sparse_default
+
+                    selected_backend = sparse_default(attn_selector_config, cls)
             if (uses_mla and not uses_sparse and selected_backend is None
                     and not hcu_env.vllm_custom_ops_allowed()
                     and attn_selector_config.kv_cache_dtype in (
