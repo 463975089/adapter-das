@@ -73,9 +73,13 @@ class MoriLowLatency:
             if info["lsa_size"] != size or info["lsa_rank"] != group.rank_in_group:
                 raise RuntimeError(
                     f"Mori LL needs one rank-ordered LSA domain, got {info}. "
-                    "Use the internode normal dispatcher for split LSA domains."
+                    "For split LSA domains use DeepEP LL on both decode nodes or the internode normal dispatcher."
                 )
             self.op = EpLowLatencyOp(cfg, self.comm)
+            # The bundled mori-opt lazily caches these per quantization variant
+            # and per token count. Prime INT8 and use one maximum BF16 buffer.
+            self.op._dispatch_buffers(1, 0)
+            self._combined = self.op._combine_buffer(shape.capacity)
         except BaseException:
             self.comm.destroy()
             raise
@@ -101,8 +105,8 @@ class MoriLowLatency:
         if not self.split:
             if between is not None:
                 raise ValueError("A Mori combine callback requires split mode")
-            return op.low_latency_combine(x, ids, weights, handle)
-        output = op.low_latency_combine_send(x, ids, weights, handle)
+            return op.low_latency_combine(x, ids, weights, handle, out=self._combined[:ids.size(0)])
+        output = op.low_latency_combine_send(x, ids, weights, handle, out=self._combined[:ids.size(0)])
         if between is not None:
             between()
         op.low_latency_combine_recv()
@@ -140,15 +144,17 @@ class MoriNormal:
             lsa = info["lsa_size"]
             if lsa < 1 or size % lsa or rank % lsa != info["lsa_rank"]:
                 raise RuntimeError(f"Mori needs contiguous LSA rank groups, got {info}")
+            cu = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+            rdma = max(1, cu // 2)
             cfg = EpDispatchCombineConfig(
                 rank=rank, world_size=size, gpu_per_node=lsa,
                 hidden_dim=shape.hidden, max_num_inp_token_per_rank=shape.capacity,
                 num_experts_per_rank=local, num_experts_per_token=shape.top_k,
                 kernel_backend="hip", combine_mode="gather", quant_type="none",
                 data_type=torch.bfloat16, num_qp_per_pe=2,
-                dispatch_block_num=64, combine_block_num=64,
+                dispatch_block_num=cu, combine_block_num=cu,
                 warp_num_per_block=8, combine_warp_num_per_block=8,
-                dispatch_rdma_block_num=32, combine_rdma_block_num=32,
+                dispatch_rdma_block_num=rdma, combine_rdma_block_num=rdma,
                 internode_kernel="v2_ll" if shape.capacity <= 512 else "v2",
             )
             self.op = EpDispatchCombineOp(cfg, self.comm)
