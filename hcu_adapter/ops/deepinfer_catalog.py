@@ -66,7 +66,7 @@ RUNTIME_CATALOG = {'runtime.device_visibility': {'ordinal_mask': {'status': 'can
                                                  'segments/CuMem RCCL disabled, batch-invariant rejected'}},
  'platform.bf16_tflops_limit': {'guard': {'status': 'candidate',
                                           'implementation': 'hcu_adapter.bridges._deepinfer.platform_guard._bf16_tflops_limit',
-                                          'limitations': 'MFU denominator only; BW1101 peak not verified, '
+                                          'limitations': 'MFU denominator only; the tuning device peak not verified, '
                                                          'defaults to uncalibrated (MFU 0) unless '
                                                          'HCU_BF16_TFLOPS is set'}},
  'vendors.import_surface': {'stub': {'status': 'candidate',
