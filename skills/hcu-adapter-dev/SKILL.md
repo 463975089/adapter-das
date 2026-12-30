@@ -11,9 +11,10 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   稀疏 MLA 的自动选择只在提供者已注册、总开关及算子开关开启、Core 认可层配置时
   优先 FLASHMLA_SPARSE。保留 E5M2 的独立缓存布局，分别核对默认、显式及回退路径。
 
-- 升级时先检查宿主镜像。SGLang 读 `ci/ci_docker_image`，vLLM 读可信基线的
-  `ci/ci_docker_image_vllm`。从镜像发布作业核对版本和 manifest digest，
-  与 `ci/line_card.json` 同步更新。构建和验收前执行
+- 升级时先检查宿主镜像。SGLang 读 `ci/ci_docker_image`。vLLM 通过
+  `ci/vllm_daily_image.py` 选择可信发布分支上与 `ci/line_card.json` 匹配的
+  最新成功 Daily 产物。禁止写死镜像地址、日期或摘要。每轮只解析一次，
+  记录来源运行号和实际镜像引用，构建和各级测试复用。构建和验收前执行
   `HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py`。构建成功只证明 Adapter
   产物可用，缺 Core、版本错误、导入被覆盖时先修镜像，不能记为模型或算子失败。
 - 仅 L1 宿主发现测试隔离 Plugin 的已安装入口，L1.5、模型、精度及通信保留 Plugin。

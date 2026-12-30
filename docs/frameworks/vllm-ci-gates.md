@@ -749,11 +749,13 @@ PR 手动任务沿用公共构建和共享目录。Nightly 使用独立构建产
 ### Nightly 构建与设备
 
 在 HCU Nightly (K8s) 选择 `hosts=vllm` 只运行 vLLM。选择 `sglang` 时不申请
-vLLM 构建和设备。SGLang 读 `ci/ci_docker_image`，vLLM 构建和验证读
-`ci/ci_docker_image_vllm`。更新时根据镜像发布作业的推送记录核对 tag 和 manifest
-digest，使用 `tag@sha256:…` 固定版本。首个 0.36 版本来自
-[构建 52536894224](https://github.com/HYGON-AI/adapter-das/actions/runs/52536894224)。
-PR 标签任务读取可信基线，手动 G5 可用受信变量指定镜像。
+vLLM 构建和设备。SGLang 读 `ci/ci_docker_image`。vLLM 的 PR 与 Nightly 均由
+`ci/vllm_daily_image.py` 从 Nightly Image 的 `image-tag-vllm` 产物解析镜像。
+使用可信基线、仓库变量 `HARBOR_SITE` 和 `ci/line_card.json` 的 vLLM 版本。
+发版线只选本线，临时验证分支使用默认分支的发布记录。按发布时间选择最新成功匹配项，
+在任务摘要记录来源和镜像引用。新产物携带 manifest digest，旧产物沿用完整时间戳标签。
+所有子任务使用同一引用。没有有效记录时先运行 Nightly Image 的 vLLM 构建。
+手动 G5 可用受信变量指定镜像。
 
 在同一个容器验证 Core 版本和安装位置，再核对测试归属。
 
@@ -1129,7 +1131,7 @@ LightOp INT8 或其图路径时不应用此选择。TRITON_ATTN、后端留空�
   普通 L2 可以独立验收 Adapter，G5 专项要求 Plugin 在场。L1.5 使用上游清单指定的版本，
   在开始 pytest 前核对已安装组件。版本一致仍需分别核对构建来源和设备证据。
 - **镜像与构建**　手动 G5 的构建和验收共用 `HCU_VLLM_CI_IMAGE`，留空时沿用
-  `ci/ci_docker_image`。L0 在 `ubuntu-latest` 上独立运行。建议用受信镜像的
+  同一套 Daily 选择逻辑。L0 在 `ubuntu-latest` 上独立运行。建议用受信镜像的
   `@sha256:<摘要>` 固定版本，预装 vLLM 和 hcu-vllm-das-plugin 0.36.0，保留镜像摘要和
   Plugin 提交的对应记录。加载前会校验版本号和卡型，同一版本号可对应不同的 Plugin 构建。
   镜像要提供 HIP PyTorch、`hipcc` 和 DTK 版本信息（`DAS_DTK_TAG`、`DTK_VERSION`

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -24,18 +26,76 @@ PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_daily_image_tracks_the_latest_trusted_matching_publication(self):
+        from ci.vllm_daily_image import resolve
+
+        registry = "registry.example:5000"
+        version = "1.2.3"
+        digest = "sha256:" + "b" * 64
+        entries, data = [], {}
+
+        def publish(index, *, branch="main", tag_version=version, source=1, expired=False,
+                    workflow="nightly-image.yml", status="success", pinned=True):
+            run = dict(id=index, head_branch=branch, repository_id=1, head_repository_id=source,
+                       head_sha=f"{index:040x}")
+            entries.append(dict(name="image-tag-vllm", expired=expired, size_in_bytes=200,
+                                workflow_run=run, id=index, created_at=f"2026-01-{index:02}"))
+            data[f"runs/{index}"] = json.dumps(dict(
+                run, event="workflow_dispatch", path=".github/workflows/" + workflow,
+                status="completed", conclusion=status))
+            tag = f"{registry}/ci/vllm:{tag_version}-test-202601{index:02}-1600"
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.writestr("tag.txt", tag + "\n")
+                if pinned:
+                    archive.writestr("digest.txt", digest + "\n")
+            data[f"artifacts/{index}/zip"] = raw.getvalue()
+            return tag + ("@" + digest if pinned else "")
+
+        def get(path):
+            if path.startswith("artifacts?name=image-tag-vllm&"):
+                return json.dumps({"artifacts": entries})
+            return data[path]
+
+        old = publish(1, pinned=False)
+        self.assertEqual(resolve(get, "main", registry, version), (1, old))
+        latest = publish(2)
+        other = publish(3, branch="release/example")
+        publish(4, tag_version="1.2.30")
+        publish(5, expired=True)
+        publish(6, status="failure")
+        publish(7, workflow="unknown.yml")
+        publish(8, source=2)
+        self.assertEqual(resolve(get, "main", registry, version), (2, latest))
+        self.assertEqual(resolve(get, "release/example", registry, version), (3, other))
+        with self.assertRaisesRegex(ValueError, "no published"):
+            resolve(get, "main", registry, "1.2.4")
+
+    def test_daily_image_rejects_foreign_tags_and_malformed_metadata(self):
+        from ci.vllm_daily_image import image_ref
+
+        tag = "registry.example/ci/vllm:1.2.3-ubuntu-20260101-1111"
+        for value, extra in [(tag + "\nkey=value", {}), (tag.replace("registry", "other"), {}),
+                             (tag, {"digest.txt": "sha256:bad"}), (tag, {"unexpected": "x"}),
+                             ("registry.example/ci/vllm:1.2.3-latest", {})]:
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.writestr("tag.txt", value)
+                for key, content in extra.items():
+                    archive.writestr(key, content)
+            with self.assertRaises(ValueError):
+                image_ref(raw.getvalue(), "registry.example", "1.2.3")
+
     def test_vllm_jobs_use_the_core_image_and_isolate_discovery(self):
         import yaml
-        card = json.loads((ROOT / "ci/line_card.json").read_text(encoding="utf-8"))
-        version = card["targets"]["vllm"]["version"]
-        image = (ROOT / "ci/ci_docker_image_vllm").read_text().strip()
-        self.assertIn(f"/vllm:{version}-", image)
-        self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
         for name in ("hcu-nightly-test", "pr-hcu-test"):
             path = ROOT / f".github/workflows/{name}.yml"
             jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
             read = next(s for s in jobs["image"]["steps"] if s.get("id") == "read")
-            self.assertIn("ci/ci_docker_image_vllm", read["run"])
+            self.assertEqual(read["run"].count("python3 -ISB ci/vllm_daily_image.py"), 1)
+            self.assertIn("NEED_VLLM", read["run"])
+            self.assertEqual(read["env"]["HARBOR_SITE"], "${{ vars.HARBOR_SITE }}")
+            self.assertEqual(jobs["image"]["permissions"], {"contents": "read", "actions": "read"})
             self.assertIn("vllm_image", jobs["image"]["outputs"])
             for key, job in jobs.items():
                 if key.startswith("vllm-"):

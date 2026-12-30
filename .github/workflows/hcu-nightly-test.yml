@@ -51,6 +51,9 @@ env:
 jobs:
   image:
     name: resolve CI image
+    permissions:
+      actions: read
+      contents: read
     # container.image 在检出之前就求值，读不到仓库里的文件；只能先在前置 job 里读出来，再用 needs 传给后两个 job
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -67,6 +70,11 @@ jobs:
           
       - name: Read ci/ci_docker_image
         id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+          DAILY_BRANCH: ${{ startsWith(github.ref_name, 'release/') && github.ref_name || github.event.repository.default_branch }}
+          NEED_VLLM: ${{ inputs.hosts != 'sglang' }}
         run: |
           set -euo pipefail
           # 这个 workflow 要被 release 线复用，那条分支上的基础设施文件是后补的；
@@ -74,10 +82,10 @@ jobs:
           [ -f ci/ci_docker_image ]             || { echo "::error::${{ github.ref_name }} 上没有 ci/ci_docker_image"; exit 1; }
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          # Only the checked-out trusted base chooses runtime images.
-          image="$(tr -d '[:space:]' < ci/ci_docker_image_vllm)"
-          [[ "$image" =~ /vllm:[^@]+@sha256:[a-f0-9]{64}$ ]] || exit 2
-          echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
+          if [[ "$NEED_VLLM" == true ]]; then
+            image="$(python3 -ISB ci/vllm_daily_image.py)"
+            echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
+          fi
 
   # A tag lookup failure must not cancel the vLLM jobs on scheduled all-host runs.
   sglang-ref:

@@ -13,7 +13,7 @@ def verify(target):
     try:
         dist = metadata.distribution("vllm")
     except metadata.PackageNotFoundError:
-        raise SystemExit(f"Missing vLLM Core {target}. Check ci/ci_docker_image_vllm.") from None
+        raise SystemExit(f"Missing vLLM Core {target}. Check the selected vLLM Daily image.") from None
     if Version(dist.version).public != target:
         raise SystemExit(f"Wrong vLLM Core {dist.version}, expected {target}")
     spec = util.find_spec("vllm")

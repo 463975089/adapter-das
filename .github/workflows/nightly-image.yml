@@ -128,19 +128,26 @@ jobs:
             -t "${TAG}" \
             -t "${LATEST_TAG}" \
             .
-          docker push "${TAG}"
+          docker push "${TAG}" | tee "$RUNNER_TEMP/push.log"
           docker push "${LATEST_TAG}"
           echo "pushed \`${TAG}\` and \`${LATEST_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
 
       # 完整 tag 以 artifact 留出（tag 在 workflow 内生成，外部无法从 API 精确获取）
       - name: Save image tag
         if: success()
-        run: echo "${TAG}" > tag.txt
+        run: |
+          mkdir -p "$RUNNER_TEMP/image-tag"
+          echo "$TAG" > "$RUNNER_TEMP/image-tag/tag.txt"
+          if [[ "${{ matrix.image }}" == vllm ]]; then
+            digest="$(awk '/digest: sha256:/ {print $3}' "$RUNNER_TEMP/push.log")"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+            echo "$digest" > "$RUNNER_TEMP/image-tag/digest.txt"
+          fi
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: image-tag-${{ matrix.image }}
-          path: tag.txt
+          path: ${{ runner.temp }}/image-tag/
           retention-days: 3
 
       # 登记镜像记录（DashHub，口径同 vllm-plugin-das 的 release-docker-image）：

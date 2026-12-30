@@ -48,6 +48,9 @@ env:
 jobs:
   image:
     name: resolve CI image
+    permissions:
+      actions: read
+      contents: read
     # 公共 build/L0 随任一宿主车道执行；只认明确的宿主/兼容标签，避免任意标签
     # 重跑 build+L0；opened/synchronize 等非 labeled 事件不受影响
     if: >-
@@ -70,6 +73,10 @@ jobs:
       - name: Read ci/ci_docker_image
         id: read
         env:
+          GH_TOKEN: ${{ github.token }}
+          HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+          DAILY_BRANCH: ${{ github.event.pull_request.base.ref || (startsWith(github.ref_name, 'release/') && github.ref_name) || github.event.repository.default_branch }}
+          NEED_VLLM: ${{ startsWith(inputs.lane, 'vllm') || inputs.lane == 'all' || contains(fromJSON('["vllm", "ci-vllm", "ci-all"]'), github.event.label.name) }}
           G5_IMAGE: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.lane, 'vllm-g5-') && vars.HCU_VLLM_CI_IMAGE || '' }}
         run: |
           set -euo pipefail
@@ -79,13 +86,13 @@ jobs:
             || { echo "::error::基线分支没有 ci/ci_docker_image"; exit 1; }
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          # Only the checked-out trusted base chooses runtime images.
-          image="$(tr -d '[:space:]' < ci/ci_docker_image_vllm)"
-          [[ "$image" =~ /vllm:[^@]+@sha256:[a-f0-9]{64}$ ]] || exit 2
+          if [[ "$NEED_VLLM" != true ]]; then exit 0; fi
           # Build and G5 validation share the trusted image. L0 runs separately on ubuntu-latest.
           if [[ -n "$G5_IMAGE" ]]; then
             [[ "$G5_IMAGE" != *[[:space:]]* ]] || exit 2
             image="$G5_IMAGE"
+          else
+            image="$(python3 -ISB ci/vllm_daily_image.py)"
           fi
           echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
 
