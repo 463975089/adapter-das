@@ -27,8 +27,23 @@ def assert_bytes(actual, expected):
                                    rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("n", [7, 16, 120, 128, 2304])
-@pytest.mark.parametrize("lightop", [False, True])
+@pytest.mark.parametrize("n", [7, 120])
+@pytest.mark.parametrize("limit", [10.0, 1.00390625, 0.1, -1.00390625])
+@pytest.mark.parametrize("gate,up", [(2.0, 1.0), (1.0, float("nan")),
+                                    (float("-inf"), 1.0),
+                                    (float("nan"), float("inf"))])
+def test_lightop_rejects_unaligned_width(n, limit, gate, up):
+    x = torch.empty((2, 2 * n), device="cuda", dtype=torch.bfloat16)
+    x[:, :n] = gate
+    x[:, n:] = up
+    with pytest.raises(ValueError, match="vector-aligned"):
+        silu_clamp_bf16_quant(x, limit, lightop=True)
+
+
+@pytest.mark.parametrize("n,lightop", [
+    (n, lightop) for lightop in (False, True) for n in (7, 16, 120, 128, 2304)
+    if not lightop or n % 16 == 0
+])
 @pytest.mark.parametrize("limit", [10.0, 1.00390625, 0.1, -1.00390625])
 @pytest.mark.parametrize("gate,up", [(2.0, 1.0), (1.0, float("nan")),
                                     (float("-inf"), 1.0),
@@ -37,10 +52,6 @@ def test_clamp_special_values_and_bf16_boundaries(n, lightop, limit, gate, up):
     x = torch.empty((2, 2 * n), device="cuda", dtype=torch.bfloat16)
     x[:, :n] = gate
     x[:, n:] = up
-    if lightop and n % 16:
-        with pytest.raises(ValueError, match="vector-aligned"):
-            silu_clamp_bf16_quant(x, limit, lightop=True)
-        return
     # A constant row exposes scale changes; the second mixes special values
     # with finite values and signed zero instead of relying only on saturation.
     x[1, 0] = 0.0625

@@ -26,6 +26,10 @@ class TestMoriEP(unittest.TestCase):
         self.plan = Mock()
         self.plan.describe.return_value = {"arenaBytes": 4096}
         self.cuda = Mock()
+        self.cuda.get_device_properties.return_value.multi_processor_count = 72
+        self.op._combine_buffer.return_value = list(range(128))
+        self.ids = Mock()
+        self.ids.size.return_value = 3
         self.cuda.is_current_stream_capturing.return_value = False
         modules = {
             "torch": SimpleNamespace(cuda=self.cuda, bfloat16="bf16"),
@@ -55,8 +59,8 @@ class TestMoriEP(unittest.TestCase):
             "input", "ids", "weights", 128, 128,
             quant_type=1, quant_group_size=0, fp8_round_scale=False,
         )
-        ll.combine("expert", "ids", "weights", handle)
-        self.op.low_latency_combine.assert_called_once_with("expert", "ids", "weights", "route")
+        ll.combine("expert", self.ids, "weights", handle)
+        self.op.low_latency_combine.assert_called_once_with("expert", self.ids, "weights", "route", out=[0, 1, 2])
         ll.close()
         ll.close()
         self.op.close.assert_called_once()
@@ -70,7 +74,7 @@ class TestMoriEP(unittest.TestCase):
                 getattr(self.op, name).side_effect = lambda *a, n=name, **kw: calls.append(n)
         ll = MoriLowLatency(self.group, self.shape, split=True)
         ll.dispatch("x", "i", "w", lambda: calls.append("gate_up"))
-        ll.combine("y", "i", "w", "h", lambda: calls.append("down"))
+        ll.combine("y", self.ids, "w", "h", lambda: calls.append("down"))
         self.assertEqual(calls, [
             "low_latency_dispatch_send", "gate_up", "low_latency_dispatch_recv",
             "low_latency_combine_send", "down", "low_latency_combine_recv",
@@ -101,6 +105,8 @@ class TestMoriEP(unittest.TestCase):
         self.assertIs(comm, self.comm)
         self.assertEqual(engine.first_expert, 72)
         self.assertEqual(cfg.gpu_per_node, 8)
+        self.assertEqual(cfg.dispatch_block_num, 72)
+        self.assertEqual(cfg.combine_rdma_block_num, 36)
         self.assertEqual(cfg.internode_kernel, "v2_ll")
         self.assertEqual(cfg.kernel_backend, "hip")
         self.assertEqual(cfg.quant_type, "none")
