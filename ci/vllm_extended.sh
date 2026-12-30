@@ -22,7 +22,7 @@ esac
 # before entering the step that tolerates nightly probe failures.
 case "${2:-}" in
   ""|--prepare)
-    HCU_ADAPTER_HOST=none python3 -m tools.hcu_ci_preflight --devices "$HCU_GPU_IDS"
+    HCU_ADAPTER_HOST=none python3 -m tools.hcu_ci_preflight --devices "$HCU_GPU_IDS" --wait-for-release
     mkdir -p "$(dirname "$OUTPUT_DIR")"
     mkdir "$OUTPUT_DIR"  # refuse stale reports from a previous attempt
     if [[ ${2:-} == --prepare ]]; then

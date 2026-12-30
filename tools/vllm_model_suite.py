@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from tools.hcu_ci_preflight import require_idle
+from tools.hcu_ci_preflight import RELEASE_RECHECKS, require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
@@ -2108,7 +2108,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             if expected:
                 result["weight_format"] = expected
             # A long eager or frontend run can outlive the initial CI reservation check.
-            require_idle(visibility, retries=15)
+            require_idle(visibility, retries=RELEASE_RECHECKS)
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)

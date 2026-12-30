@@ -233,7 +233,7 @@ class WorkflowTests(unittest.TestCase):
             argv = ["bash", "-eu", "-c", stub + step["run"]]
             preflight = ["bash", "-eu", "-c", stub + check["run"]]
             self.assertEqual(subprocess.check_output(preflight, env=env, text=True).splitlines(),
-                             ["-m", "tools.hcu_ci_preflight", "--devices", devices])
+                             ["-m", "tools.hcu_ci_preflight", "--devices", devices, "--wait-for-release"])
             command = subprocess.check_output(argv, env=env, text=True).splitlines()
             mode = ["--compare-frontends"] if suffix == ":frontends" else ["--compare-graphs", "--probe-logprobs"]
             if suffix != ":frontends":

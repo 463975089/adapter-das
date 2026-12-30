@@ -143,7 +143,8 @@ jobs:
           if [[ -n "${QWEN_DEVICES:-}" ]]; then
             [[ "$HIP_VISIBLE_DEVICES" == "$QWEN_DEVICES" && "$CUDA_VISIBLE_DEVICES" == "$QWEN_DEVICES" ]] || exit 2
           fi
-          python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
+          # A preceding worker can exit before HCU memory is reclaimed.
+          python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES" --wait-for-release
       - name: Download the nightly build
         if: inputs.nightly && inputs.wheel-artifact != ''
         uses: actions/download-artifact@v4

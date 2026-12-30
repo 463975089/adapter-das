@@ -1140,6 +1140,9 @@ RDMA 传输计数和实际 MTP 宽度。单独标记已启动、传输通过、�
 例如 `python -m tools.hcu_ci_preflight --devices 0,1,2,3,4,5,6,7 --group auto=0 --group numa=1 --group frontend=2 --group device=3 --group pp2tp2=4,5,6,7`。
 预留卡、繁忙卡不进入本轮集合。预检只检查计划，不能锁卡。启动后核对工作进程、显存及日志，
 区分排队、加载、执行和完成。卡空出时及时补位，有资源瓶颈或无独立任务则记录原因。
+vLLM CI 交接设备时用 `--wait-for-release` 短暂复查原分配。统一使用
+`tools.hcu_ci_preflight.RELEASE_RECHECKS`，禁止临时换卡或忽略占用。
+缺卡、重复行、非法读数立即失败。持续占用记录为资源预检失败，不计入算子通过率。
 推理命令沿用官方选项，设备掩码属于调度环境。共享文件系统、CPU、内存出现瓶颈时错开加载和编译。
 
 Qwen3.5 的 TP2+EP+MTP3 和 PP2 复验使用 `tests/manifests/vllm_q35_mtp_v036.json`。
