@@ -48,9 +48,6 @@ env:
 jobs:
   image:
     name: resolve CI image
-    permissions:
-      actions: read
-      contents: read
     # 公共 build/L0 随任一宿主车道执行；只认明确的宿主/兼容标签，避免任意标签
     # 重跑 build+L0；opened/synchronize 等非 labeled 事件不受影响
     if: >-
@@ -87,9 +84,7 @@ jobs:
           startsWith(inputs.lane, 'vllm') || inputs.lane == 'all' ||
           contains(fromJSON('["vllm", "ci-vllm", "ci-all"]'), github.event.label.name)
         env:
-          GH_TOKEN: ${{ github.token }}
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
-          DAILY_BRANCH: ${{ github.event.pull_request.base.ref || (startsWith(github.ref_name, 'release/') && github.ref_name) || github.event.repository.default_branch }}
           G5_IMAGE: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.lane, 'vllm-g5-') && vars.HCU_VLLM_CI_IMAGE || '' }}
         run: |
           set -euo pipefail
@@ -98,7 +93,7 @@ jobs:
             [[ "$G5_IMAGE" != *[[:space:]]* ]] || exit 2
             image="$G5_IMAGE"
           else
-            image="$(python3 -ISB ci/vllm_daily_image.py)"
+            image="$(python3 -ISB ci/vllm_runtime_check.py --image)"
           fi
           echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
 
@@ -128,7 +123,7 @@ jobs:
     runs-on: hygon-build
     timeout-minutes: 20
     container:
-      # image 任务解析基础镜像或手动 G5 指定的镜像。用受信镜像的 digest 固定版本。
+      # image 任务解析基础镜像或手动 G5 指定的镜像。默认复用对应版本的 vLLM Daily 标签。
       image: ${{ (startsWith(inputs.lane, 'vllm') || github.event.label.name == 'vllm' || github.event.label.name == 'ci-vllm') && needs.image.outputs.vllm_image || needs.image.outputs.image }}
     defaults:
       run:

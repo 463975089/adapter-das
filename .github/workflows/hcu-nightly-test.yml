@@ -51,9 +51,6 @@ env:
 jobs:
   image:
     name: resolve CI image
-    permissions:
-      actions: read
-      contents: read
     # container.image 在检出之前就求值，读不到仓库里的文件；只能先在前置 job 里读出来，再用 needs 传给后两个 job
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -81,12 +78,10 @@ jobs:
         id: read
         if: inputs.hosts != 'sglang'
         env:
-          GH_TOKEN: ${{ github.token }}
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
-          DAILY_BRANCH: ${{ startsWith(github.ref_name, 'release/') && github.ref_name || github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          image="$(python3 -ISB ci/vllm_daily_image.py)"
+          image="$(python3 -ISB ci/vllm_runtime_check.py --image)"
           echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
 
   # A tag lookup failure must not cancel the vLLM jobs on scheduled all-host runs.

@@ -749,12 +749,10 @@ PR 手动任务沿用公共构建和共享目录。Nightly 使用独立构建产
 ### Nightly 构建与设备
 
 在 HCU Nightly (K8s) 选择 `hosts=vllm` 只运行 vLLM。选择 `sglang` 时不申请
-vLLM 构建和设备。SGLang 读 `ci/ci_docker_image`。vLLM 的 PR 与 Nightly 均由
-`ci/vllm_daily_image.py` 从 Nightly Image 的 `image-tag-vllm` 产物解析镜像。
-使用可信基线、仓库变量 `HARBOR_SITE` 和 `ci/line_card.json` 的 vLLM 版本。
-发版线只选本线，临时验证分支使用默认分支的发布记录。按发布时间选择最新成功匹配项，
-在任务摘要记录来源和镜像引用。新产物携带 manifest digest，旧产物沿用完整时间戳标签。
-所有子任务使用同一引用。没有有效记录时先运行 Nightly Image 的 vLLM 构建。
+vLLM 构建和设备。SGLang 读 `ci/ci_docker_image`。vLLM 的 PR 与 Nightly 使用
+现有 Daily 发布的版本标签。每轮根据仓库变量 `HARBOR_SITE` 和 `ci/line_card.json` 中的
+`targets.vllm.image_repository`、`version` 生成一次 `<仓库>:<版本>-latest`，供所有子任务使用。
+标签会随同版本发布更新。优先使用镜像已安装的 Core，不重复下载或安装。
 手动 G5 可用受信变量指定镜像。
 
 在同一个容器验证 Core 版本和安装位置，再核对测试归属。

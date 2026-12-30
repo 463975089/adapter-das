@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 import importlib.util
-import io
 import json
 import os
 import shutil
@@ -8,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -26,89 +24,29 @@ PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_daily_image_tracks_the_latest_trusted_matching_publication(self):
-        from ci.vllm_daily_image import resolve
-
-        registry = "registry.example:5000"
-        version = "1.2.3"
-        digest = "sha256:" + "b" * 64
-        entries, data = [], {}
-
-        def publish(index, *, branch="main", tag_version=version, source=1, expired=False,
-                    workflow="nightly-image.yml", status="success", pinned=True):
-            run = dict(id=index, head_branch=branch, repository_id=1, head_repository_id=source,
-                       head_sha=f"{index:040x}")
-            entries.append(dict(name="image-tag-vllm", expired=expired, size_in_bytes=200,
-                                workflow_run=run, id=index, created_at=f"2026-01-{index:02}"))
-            data[f"runs/{index}"] = json.dumps(dict(
-                run, event="workflow_dispatch", path=".github/workflows/" + workflow,
-                status="completed", conclusion=status))
-            tag = f"{registry}/ci/vllm:{tag_version}-test-202601{index:02}-1600"
-            raw = io.BytesIO()
-            with zipfile.ZipFile(raw, "w") as archive:
-                archive.writestr("tag.txt", tag + "\n")
-                if pinned:
-                    archive.writestr("digest.txt", digest + "\n")
-            data[f"artifacts/{index}/zip"] = raw.getvalue()
-            return tag + ("@" + digest if pinned else "")
-
-        def get(path):
-            if path.startswith("artifacts?name=image-tag-vllm&"):
-                return json.dumps({"artifacts": entries})
-            return data[path]
-
-        old = publish(1, pinned=False)
-        self.assertEqual(resolve(get, "main", registry, version), (1, old))
-        latest = publish(2)
-        other = publish(3, branch="release/example")
-        publish(4, tag_version="1.2.30")
-        publish(5, expired=True)
-        publish(6, status="failure")
-        publish(7, workflow="unknown.yml")
-        publish(8, source=2)
-        self.assertEqual(resolve(get, "main", registry, version), (2, latest))
-        self.assertEqual(resolve(get, "release/example", registry, version), (3, other))
-        with self.assertRaisesRegex(ValueError, "no published"):
-            resolve(get, "main", registry, "1.2.4")
-
-    def test_daily_image_rejects_foreign_tags_and_malformed_metadata(self):
-        from ci.vllm_daily_image import image_ref
-
-        tag = "registry.example/ci/vllm:1.2.3-ubuntu-20260101-1111"
-        for value, extra in [(tag + "\nkey=value", {}), (tag.replace("registry", "other"), {}),
-                             (tag, {"digest.txt": "sha256:bad"}), (tag, {"unexpected": "x"}),
-                             ("registry.example/ci/vllm:1.2.3-latest", {})]:
-            raw = io.BytesIO()
-            with zipfile.ZipFile(raw, "w") as archive:
-                archive.writestr("tag.txt", value)
-                for key, content in extra.items():
-                    archive.writestr(key, content)
-            with self.assertRaises(ValueError):
-                image_ref(raw.getvalue(), "registry.example", "1.2.3")
-
-    @unittest.skipUnless(shutil.which("bash"), "requires bash")
-    def test_daily_image_publication_round_trip(self):
+    def test_daily_image_matches_the_existing_publisher(self):
         import yaml
-        from ci.vllm_daily_image import image_ref
+        from ci.vllm_runtime_check import daily_image
+        target = json.loads((ROOT / "ci/line_card.json").read_text(encoding="utf-8"))["targets"]["vllm"]
+        publisher = yaml.safe_load((ROOT / ".github/workflows/nightly-image.yml").read_text(encoding="utf-8"))
+        build = publisher["jobs"]["build-image"]
+        namespace = build["env"]["IMAGE_NAMESPACE"]
+        self.assertEqual(target["image_repository"], namespace + "/vllm")
+        self.assertIn('LATEST_TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-latest"',
+                      next(s["run"] for s in build["steps"] if s.get("name") == "Build and push"))
+        for version in (target["version"], "1.2.3"):
+            with self.subTest(version=version):
+                self.assertEqual(daily_image("registry.example:5000", dict(target, version=version)),
+                                 f"registry.example:5000/{namespace}/vllm:{version}-latest")
 
-        path = ROOT / ".github/workflows/nightly-image.yml"
-        steps = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["build-image"]["steps"]
-        save = next(s for s in steps if s.get("name") == "Save image tag")
-        tag = "registry.example/ci/vllm:1.2.3-ubuntu-20260101-1111"
-        digest = "sha256:" + "c" * 64
-        with tempfile.TemporaryDirectory() as tmp:
-            push = Path(tmp) / "push.log"
-            cmd = ["bash", "-c", save["run"].replace("${{ matrix.image }}", "vllm")]
-            env = dict(os.environ, TAG=tag, RUNNER_TEMP=Path(tmp).as_posix())
-            push.write_text("missing digest\n", encoding="ascii")
-            self.assertNotEqual(subprocess.run(cmd, env=env, cwd=tmp).returncode, 0)
-            push.write_text(f"{tag.split(':')[-1]}: digest: {digest} size: 123\n", encoding="ascii")
-            subprocess.run(cmd, env=env, cwd=tmp, check=True)
-            raw = io.BytesIO()
-            with zipfile.ZipFile(raw, "w") as archive:
-                for file in (Path(tmp) / "image-tag").iterdir():
-                    archive.write(file, file.name)
-            self.assertEqual(image_ref(raw.getvalue(), "registry.example", "1.2.3"), tag + "@" + digest)
+    def test_daily_image_rejects_malformed_inputs(self):
+        from ci.vllm_runtime_check import daily_image
+        target = dict(version="1.2.3", image_repository="ci/vllm")
+        for registry, config in [("", target), ("wrong/path", target),
+                                 ("registry", dict(target, version="1.2.3\nother=x")),
+                                 ("registry", dict(target, image_repository="ci/sglang"))]:
+            with self.assertRaises(ValueError):
+                daily_image(registry, config)
 
     def test_vllm_jobs_use_the_core_image_and_isolate_discovery(self):
         import yaml
@@ -116,7 +54,7 @@ class WorkflowTests(unittest.TestCase):
             path = ROOT / f".github/workflows/{name}.yml"
             jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
             read = next(s for s in jobs["image"]["steps"] if s.get("id") == "read")
-            self.assertEqual(read["run"].count("python3 -ISB ci/vllm_daily_image.py"), 1)
+            self.assertEqual(read["run"].count("python3 -ISB ci/vllm_runtime_check.py --image"), 1)
             sglang = next(s for s in jobs["image"]["steps"] if s.get("id") == "sglang_image")
             self.assertNotIn("ci_docker_image", read["run"])
             self.assertNotIn("GH_TOKEN", sglang.get("env", {}))
@@ -129,7 +67,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("inputs.lane == 'all'", read["if"])
                 self.assertIn('"ci-all"', read["if"])
             self.assertEqual(read["env"]["HARBOR_SITE"], "${{ vars.HARBOR_SITE }}")
-            self.assertEqual(jobs["image"]["permissions"], {"contents": "read", "actions": "read"})
+            self.assertNotIn("actions", jobs["image"].get("permissions", {}))
+            self.assertNotIn("GH_TOKEN", read["env"])
+            self.assertNotIn("gh api", read["run"])
             self.assertIn("vllm_image", jobs["image"]["outputs"])
             for key, job in jobs.items():
                 if key.startswith("vllm-"):

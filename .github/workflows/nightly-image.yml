@@ -22,8 +22,8 @@ name: Nightly Image
 # 命中缓存的 pip 层会静默沿用上一次的解析结果（2026-12-11 的 vllm 镜像就因此仍带
 # 12-04 构建的 deepgemm 2612041616）。
 #
-# image-tag-<image> 保存本次推送的 tag.txt。vLLM 同时保存 digest.txt，
-# 供下游任务按同一个 manifest 运行构建和测试。
+# 产物完整 tag 另以 artifact（image-tag-<image>，内容为 tag 的 tag.txt）形式留出，
+# 供下游任务在对应 build job 成功后读取本次推送的完整镜像引用。
 
 on:
   # 定时由外部仓库到点调 workflow_dispatch，本仓库不配置 schedule
@@ -128,26 +128,19 @@ jobs:
             -t "${TAG}" \
             -t "${LATEST_TAG}" \
             .
-          docker push "${TAG}" | tee "$RUNNER_TEMP/push.log"
+          docker push "${TAG}"
           docker push "${LATEST_TAG}"
           echo "pushed \`${TAG}\` and \`${LATEST_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
 
       # 完整 tag 以 artifact 留出（tag 在 workflow 内生成，外部无法从 API 精确获取）
       - name: Save image tag
         if: success()
-        run: |
-          mkdir -p "$RUNNER_TEMP/image-tag"
-          echo "$TAG" > "$RUNNER_TEMP/image-tag/tag.txt"
-          if [[ "${{ matrix.image }}" == vllm ]]; then
-            digest="$(awk '/digest: sha256:/ {print $3}' "$RUNNER_TEMP/push.log")"
-            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
-            echo "$digest" > "$RUNNER_TEMP/image-tag/digest.txt"
-          fi
+        run: echo "${TAG}" > tag.txt
       - uses: actions/upload-artifact@v4
         if: success()
         with:
           name: image-tag-${{ matrix.image }}
-          path: ${{ runner.temp }}/image-tag/
+          path: tag.txt
           retention-days: 3
 
       # 登记镜像记录（DashHub，口径同 vllm-plugin-das 的 release-docker-image）：
