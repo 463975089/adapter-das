@@ -746,8 +746,23 @@ PR 手动任务沿用公共构建和共享目录。Nightly 使用独立构建产
 ### Nightly 构建与设备
 
 在 HCU Nightly (K8s) 选择 `hosts=vllm` 只运行 vLLM。选择 `sglang` 时不申请
-vLLM 构建和设备。定时或 `all` 运行时两边共用镜像配置，SGLang 标签解析失败只会
-阻断依赖该标签的任务。
+vLLM 构建和设备。SGLang 读 `ci/ci_docker_image`，vLLM 构建和验证读
+`ci/ci_docker_image_vllm`。更新时根据镜像发布作业的推送记录核对 tag 和 manifest
+digest，使用 `tag@sha256:…` 固定版本。首个 0.36 版本来自
+[构建 52536894224](https://github.com/HYGON-AI/adapter-das/actions/runs/52536894224)。
+PR 标签任务读取可信基线，手动 G5 可用受信变量指定镜像。
+
+在同一个容器验证 Core 版本和安装位置，再核对测试归属。
+
+```bash
+HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py
+python3 -m pytest -q tests/adapter/test_ci_vllm_workflows.py tests/adapter/test_ci_vllm_lane.py tests/adapter/test_l1_gate_ownership.py
+```
+
+Core 的公开版本须匹配 `ci/line_card.json`，允许 DTK 本地构建后缀。只有 L1 临时容器
+移除 Plugin 以验证 Adapter 单独发现。其余任务保留镜像的 Plugin。依赖 Core 的参考
+测试通过 `tests/manifests/sglang_lane_vllm_host_exclusions.txt` 从 SGLang 两段移交
+到 vLLM，混合文件按函数移交。原生 MLA 由原来的逐卡参数组执行，不能重复或丢失。
 
 `vllm-build` 在构建池执行 L0 并编译一次。产物按运行 ID 和构建尝试号命名，保留
 7 天。各消费任务检出同一提交，核对 L0 提交、Git 树和 wheel 文件名及内容的 SHA256

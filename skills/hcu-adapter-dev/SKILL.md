@@ -7,6 +7,15 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 ## 海光 HCU 升级到 vLLM 0.36
 
+- 升级时先检查宿主镜像。SGLang 读 `ci/ci_docker_image`，vLLM 读可信基线的
+  `ci/ci_docker_image_vllm`。从镜像发布作业核对版本和 manifest digest，
+  与 `ci/line_card.json` 同步更新。构建和验收前执行
+  `HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py`。构建成功只证明 Adapter
+  产物可用，缺 Core、版本错误、导入被覆盖时先修镜像，不能记为模型或算子失败。
+- 仅 L1 宿主发现测试隔离 Plugin 的已安装入口，L1.5、模型、精度及通信保留 Plugin。
+  SGLang 两个测试段移交依赖 Core 的用例时，混合文件精确到测试函数，必须验证
+  `tools.vllm_lane` 的实际执行清单、原生参数组和各卡型归属。保留失败与缺报告判定。
+
 - **服务验收必须使用指定的安装包**。Rust 默认图只提供图统计模块，不把仓库根目录
   注入服务搜索路径。分别验证普通 CLI、Mooncake 与 Preload 客户端，保留外部 SDK。
   以实际 Worker 和 EngineCore 的导入位置核对版本。区分引擎启动超时、退出时强杀、

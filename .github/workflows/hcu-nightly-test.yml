@@ -56,6 +56,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       image: ${{ steps.read.outputs.image }}
+      vllm_image: ${{ steps.read.outputs.vllm_image }}
     steps:
       - name: Checkout base branch
         uses: actions/checkout@v4
@@ -72,8 +73,11 @@ jobs:
           # 缺失时直接报出来，比 tr 报 "No such file" 更容易定位
           [ -f ci/ci_docker_image ]             || { echo "::error::${{ github.ref_name }} 上没有 ci/ci_docker_image"; exit 1; }
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
-          echo "用镜像: $image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+          # Only the checked-out trusted base chooses runtime images.
+          image="$(tr -d '[:space:]' < ci/ci_docker_image_vllm)"
+          [[ "$image" =~ /vllm:[^@]+@sha256:[a-f0-9]{64}$ ]] || exit 2
+          echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
 
   # A tag lookup failure must not cancel the vLLM jobs on scheduled all-host runs.
   sglang-ref:
@@ -421,7 +425,7 @@ jobs:
     runs-on: hygon-build
     timeout-minutes: 30
     container:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
     env:
       HCU_ADAPTER_HOST: none
     defaults:
@@ -440,6 +444,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check vLLM Core before building Adapter wheels
+        run: HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py
       - name: L0 structural gate
         run: python3 ci/l0_gate.py
       - name: Build vLLM wheels once for this revision
@@ -485,7 +491,7 @@ jobs:
     runs-on: hygon-bw1100-1card
     timeout-minutes: 150
     container:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
     env:
       HCU_L1_TIMEOUT_SCALE: "2"
       VLLM_LANE_MODE: observe
@@ -579,6 +585,13 @@ jobs:
             echo "no cache seed at $HCU_CACHE_SEED -- cold JIT"
             echo "TVM_FFI_DISABLE_TORCH_C_DLPACK=1" >> "$GITHUB_ENV"
           fi
+
+      # This disposable job tests Adapter discovery without third-party
+      # entry points. Model and upstream jobs retain the integrated image.
+      - name: Isolate Adapter discovery in the L1 container
+        run: |
+          HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py
+          HCU_ADAPTER_HOST=none python3 -m pip uninstall -y hcu-vllm-das-plugin
 
       - name: vLLM host lane (ci/vllm_host_lane.sh)
         # 容器里只有分到的那张卡，编号固定为 0
@@ -925,7 +938,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: upstream
       nightly: true
@@ -943,7 +956,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: models
       nightly: true
@@ -962,7 +975,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-comm
       nightly: true
@@ -980,7 +993,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-readiness
       nightly: true
@@ -998,7 +1011,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-observe
       nightly: true
@@ -1016,7 +1029,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-numerics
       nightly: true
@@ -1034,7 +1047,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: parallel
       nightly: true

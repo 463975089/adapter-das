@@ -32,3 +32,43 @@ ignore tests/adapter/test_sparse_flashmla_abi.py
 ignore tests/adapter/test_sparse_flashmla_draft_metadata.py
 deselect tests/adapter/test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows
 deselect tests/kernels/test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh
+
+# Module imports must be routed before pytest collects either SGLang segment.
+ignore tests/adapter/test_dsa_indexer_consumer.py
+ignore tests/adapter/test_hy4_sparse_indexer.py
+ignore tests/adapter/test_vllm_allreduce.py
+ignore tests/adapter/test_vllm_allreduce_invariants.py
+ignore tests/adapter/test_vllm_allreduce_provider_inputs.py
+ignore tests/adapter/test_vllm_moe_aiter.py
+
+# These suites exercise V32/V4 indexer ownership and Core workspaces.
+ignore tests/adapter/test_deepseek_v4_dp_indexer.py
+ignore tests/adapter/test_deepseek_v4_indexer.py
+ignore tests/adapter/test_hy4_pcp_profile.py
+ignore tests/adapter/test_hy4_query_workspace_core.py
+ignore tests/adapter/test_minimax31_wheel_abi_guard.py
+ignore tests/kernels/test_shared_act_quant_precision.py
+deselect tests/adapter/test_hy4_prefill_windows.py::test_only_pure_single_chunk_can_use_compact_output_budget
+deselect tests/adapter/test_review_startup_contracts.py::test_general_plugin_does_not_require_v41_features
+deselect tests/kernels/test_grouped_int8_wo_a.py::test_quantization_and_integer_projection
+deselect tests/kernels/test_grouped_int8_wo_a.py::test_graph_replay_reads_changed_inputs_and_weights
+deselect tests/kernels/test_grouped_int8_wo_a.py::test_native_ties_to_even
+deselect tests/kernels/test_tra114_regressions.py::test_f006_no_v1_contract_bypass_and_real_fma_probe
+deselect tests/kernels/test_tra114_regressions.py::test_inverse_rope_preflight_streams_cases_and_keeps_mode_priority
+deselect tests/kernels/test_mla_sparse_decode.py::test_inplace_selector_updates_within_one_forward
+
+# The native vLLM inventory expands these selectors for each supported device.
+deselect tests/kernels/test_mla_sparse_decode.py::test_graph_builds_selectors_after_eager_warmup_in_same_forward
+deselect tests/kernels/test_mla_sparse_decode.py::test_native_decode_graph_fresh_plans
+deselect tests/kernels/test_mla_sparse_decode.py::test_native_decode_logical_views_match_materialized_inputs
+deselect tests/kernels/test_mla_sparse_decode.py::test_decode_writeback_honors_negative_views_and_empty_rows
+
+# The following reference kernels are qualified for gfx938.
+ignore tests/kernels/test_mla_inverse_rope_tiles.py # gfx938
+deselect tests/kernels/test_mla_native_plan_dynamic.py::test_captured_plan_and_attention_use_changed_counts # gfx938
+deselect tests/kernels/test_mla_native_plan_dynamic.py::test_dynamic_plan_matches_native # gfx938
+deselect tests/kernels/test_fused_topk_bias_384.py::test_adjacent_fp32_logits_preserve_native_sixth_expert # gfx938
+deselect tests/kernels/test_fused_topk_bias_384.py::test_correction_bias_roundtrip_matches_native_and_graph # gfx938
+deselect tests/kernels/test_tra114_regressions.py::test_f002_hot_reload_captured_hip_graph_and_edge_cases # gfx938
+deselect tests/kernels/test_tra114_regressions.py::test_f005_custom_ops_non_aliasing_and_opcheck # gfx938
+deselect tests/kernels/test_tra114_regressions.py::test_manual_p1_mega_seam_plus_norm_m128_and_boundary_m64_gpu_parity # gfx938

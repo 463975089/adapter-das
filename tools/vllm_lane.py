@@ -12,7 +12,7 @@ MLA = "tests/kernels/test_mla_sparse_decode.py"
 TRANSFERS = "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
 
 
-def host_inventory(root, kernels):
+def host_inventory(root, kernels, *, arch=None):
     """Give every exclusion one owner, including individual parameterized tests."""
     hosts = []
     for pattern in ("tests/adapter/test_vllm_*.py", "tests/adapter/cases/vllm_*.py",
@@ -24,8 +24,12 @@ def host_inventory(root, kernels):
     result = [(path, "host") for path in hosts]
     result.extend((path, "device") for path in kernels)
     entries = set()
+    # The native runner owns its exact parametrization (including the
+    # architecture-specific cases). Do not schedule the same selectors twice.
+    native = {node.partition("[")[0] for node in native_nodes(MLA, "gfx938")}
     for line in (root / TRANSFERS).read_text(encoding="utf-8").splitlines():
-        entry = line.partition("#")[0].strip()
+        entry, _, scope = line.partition("#")
+        entry = entry.strip()
         if not entry:
             continue
         match = re.fullmatch(
@@ -41,6 +45,12 @@ def host_inventory(root, kernels):
                 target == path and any(item.startswith(path + "::") for item in entries)):
             raise ValueError(f"overlapping vLLM host transfer: {target}")
         entries.add(target)
+        if arch:
+            if target in native:
+                continue
+            if scope.strip() == "gfx938" and arch != "gfx938":
+                print(f"VLLM-LANE: {target} EMPTY -- gfx938 only", file=sys.stderr)
+                continue
         if path not in owned:
             result.append((target, "contract"))
     return result
@@ -189,12 +199,12 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--installed"]:
         from importlib.metadata import version
 
-        for target, kind in host_inventory(Path.cwd(), files):
-            print(target, kind)
         summary = "--summary" in sys.argv[2:]
         if not summary and Path("tests/adapter/test_vllm_commit_fatal_discovery.py").is_file():
             check_host_discovery()
         arch, extra = native_files(version("vllm"), summary=summary)
+        for target, kind in host_inventory(Path.cwd(), files, arch=arch):
+            print(target, kind)
         if arch:
             print(arch, "architecture")
         for filename in extra:

@@ -68,6 +68,24 @@ def test_all_exclusions_have_exactly_one_vllm_owner():
             "contract") in inventory
 
 
+def test_installed_host_transfers_cover_both_sglang_segments_without_native_duplicates():
+    root = Path(__file__).resolve().parents[2]
+    kernels = vllm_lane.device_files(cpu_contracts.load())
+    inventory = dict(vllm_lane.host_inventory(root, kernels, arch="gfx938"))
+    other = dict(vllm_lane.host_inventory(root, kernels, arch="gfx936"))
+    assert "tests/kernels/test_mla_inverse_rope_tiles.py" not in other
+    assert "tests/kernels/test_mla_inverse_rope_tiles.py" in inventory
+    native = {n.partition("[")[0] for n in vllm_lane.native_nodes(vllm_lane.MLA, "gfx938")}
+    assert not (native & inventory.keys())
+    assert {p for p, _ in vllm_lane.host_inventory(root, kernels)} == inventory.keys() | native
+    assert native <= dict(vllm_lane.host_inventory(root, kernels, arch="")).keys()
+    manifest = (root / vllm_lane.TRANSFERS).read_text()
+    for name in ("dsa_indexer_consumer", "hy4_sparse_indexer", "vllm_allreduce",
+                 "vllm_allreduce_invariants", "vllm_allreduce_provider_inputs", "vllm_moe_aiter"):
+        path = f"tests/adapter/test_{name}.py"
+        assert path in other and f"ignore {path}\n" in manifest
+
+
 @pytest.mark.parametrize("entry", [
     "unknown tests/adapter/test_x.py",
     "ignore tests/adapter/test_x.py::test_foo",
@@ -220,6 +238,7 @@ esac
                  VLLM_PLUGINS="hcu_adapter", _HCU_ADAPTER_ACTIVE_HOST="vllm", PYTEST_ADDOPTS="-k hidden")
     transferred = run(**extra)
     assert transferred.returncode == 0 and "test_y.py::test_one PASS" in transferred.stdout, transferred
+    assert (tmp_path / "l1_vllm_test_y.py__test_one.log").is_file()
     assert run(**extra, TRANSFER_PASSED="0").returncode != 0
     assert run(**extra, TRANSFER_INCOMPLETE="1").returncode != 0
     assert run(**extra, TRANSFER_RC="5").returncode != 0

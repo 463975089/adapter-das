@@ -24,6 +24,49 @@ PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_vllm_jobs_use_the_core_image_and_isolate_discovery(self):
+        import yaml
+        card = json.loads((ROOT / "ci/line_card.json").read_text(encoding="utf-8"))
+        version = card["targets"]["vllm"]["version"]
+        image = (ROOT / "ci/ci_docker_image_vllm").read_text().strip()
+        self.assertIn(f"/vllm:{version}-", image)
+        self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
+        for name in ("hcu-nightly-test", "pr-hcu-test"):
+            path = ROOT / f".github/workflows/{name}.yml"
+            jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+            read = next(s for s in jobs["image"]["steps"] if s.get("id") == "read")
+            self.assertIn("ci/ci_docker_image_vllm", read["run"])
+            self.assertIn("vllm_image", jobs["image"]["outputs"])
+            for key, job in jobs.items():
+                if key.startswith("vllm-"):
+                    spec = job.get("container", job.get("with", {}))
+                    self.assertEqual(spec["image"], "${{ needs.image.outputs.vllm_image }}", key)
+                elif key in ("l1", "l15", "l2"):
+                    self.assertEqual(job["container"]["image"], "${{ needs.image.outputs.image }}")
+                code = "\n".join(s.get("run", "") for s in job.get("steps", []))
+                self.assertEqual("pip uninstall -y hcu-vllm-das-plugin" in code,
+                                 key == "vllm-lane")
+            if name == "hcu-nightly-test":
+                steps = str(jobs["vllm-build"]["steps"])
+                self.assertLess(steps.index("vllm_runtime_check.py"), steps.index("packaging/build.sh"))
+
+    def test_core_image_preflight_fails_before_inventory(self):
+        from ci import vllm_runtime_check as guard
+        dist = mock.Mock(version="0.36.0+dtk2610.torch2130")
+        dist.locate_file.return_value = ROOT / "vllm"
+        spec = mock.Mock(origin=ROOT / "vllm/__init__.py")
+        with mock.patch.object(guard.metadata, "distribution", return_value=dist) as find, \
+                mock.patch.object(guard.util, "find_spec", return_value=spec):
+            guard.verify("0.36.0")
+            with self.assertRaisesRegex(SystemExit, "Wrong vLLM"):
+                guard.verify("0.33.0")
+            spec.origin = ROOT / "other/vllm/__init__.py"
+            with self.assertRaisesRegex(SystemExit, "import does not resolve"):
+                guard.verify("0.36.0")
+            find.side_effect = guard.metadata.PackageNotFoundError("vllm")
+            with self.assertRaisesRegex(SystemExit, "Missing vLLM"):
+                guard.verify("0.36.0")
+
     def test_vllm_l2_card_names_failed_extra_gates_safely(self):
         from ci import feishu_notify as notify
 

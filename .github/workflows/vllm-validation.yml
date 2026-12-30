@@ -150,6 +150,8 @@ jobs:
         with:
           name: ${{ inputs.wheel-artifact }}
           path: .vllm-wheels
+      - name: Verify the vLLM runtime before installing Adapter wheels
+        run: python3 -I ci/vllm_runtime_check.py
       - name: Install this checkout's paired wheels
         env:
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
