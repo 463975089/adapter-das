@@ -172,7 +172,8 @@ def test_general_plugin_does_not_require_v41_features(monkeypatch, arch, version
     for name, action in [('vllm_fp8', 'install'), ('vllm_scaled_mm', 'install'),
                          ('vllm_allreduce', 'prepare_runtime'),
                          ('vllm_sparse_indexer', 'install'),
-                         ('vllm_flashmla', 'install'), ('vllm_pcp', 'install')]:
+                         ('vllm_flashmla', 'install'), ('vllm_pcp', 'install'),
+                       ('vllm_minimax_abi', 'install'), ('vllm_minimax_sparse', 'install')]:
         owner = importlib.import_module('hcu_adapter.bridges.' + name)
         monkeypatch.setattr(owner, action, lambda: None)
         if hasattr(owner, 'require_healthy'):

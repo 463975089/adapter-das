@@ -68,6 +68,24 @@ def test_all_exclusions_have_exactly_one_vllm_owner():
             "contract") in inventory
 
 
+@pytest.mark.parametrize("arch", ["gfx938", "gfx936", "gfx928"])
+def test_sglang_transfers_keep_one_applicable_core_owner(arch, monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(vllm_lane, "_hcu_arch", lambda: arch)
+    _, native = vllm_lane.native_files("0.36.0")
+    inventory = list(vllm_lane.installed_inventory(root, [], arch, native))
+    targets = [target for target, kind in inventory if kind == "contract"]
+    assert "tests/adapter/test_dsa_indexer_consumer.py" in targets
+    assert "tests/adapter/test_hy4_sparse_indexer.py" in targets
+    assert ("tests/kernels/test_mla_inverse_rope_tiles.py" in targets) == (arch == "gfx938")
+    assert vllm_lane.MLA + "::test_inplace_selector_updates_within_one_forward" in targets
+    assert vllm_lane.MLA + "::test_native_decode_graph_fresh_plans" not in targets
+    assert ((vllm_lane.MLA, "native") in inventory) == (arch in ("gfx936", "gfx938"))
+    assert not any("test_all_uniform_block_counts_and_mixed_rows" in t for t in targets)
+    assert "tests/kernels/test_shared_act_quant_precision.py::test_clamp_special_values_and_bf16_boundaries" in targets
+    assert not any("test_lightop_rejects_unaligned_width" in t for t in targets)
+
+
 @pytest.mark.parametrize("entry", [
     "unknown tests/adapter/test_x.py",
     "ignore tests/adapter/test_x.py::test_foo",
