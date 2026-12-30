@@ -11,13 +11,17 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
   稀疏 MLA 的自动选择只在提供者已注册、总开关及算子开关开启、Core 认可层配置时
   优先 FLASHMLA_SPARSE。保留 E5M2 的独立缓存布局，分别核对默认、显式及回退路径。
 
-- 升级时先检查宿主镜像。SGLang 读 `ci/ci_docker_image`。vLLM 从
+- **避免冗余操作**。先核对官方默认值、镜像预装包和现有 CI 步骤。
+  新增下载、构建、安装或检查前，说明已有流程缺什么。同一环境复用已核验的结果，
+  换容器或产物后重新核验。仅在确认缺包时按目标版本从受信源补装并复查。
+  版本不符或导入路径被覆盖时先定位原因，禁止用重复安装掩盖问题。
+- SGLang 读 `ci/ci_docker_image`。vLLM 从
   `HARBOR_SITE` 和 `ci/line_card.json` 中的 `targets.vllm` 读取仓库和版本，
   复用现有 Daily 标签。每轮只解析一次，单宿主任务只读对应配置。
-  禁止写死镜像地址、日期或摘要。已安装匹配的 Core 时不重复安装。
+  禁止写死镜像地址、日期或摘要。
   构建和验收前执行
   `HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py`。构建成功只证明 Adapter
-  产物可用，缺 Core、版本错误、导入被覆盖时先修镜像，不能记为模型或算子失败。
+  产物可用，Core 环境错误单独报告。
 - 仅 L1 宿主发现测试隔离 Plugin 的已安装入口，L1.5、模型、精度及通信保留 Plugin。
   SGLang 两个测试段移交依赖 Core 的用例时，混合文件精确到测试函数，必须验证
   `tools.vllm_lane` 的实际执行清单、原生参数组和各卡型归属。保留失败与缺报告判定。
