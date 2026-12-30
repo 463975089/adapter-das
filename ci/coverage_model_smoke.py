@@ -140,7 +140,6 @@ def run_mode(root, model, mode, work_root):
     try:
         wait_ready(server, port)
         log = wait_server_log(root, existing)
-        print(f"CoverageModel: {mode} server log {log}")
         out = work_root / mode
         result = subprocess.run(
             ["bash", str(root / "verify_precision.sh"), mode, port, str(log), str(out)],
