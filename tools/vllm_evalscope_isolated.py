@@ -5,12 +5,18 @@ Usage: python3 -m tools.vllm_evalscope_isolated CONTAINER /absolute/path/to/eval
 All benchmark selection, prompts, extraction, timeouts, tests and scoring come
 from EvalScope. Docker is needed on the host only. No Docker socket is mounted.
 """
+import argparse
 import hashlib
 import json
 from pathlib import PurePosixPath
 import subprocess as sp
 import sys
 import uuid
+
+if __package__:
+    from tools.vllm_humaneval_tasks import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
+else:
+    from vllm_humaneval_tasks import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
 
 DRIVER = r'''
 import json, sys, threading
@@ -59,9 +65,22 @@ def judge(image, source, payload):
     return json.loads(result.stdout)
 
 
-def record(seen, task_id, result):
+def cohort(args):
+    """Consume just the EvalScope limit, preserving all other arguments."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--limit", action="append", choices=tuple(map(str, TASK_COUNTS)))
+    options, rest = parser.parse_known_args(args)
+    if len(options.limit or []) > 1 or "--" in rest:
+        parser.error("expected at most one HumanEval --limit")
+    count = int(options.limit[0]) if options.limit else DEFAULT_TASK_COUNT
+    return task_ids(count), ["--limit", str(count), *rest]
+
+
+def record(seen, task_id, result, tasks=None):
     """Record one response for the requested problem, never the generated code."""
-    if (task_id not in {f"HumanEval/{i}" for i in range(32)}
+    if tasks is None:
+        tasks = task_ids(DEFAULT_TASK_COUNT)
+    if (task_id not in tasks
             or result.get("task_id") != task_id
             or type(result.get("passed")) is not bool):
         raise RuntimeError("Unexpected HumanEval response")
@@ -71,6 +90,7 @@ def record(seen, task_id, result):
 
 
 def main(container, venv, *args):
+    tasks, args = cohort(args)
     root = PurePosixPath(venv)
     if not root.is_absolute() or container.startswith("-"):
         raise SystemExit("Expected a container and an absolute virtual environment path")
@@ -86,6 +106,10 @@ def main(container, venv, *args):
            "-e", f"HF_HOME={root.parent}/hf", "-e", f"XDG_CACHE_HOME={root.parent}/cache",
            container, python,
            "-u", "-c", DRIVER, "eval", "--datasets", "humaneval", *args]
+    grade(cmd, image, source, tasks)
+
+
+def grade(cmd, image, source, tasks):
     seen = {}
     with sp.Popen(cmd, universal_newlines=True, stdin=sp.PIPE, stdout=sp.PIPE) as proc:
         try:
@@ -94,17 +118,19 @@ def main(container, venv, *args):
                     continue
                 payload = line.split("=", 1)[1]
                 task = json.loads(payload)["problem"]["task_id"]
+                if task not in tasks or task in seen:
+                    raise RuntimeError("Unexpected or duplicate HumanEval task before grading")
                 result = judge(image, source, payload)
-                record(seen, task, result)
+                record(seen, task, result, tasks)
                 print(json.dumps(result), file=proc.stdin, flush=True)
                 print("HumanEval result", task, result["passed"], flush=True)
         finally:
             proc.stdin.close()
     if proc.returncode:
         raise SystemExit(proc.returncode)
-    if set(seen) != {"HumanEval/%d" % i for i in range(32)}:
+    if set(seen) != set(tasks):
         raise SystemExit("Incomplete or unexpected task IDs")
-    print("Verified", sum(seen.values()), "/ 32", flush=True)
+    print("Verified", sum(seen.values()), "/", len(tasks), flush=True)
 
 
 if __name__ == "__main__":

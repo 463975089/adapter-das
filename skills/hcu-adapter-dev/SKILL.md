@@ -805,7 +805,10 @@ Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、�
 该扩展逐批记录，只用于观测调度模式，不能代表底层图回放次数或吞吐基准。
 上游前端能直接输出调度表时去掉扩展。
 
-在评测前指定 HumanEval 的题集和通过门槛。公共验收入口 `tools.vllm_evalscope` 和
+在评测前指定 HumanEval 的题集和通过门槛。宿主机的 `tools.vllm_evalscope_isolated`
+和报告验收共用 `tools.vllm_humaneval_tasks` 的题号定义。单独部署时一并复制该模块。
+隔离判题仅接收一次 `--limit`，省略时使用 32。重复题、越界题必须在启动该题的
+判题容器前拒绝。缺题或错误的回执不能作为一次完整评测。公共验收入口 `tools.vllm_evalscope` 和
 `tools.vllm_evalscope_matrix` 默认核对前 32 题。扩展到前 64 题时，数据集、EvalScope
 的 `--limit 64` 与验收的 `--task-count 64` 必须一致。检查编号 0–63 的完整独立窗口，
 不能把挑选的失败题或不同轮次的成绩拼进去。双前端矩阵的每个窗口均须全对。

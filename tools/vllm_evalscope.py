@@ -8,19 +8,19 @@ import re
 from pathlib import Path
 
 if __package__:
+    from tools.vllm_humaneval_tasks import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
     from tools.vllm_output_diagnostics import repeated_tail
     from tools.vllm_parallel_profile import (
         PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode, worker_dispatches,
     )
 else:
+    from vllm_humaneval_tasks import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
     from vllm_output_diagnostics import repeated_tail
     from vllm_parallel_profile import (
         PROFILES, TP_EP_AXES, check_layout, check_tp_ep_layout, resolve_graph_mode, worker_dispatches,
     )
 
-TASKS = tuple(f"HumanEval/{i}" for i in range(32))
-DEFAULT_TASK_COUNT = len(TASKS)
-TASK_COUNTS = (DEFAULT_TASK_COUNT, 64)
+TASKS = task_ids(DEFAULT_TASK_COUNT)
 _GENERATION = r"/v1/(?:chat/completions|completions|responses)"
 _URL = rf'({_GENERATION})/?(?:\?[^"\s]*)?'
 _UVICORN_POST = re.compile(rf'"POST {_URL} HTTP/[\d.]+"\s+([0-9]{{3}})\b')
@@ -184,13 +184,6 @@ def _rows(path):
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             yield json.loads(line)
-
-
-def task_ids(count):
-    # The expected cohort is chosen before scoring, never inferred from evidence.
-    if type(count) is not int or count not in TASK_COUNTS:
-        raise ValueError(f"Expected a HumanEval task count in {TASK_COUNTS}")
-    return TASKS if count == DEFAULT_TASK_COUNT else tuple(f"HumanEval/{i}" for i in range(count))
 
 
 def _index(rows, field, tasks):

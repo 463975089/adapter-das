@@ -2712,6 +2712,70 @@ def test_mooncake_invalid_transfer_cli(monkeypatch, capsys, option, value, metri
     assert option in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("args,count", [
+    ([], 32), (["--limit", "32"], 32), (["--limit=64"], 64), (["--limit", "64"], 64),
+])
+def test_isolated_cohort_uses_evalscope_limit_and_preserves_options(args, count):
+    from tools.vllm_evalscope import task_ids
+    from tools.vllm_evalscope_isolated import cohort
+
+    rest = ["--eval-batch-size", "8", "--generation-config", '{"max_tokens":32768}']
+    tasks, command = cohort([*rest, *args])
+    assert tasks == task_ids(count)
+    assert command == ["--limit", str(count), *rest]
+
+
+@pytest.mark.parametrize("args", [
+    ["--limit", "16"], ["--limit", "64", "--limit=32"], ["--limit=0.5"], ["--limit"], ["--", "--limit=64"],
+])
+def test_isolated_grader_rejects_ambiguous_count_before_docker(monkeypatch, args):
+    from tools import vllm_evalscope_isolated as isolated
+
+    monkeypatch.setattr(isolated.sp, "check_output", lambda *a, **kw: pytest.fail("unexpected docker call"))
+    with pytest.raises(SystemExit):
+        isolated.main("model", "/tmp/he/env", *args)
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "duplicate", "outside", "wrong-result"])
+def test_isolated_64_requires_all_tasks_in_one_run(monkeypatch, capsys, fault):
+    import io
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from tools import vllm_evalscope_isolated as isolated
+
+    tasks = list(reversed(range(64)))
+    if fault == "missing":
+        tasks.pop()
+    if fault == "duplicate":
+        tasks[-1] = tasks[0]
+    if fault == "outside":
+        tasks[-1] = 64
+    lines = ["HE_ISOLATE=" + json.dumps({"problem": {"task_id": f"HumanEval/{i}"}}) for i in tasks]
+    graded = []
+
+    def judge(image, source, payload):
+        task = json.loads(payload)["problem"]["task_id"]
+        graded.append(task)
+        return {"task_id": "HumanEval/0" if fault == "wrong-result" else task, "passed": task != "HumanEval/2"}
+
+    def process(cmd, **kwargs):
+        assert cmd[cmd.index("--limit") + 1] == "64"
+        return nullcontext(SimpleNamespace(stdin=io.StringIO(), stdout=lines, returncode=0))
+
+    monkeypatch.setattr(isolated.sp, "Popen", process)
+    monkeypatch.setattr(isolated, "judge", judge)
+    expected, cmd = isolated.cohort(["--limit", "64"])
+    if fault == "none":
+        isolated.grade(cmd, "image", "source", expected)
+        assert "Verified 63 / 64" in capsys.readouterr().out
+        assert len(graded) == 64
+    else:
+        with pytest.raises(SystemExit if fault == "missing" else RuntimeError):
+            isolated.grade(cmd, "image", "source", expected)
+        assert "Verified" not in capsys.readouterr().out
+        assert len(graded) < 64
+
+
 def test_isolated_grader_counts_one_boolean_per_matching_task():
     from tools.vllm_evalscope_isolated import record
 

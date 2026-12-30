@@ -674,8 +674,11 @@ EvalScope 按引擎核对服务身份、空闲状态、请求总量和解码输�
 /tmp/he036/env/bin/python -m tools.vllm_evalscope /tmp/he036/qwen3 --model /models/Qwen3-8B --require-thinking --minimum-passed 32 --expected-generation '{"max_tokens":32768,"temperature":0.6,"top_p":0.95,"top_k":20,"presence_penalty":1.5,"seed":0,"timeout":1800,"retries":0}' > /tmp/he036/qwen3-summary.json
 ```
 
-公共验收默认检查 HumanEval 前 32 题。若计划检查前 64 题，先准备编号 0–63 的
-完整题集，评测时使用 `--limit 64` 和新目录。单轮验收与双前端矩阵都接受
+隔离判题入口和公共验收默认检查 HumanEval 前 32 题。若计划检查前 64 题，先准备编号
+0–63 的完整题集。将上述 `--dataset-args` 指向该目录，使用 `--limit 64` 和新输出目录。
+隔离判题入口只接受一个 `--limit`，可选 32 或 64。省略时向 EvalScope 显式传入 32。
+题目按返回的 ID 去重，允许乱序返回。遇到重复或越界题会在执行该题前终止，缺题也会失败。
+单轮验收与双前端矩阵都接受
 `--task-count 64`。矩阵的每个模型与前端组合必须单独完成 64 题并全部答对。
 检查器不从已有报告推断题数。遗漏、重复、答题与判题编号不一致或 32 题数据混入
 64 题窗口都应失败。启用 PD 检查时，两端的请求数要分别等于题数。
