@@ -68,22 +68,25 @@ def test_all_exclusions_have_exactly_one_vllm_owner():
             "contract") in inventory
 
 
-def test_installed_host_transfers_cover_both_sglang_segments_without_native_duplicates():
+@pytest.mark.parametrize("arch", ["gfx938", "gfx936", "gfx928"])
+def test_sglang_transfers_keep_one_applicable_core_owner(arch, monkeypatch):
     root = Path(__file__).resolve().parents[2]
-    kernels = vllm_lane.device_files(cpu_contracts.load())
-    inventory = dict(vllm_lane.host_inventory(root, kernels, arch="gfx938"))
-    other = dict(vllm_lane.host_inventory(root, kernels, arch="gfx936"))
-    assert "tests/kernels/test_mla_inverse_rope_tiles.py" not in other
-    assert "tests/kernels/test_mla_inverse_rope_tiles.py" in inventory
-    native = {n.partition("[")[0] for n in vllm_lane.native_nodes(vllm_lane.MLA, "gfx938")}
-    assert not (native & inventory.keys())
-    assert {p for p, _ in vllm_lane.host_inventory(root, kernels)} == inventory.keys() | native
-    assert native <= dict(vllm_lane.host_inventory(root, kernels, arch="")).keys()
-    manifest = (root / vllm_lane.TRANSFERS).read_text()
-    for name in ("dsa_indexer_consumer", "hy4_sparse_indexer", "vllm_allreduce",
-                 "vllm_allreduce_invariants", "vllm_allreduce_provider_inputs", "vllm_moe_aiter"):
-        path = f"tests/adapter/test_{name}.py"
-        assert path in other and f"ignore {path}\n" in manifest
+    monkeypatch.setattr(vllm_lane, "_hcu_arch", lambda: arch)
+    _, native = vllm_lane.native_files("0.36.0")
+    inventory = list(vllm_lane.installed_inventory(root, [], arch, native))
+    targets = [target for target, kind in inventory if kind == "contract"]
+    assert len(targets) == len(set(targets))
+    native_owners = {n.partition("[")[0] for n in vllm_lane.native_nodes(vllm_lane.MLA, "gfx938")}
+    assert native_owners.isdisjoint(targets)
+    assert "tests/adapter/test_dsa_indexer_consumer.py" in targets
+    assert "tests/adapter/test_hy4_sparse_indexer.py" in targets
+    assert ("tests/kernels/test_mla_inverse_rope_tiles.py" in targets) == (arch == "gfx938")
+    assert vllm_lane.MLA + "::test_inplace_selector_updates_within_one_forward" in targets
+    assert vllm_lane.MLA + "::test_native_decode_graph_fresh_plans" not in targets
+    assert ((vllm_lane.MLA, "native") in inventory) == (arch in ("gfx936", "gfx938"))
+    assert not any("test_all_uniform_block_counts_and_mixed_rows" in t for t in targets)
+    assert "tests/kernels/test_shared_act_quant_precision.py::test_clamp_special_values_and_bf16_boundaries" in targets
+    assert not any("test_lightop_rejects_unaligned_width" in t for t in targets)
 
 
 @pytest.mark.parametrize("entry", [

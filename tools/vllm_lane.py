@@ -12,7 +12,7 @@ MLA = "tests/kernels/test_mla_sparse_decode.py"
 TRANSFERS = "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
 
 
-def host_inventory(root, kernels, *, arch=None):
+def host_inventory(root, kernels):
     """Give every exclusion one owner, including individual parameterized tests."""
     hosts = []
     for pattern in ("tests/adapter/test_vllm_*.py", "tests/adapter/cases/vllm_*.py",
@@ -24,12 +24,8 @@ def host_inventory(root, kernels, *, arch=None):
     result = [(path, "host") for path in hosts]
     result.extend((path, "device") for path in kernels)
     entries = set()
-    # The native runner owns its exact parametrization (including the
-    # architecture-specific cases). Do not schedule the same selectors twice.
-    native = {node.partition("[")[0] for node in native_nodes(MLA, "gfx938")}
     for line in (root / TRANSFERS).read_text(encoding="utf-8").splitlines():
-        entry, _, scope = line.partition("#")
-        entry = entry.strip()
+        entry = line.partition("#")[0].strip()
         if not entry:
             continue
         match = re.fullmatch(
@@ -45,12 +41,6 @@ def host_inventory(root, kernels, *, arch=None):
                 target == path and any(item.startswith(path + "::") for item in entries)):
             raise ValueError(f"overlapping vLLM host transfer: {target}")
         entries.add(target)
-        if arch:
-            if target in native:
-                continue
-            if scope.strip() == "gfx938" and arch != "gfx938":
-                print(f"VLLM-LANE: {target} EMPTY -- gfx938 only", file=sys.stderr)
-                continue
         if path not in owned:
             result.append((target, "contract"))
     return result
@@ -129,6 +119,33 @@ def native_nodes(path, arch=None):
     return nodes
 
 
+def installed_inventory(root, kernels, arch, native):
+    """Route transfers once, before strict pytest accounting and shard selection."""
+    # On the 0.36 line the native runner owns these functions on supported
+    # cards. Other cards must not collect them as strict (always skipped)
+    # contracts either. Keep CPU selector tests in the same module separate.
+    native_tests = {node.partition("[")[0] for node in native_nodes(MLA, "gfx938")}
+    gfx938_files = {
+        "tests/kernels/test_fused_topk_bias_384.py",
+        "tests/kernels/test_mla_inverse_rope_tiles.py",
+        "tests/kernels/test_mla_native_plan_dynamic.py",
+    }
+    gfx938_tests = {
+        "tests/kernels/test_tra114_regressions.py::test_f002_hot_reload_captured_hip_graph_and_edge_cases",
+        "tests/kernels/test_tra114_regressions.py::test_f005_custom_ops_non_aliasing_and_opcheck",
+        "tests/kernels/test_tra114_regressions.py::test_manual_p1_mega_seam_plus_norm_m128_and_boundary_m64_gpu_parity",
+    }
+    for target, kind in host_inventory(root, kernels):
+        if arch and target in native_tests:
+            continue
+        path = target.partition("::")[0]
+        if arch and arch != "gfx938" and (path in gfx938_files or target in gfx938_tests):
+            continue
+        yield target, kind
+    for path in native:
+        yield path, "native"
+
+
 def run_native(path):
     import pytest
 
@@ -203,11 +220,9 @@ if __name__ == "__main__":
         if not summary and Path("tests/adapter/test_vllm_commit_fatal_discovery.py").is_file():
             check_host_discovery()
         arch, extra = native_files(version("vllm"), summary=summary)
-        for target, kind in host_inventory(Path.cwd(), files, arch=arch):
-            print(target, kind)
         if arch:
             print(arch, "architecture")
-        for filename in extra:
-            print(filename, "native")
+        for target, kind in installed_inventory(Path.cwd(), files, arch, extra):
+            print(target, kind)
     else:
         print(*files, sep="\n")
