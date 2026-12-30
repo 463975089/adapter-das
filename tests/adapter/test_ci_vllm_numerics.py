@@ -3,6 +3,7 @@
 """CPU-only negative controls for the three fresh vLLM Engine trials."""
 
 import json
+import math
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -98,6 +99,10 @@ def test_extract_rejects_incomplete_and_unrelated_responses():
         extract(request, case)
     output.logprobs = [{i: SimpleNamespace(logprob=-4.) for i in range(20)}] * STEPS
     with pytest.raises(ValueError, match="missing top20"):
+        extract(request, case)
+    output.token_ids = [19] * STEPS
+    output.logprobs[-1] = {i: SimpleNamespace(logprob=-2.9) for i in range(20)}
+    with pytest.raises(ValueError, match="top20 probability mass exceeds one"):
         extract(request, case)
 
 
@@ -423,11 +428,37 @@ def test_bf16_switch_compares_all_positions_and_checks_providers():
         suite.evaluate_bf16(cases, runs)
 
 
+@pytest.mark.parametrize("modes", [("0",), ("1",), ("default",), MODES])
+def test_bf16_switch_rejects_excess_top20_mass_even_for_agreeing_modes(modes):
+    cases, runs, _ = evidence()
+    for mode in modes:
+        top = runs[mode]["rows"][0]["top20"]
+        top[0] = [(lp + 0.1, token) for lp, token in top[0]]
+        assert max(lp for lp, _ in top[0]) < 0
+    with pytest.raises(ValueError, match="top20 probability mass exceeds one"):
+        suite.evaluate_bf16(cases, runs)
+
+
+@pytest.mark.parametrize("mass", [0.6, 1.0000099, 1.0000101])
+def test_bf16_switch_checks_last_position_but_allows_a_tail_and_roundoff(mass):
+    cases, runs, _ = evidence()
+    for run in runs.values():
+        row = run["rows"][-1]
+        row["top20"][-1] = [(math.log(mass / 20), i) for i in range(12, 32)]
+    if mass > 1.00001:
+        with pytest.raises(ValueError, match="top20 probability mass exceeds one"):
+            suite.evaluate_bf16(cases, runs)
+    else:
+        items, _, _ = suite.evaluate_bf16(cases, runs)
+        assert set(items.values()) == {"PASS"}
+
+
 def test_bf16_switch_rejects_different_greedy_tokens_even_on_ties():
     cases, runs, _ = evidence()
     for run in runs.values():
         top = run["rows"][0]["top20"][0]
-        top[1] = (top[0][0], 30)
+        tied = math.log((math.exp(top[0][0]) + math.exp(top[1][0])) / 2)
+        top[:2] = [(tied, 31), (tied, 30)]
     runs["1"]["rows"][0]["token_ids"][0] = 30
     items, metrics, details = suite.evaluate_bf16(cases, runs)
     assert metrics["1"]["max_switch_logprob_error"] == 0

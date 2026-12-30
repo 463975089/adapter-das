@@ -156,6 +156,7 @@ def evaluate_bf16(cases, runs):
                     or not any(i == token and p == max(x[0] for x in scores) for p, i in scores)
                 ):
                     raise ValueError("invalid greedy BF16 top20")
+                accuracy.check_top20_mass(scores)
             rows.append({
                 "label": case["label"],
                 "matches": sum(a == b for a, b in zip(off["token_ids"], ids)),

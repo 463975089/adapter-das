@@ -761,6 +761,10 @@ PIECEWISE 均要有实际调度。Rust 默认图使用 CI 的 GraphDispatchWorke
 `source=worker_dispatch`，Python 使用 API 统计表。两种来源禁止混计，eager 不注入观测器。
 独立执行 `python -m tools.vllm_model_suite` 时同样检查 Rust worker 能加载观测器。
 测试器仅为带此扩展的子进程补充模块路径。日常服务无需设置 PYTHONPATH。
+普通启动示例省略 `--cudagraph-metrics` 和 `--worker-extension-cls`，保留默认图。
+逐批调度行仅用于 CI 图验收。可提供单独的日志阅读版，验收必须读取原始日志。
+按日期、实际安装版本和进程区分运行记录，单独报告精度和退出结果。
+退出码为 0 但有 nanobind 泄漏告警时，退出验收仍失败。
 仅当挂载位置不同于 L2 默认值时设置 Actions
 变量 `HCU_VLLM_MODEL_ROOT`。不要为普通 PR 标签自动申请四卡资源。
 
@@ -826,6 +830,8 @@ Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、�
 vLLM 的手动 CI 和 nightly 均用 `ci/vllm_extended.sh vllm-numerics` 运行
 `--bf16-switch`。核对模型和输出头均为 BF16，关闭组作基线，开启和默认组
 分别核对全部 24 个贪心 token 与共同前缀的 Top20 最大 logprob 差值（不超过 0.15）。
+三组在采集和复核时都逐位置检查 Top20 概率和。允许尾部概率，
+超过 `1 + 1e-5` 则拒绝该证据，即使三组完全相同。
 保留每组算子调度与独立 LightOp 命中证据。开关一致性不能替代 L2 模型精度。
 CPU FP32 仅供显式独立诊断，不纳入 vLLM CI。禁止用历史报告、显式后端或
 输出头覆盖替代默认 BF16 验收。SGLang 的精度检查保持独立。
