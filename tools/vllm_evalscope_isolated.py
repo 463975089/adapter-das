@@ -47,9 +47,9 @@ if __name__ == "__main__":
 def judge(image, source, payload):
     name = "evalscope-he-" + uuid.uuid4().hex
     args = [
-        "docker", "run", "--rm", "--name", name, "-i", "--network", "none",
+        "docker", "run", "--rm", "--pull=never", "--name", name, "-i", "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", "65534:65534", "--memory", "256m", "--pids-limit", "24",
+        "--user", "65534:65534", "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "24",
         "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m,mode=1777",
         "--entrypoint", "/usr/local/bin/python", image, "-I", "-S", "-B", "-c",
         "import json,sys,os; src,item=json.load(sys.stdin); "

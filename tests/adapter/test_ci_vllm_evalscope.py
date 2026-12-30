@@ -2800,6 +2800,8 @@ def test_humaneval_judge_uses_a_fresh_offline_container(monkeypatch):
 
     def execute(args, **kwargs):
         assert args[:3] == ["docker", "run", "--rm"]
+        assert "--pull=never" in args
+        assert args[args.index("--memory") + 1] == args[args.index("--memory-swap") + 1] == "256m"
         assert "--read-only" in args and "--privileged" not in args
         assert not set(args).intersection({"-v", "--volume", "--mount", "--device"})
         for flag, value in (("--network", "none"), ("--user", "65534:65534"),
