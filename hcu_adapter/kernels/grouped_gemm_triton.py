@@ -17,7 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-# Tiles from tests/tools/_probe_grouped_gemm_bench.py sweeps on BW1101 (V4.1 EP8 gate_up/down
+# Tiles from tests/tools/_probe_grouped_gemm_bench.py sweeps on the tuning device (V4.1 EP8 gate_up/down
 # shapes): BM=32/BN=64/8 warps is best for decode-sized groups and within 25% of the best prefill tile.
 _BLOCK_M = 32
 _BLOCK_N = 64

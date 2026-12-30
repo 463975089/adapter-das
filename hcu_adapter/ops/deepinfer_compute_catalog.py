@@ -436,7 +436,7 @@ BACKEND_CATALOG = {'deep_gemm.cublaslt_gemm_nt': {'native': {'status': 'candidat
                                                                               'the torch tier); per-32 '
                                                                               'packed UE8M0 recipes only, '
                                                                               'others use the torch tier; '
-                                                                              'tiles from a BW1101 sweep '
+                                                                              'tiles from a tuning device sweep '
                                                                               '(tests/tools/_probe_grouped_gemm_bench.py)'}},
  'deep_gemm.fp8_fp4_mqa_logits': {'torch': {'status': 'candidate',
                                             'implementation': 'hcu_adapter.kernels.mla_attention_emu.fp8_fp4_mqa_logits',

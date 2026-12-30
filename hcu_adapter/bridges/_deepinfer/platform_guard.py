@@ -4,7 +4,7 @@
 """SM100-only platform answers that HCU must replace (governance §0.5 guardrail list).
 
 deep_cluster.hardware.get_bf16_tflops_limit raises for anything but SM100 /
-Ascend; deepinfer's LLMEngine only uses it as the MFU denominator. BW1101 has
+Ascend; deepinfer's LLMEngine only uses it as the MFU denominator. the tuning device has
 no verified peak in this repo, so the default is "uncalibrated" (infinite peak,
 MFU reported as 0) unless HCU_BF16_TFLOPS supplies the device spec value.
 """
