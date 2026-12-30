@@ -119,6 +119,33 @@ def native_nodes(path, arch=None):
     return nodes
 
 
+def installed_inventory(root, kernels, arch, native):
+    """Route transfers once, before strict pytest accounting and shard selection."""
+    # On the 0.36 line the native runner owns these functions on supported
+    # cards. Other cards must not collect them as strict (always skipped)
+    # contracts either. Keep CPU selector tests in the same module separate.
+    native_tests = {node.partition("[")[0] for node in native_nodes(MLA, "gfx938")}
+    gfx938_files = {
+        "tests/kernels/test_fused_topk_bias_384.py",
+        "tests/kernels/test_mla_inverse_rope_tiles.py",
+        "tests/kernels/test_mla_native_plan_dynamic.py",
+    }
+    gfx938_tests = {
+        "tests/kernels/test_tra114_regressions.py::test_f002_hot_reload_captured_hip_graph_and_edge_cases",
+        "tests/kernels/test_tra114_regressions.py::test_f005_custom_ops_non_aliasing_and_opcheck",
+        "tests/kernels/test_tra114_regressions.py::test_manual_p1_mega_seam_plus_norm_m128_and_boundary_m64_gpu_parity",
+    }
+    for target, kind in host_inventory(root, kernels):
+        if arch and target in native_tests:
+            continue
+        path = target.partition("::")[0]
+        if arch and arch != "gfx938" and (path in gfx938_files or target in gfx938_tests):
+            continue
+        yield target, kind
+    for path in native:
+        yield path, "native"
+
+
 def run_native(path):
     import pytest
 
@@ -189,15 +216,13 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--installed"]:
         from importlib.metadata import version
 
-        for target, kind in host_inventory(Path.cwd(), files):
-            print(target, kind)
         summary = "--summary" in sys.argv[2:]
         if not summary and Path("tests/adapter/test_vllm_commit_fatal_discovery.py").is_file():
             check_host_discovery()
         arch, extra = native_files(version("vllm"), summary=summary)
         if arch:
             print(arch, "architecture")
-        for filename in extra:
-            print(filename, "native")
+        for target, kind in installed_inventory(Path.cwd(), files, arch, extra):
+            print(target, kind)
     else:
         print(*files, sep="\n")
