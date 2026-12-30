@@ -170,7 +170,7 @@ class KVQualificationTests(unittest.TestCase):
             self.assertEqual((case["id"], case["kv_cache_dtype"], devices), ("q3-fp8", "fp8", [7]))
             self.assertTrue(case["verify_graphs"])
             self.assertEqual(case["attention_backend"], "FLASH_ATTN")
-            alias = "test-eager" if case["eager"] or fault == "same-alias" else "test-default"
+            alias = case["_graph_services"]["eager" if case["eager"] or fault == "same-alias" else "graph"]
             owner = "different-run" if not case["eager"] and fault == "foreign-log" else alias
             log = (f"Initializing a V1 LLM engine dtype=torch.bfloat16, kv_cache_dtype={fmt}, "
                    f"served_model_name={owner}, enable_prefix_caching=True\n")
@@ -186,7 +186,7 @@ class KVQualificationTests(unittest.TestCase):
                                      for g in suite.GATES[1:]})
             # A different amount of KV memory can remain after graph capture.
             length = 40960 if case["eager"] else 32768
-            record.update(served_model_name=alias,
+            record.update(served_model_name=alias, graph_services=case["_graph_services"], model_path=str(root),
                           context_length=dict(requested=-1, served=length,
                                               decisions=suite.auto_fit_decisions(log)),
                           context_limit=dict(model=alias, verdict="PASS", prompt_ids_verified=True,

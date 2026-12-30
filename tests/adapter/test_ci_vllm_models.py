@@ -1897,11 +1897,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             launch.assert_not_called()
 
     @staticmethod
+    def _launch(record, eager):
+        names = {"eager": "eager-alias", "graph": "graph-alias"}
+        name = names["eager" if eager else "graph"]
+        case = dict(tp=1, verify_graphs=True, eager=eager, rust=record.get("rust_requested"))
+        return dict(id="demo", model_path="/m", graph_services=names, served_model_name=name,
+                    command=suite.server_argv(case, "/m", 8100 if eager else 8101, name))
+
+    @staticmethod
     def _graph_run(record, **overrides):
+        record.update(ModelSuiteTests._launch(record, True))
         start = b"Graph capturing finished in 2 secs\n"
         log = (start + b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
                b"| 5 | 8 | 3 | PIECEWISE | 2 |\n| 4 | 4 | 0 | FULL | 2 |\n")
-        return dict(record, gates={**record["gates"], "G5-graph": "PASS"},
+        return dict(record, **ModelSuiteTests._launch(record, False),
+                    gates={**record["gates"], "G5-graph": "PASS"},
                     graphs=suite.graph_evidence(log.decode()),
                     probe_graph_window=suite.probe_graph_window(start, log), **overrides)
 
@@ -2430,6 +2440,47 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertEqual(run["graphs"], suite.graph_evidence(after.decode()))
                     self.assertEqual(run["graphs"]["verdict"], "PASS")
 
+    def test_graph_pair_binds_launch_roles_settings_and_service_names(self):
+        ref = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
+               "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
+               "responses": {k: {"usage": {"prompt_tokens": 7}} for k in suite.GATES[1:]}}
+        graph = self._graph_run(ref)
+        self.assertEqual(suite.compare_graphs(ref, graph)["verdict"], "PASS")
+        cmd = graph["command"]
+        incomplete = {key: value for key, value in ref.items() if key != "graph_services"}
+        for wrong in (incomplete, graph, dict(ref, command=cmd), dict(ref, command=None),
+                      dict(ref, served_model_name=graph["served_model_name"]),
+                      dict(ref, graph_services={"eager": "eager-alias", "graph": "another"}),
+                      dict(ref, model_path="/other"), dict(ref, id="other")):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(suite.compare_graphs(wrong, graph)["gates"]["G5-graph"], "FAIL")
+        for extra in (["--attention-backend", "TRITON_ATTN"], ["--kv-cache-dtype", "fp8_e5m2"],
+                      ["--max-model-len", "1024"], ["--kv-cache-memory-bytes", "4096"],
+                      ["--port", "8101"], ["--enforce-eager"], ["--cudagraph-metrics"],
+                      ["--worker-extension-cls", "other"], ["--compilation-config", "{}"]):
+            with self.subTest(extra=extra):
+                other = dict(graph, command=cmd + extra)
+                self.assertEqual(suite.compare_graphs(ref, other)["verdict"], "FAIL")
+
+    def test_graph_launch_equivalence_keeps_only_intentional_differences(self):
+        for rust in (False, True):
+            for compiler in (None, {"backend": "eager"}, suite.SILU_CONFIG,
+                             {suite.PREFILL_SIZES: [1, 2, 4, 8]},
+                             {**suite.SILU_ROPE_CONFIG, suite.PREFILL_SIZES: [1, 2, 4, 8]}):
+                with self.subTest(rust=rust, compiler=compiler):
+                    runs = []
+                    for eager in (True, False):
+                        case = dict(tp=2, rust=rust, eager=eager, verify_graphs=True,
+                                    attention_backend="FLASH_ATTN", compilation_config=compiler)
+                        arm = dict(self._launch({"rust_requested": rust}, eager), rust_requested=rust)
+                        arm["command"] = suite.server_argv(case, "/m", 8100, arm["served_model_name"])
+                        runs.append(arm)
+                    self.assertTrue(suite._same_graph_pair(*runs))
+                    self.assertFalse(suite._same_graph_pair(*reversed(runs)))
+                    cmd = runs[1]["command"]
+                    cmd[cmd.index("FLASH_ATTN")] = "TRITON_ATTN"
+                    self.assertFalse(suite._same_graph_pair(*runs))
+
     def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
         r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
              "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
@@ -2602,7 +2653,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                       "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
                       "rust_requested": False, "graph_probes": original,
                       "probe_logprobs": replay, "probe_receipts": receipts}
-            return self._graph_run(record) if model == "graph-alias" else record
+            if model == "graph-alias":
+                return self._graph_run(record)
+            return dict(record, **self._launch(record, True))
 
         eager = arm("eager-alias", [" 3"])
         graph = json.loads(json.dumps(arm("graph-alias", [" 3"])))

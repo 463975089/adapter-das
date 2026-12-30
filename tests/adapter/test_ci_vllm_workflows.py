@@ -713,7 +713,8 @@ class WorkflowTests(unittest.TestCase):
                     path.parent.mkdir(parents=True)
                     self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
                     eager = mode == "eager"
-                    name = case["served_model_name"] = "ci-" + mid + "-" + ("a" if eager else "b") * 32
+                    case["graph_services"] = {"eager": f"ci-{mid}-" + "a" * 32, "graph": f"ci-{mid}-" + "b" * 32}
+                    name = case["served_model_name"] = case["graph_services"]["eager" if eager else "graph"]
                     arm = dict(profile, eager=eager, verify_graphs=True)
                     case["command"] = suite.server_argv(arm, case["model_path"], 16276, name)
                     rows = [dict(prompt=p, model=name, finish_reason="stop",

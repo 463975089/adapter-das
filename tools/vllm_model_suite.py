@@ -1682,6 +1682,61 @@ def _probe_window_passed(run):
     return all(n >= 0 for n in available.values())
 
 
+def _graph_launch_key(run, eager):
+    """Normalize only the per-launch fields and the graph-specific flags of server_argv."""
+    cmd = run.get("command")
+    if not isinstance(cmd, list) or len(cmd) < 10 or not all(isinstance(x, str) for x in cmd):
+        return None
+    if (not isinstance(run.get("id"), str) or not run["id"] or not cmd[2]
+            or cmd[:8] != ["vllm", "serve", run.get("model_path"), "--served-model-name",
+                    run.get("served_model_name"), "--host", "127.0.0.1", "--port"]
+            or not cmd[8].isascii() or not cmd[8].isdigit() or len(cmd[8]) > 5
+            or not 0 < int(cmd[8]) <= 65535):
+        return None
+    flags = [part.split("=", 1)[0] for part in cmd if part.startswith("--")]
+    worker = not eager and run.get("rust_requested") is True
+    if (len(flags) != len(set(flags)) or ("--enforce-eager" in flags) != eager
+            or ("--cudagraph-metrics" in flags) == eager
+            or ("--worker-extension-cls" in flags) != worker):
+        return None
+    args = cmd[9:]
+    # As in launch_matches, only the old Rust tool-parser suffix has an
+    # optional flag. It is required by Python and ignored by Rust 0.36.
+    if run.get("rust_requested") and args[-3:-1] == ["--enable-auto-tool-choice", "--tool-call-parser"]:
+        del args[-3]
+    try:
+        args.remove("--enforce-eager" if eager else "--cudagraph-metrics")
+        if worker:
+            start = args.index("--worker-extension-cls")
+            if args[start + 1] != "tools.vllm_graph_worker.GraphDispatchWorker":
+                return None
+            del args[start:start + 2]
+        if "--compilation-config" in flags:
+            start = args.index("--compilation-config")
+            compiler = json.loads(args[start + 1])
+            # Explicit operator overrides apply to both arms. Capture grids
+            # and the compiler backend only apply to the graph arm.
+            paired = _paired_ops(compiler)
+            if not _graph_diagnostic(compiler) or (eager and compiler != paired):
+                return None
+            del args[start:start + 2]
+            if paired:
+                args[start:start] = ["--compilation-config", json.dumps(paired, sort_keys=True)]
+    except (ValueError, IndexError, TypeError):
+        return None
+    return run.get("id"), cmd[2], args
+
+
+def _same_graph_pair(eager, graph):
+    names = {"eager": eager.get("served_model_name"), "graph": graph.get("served_model_name")}
+    if (not all(isinstance(name, str) and name for name in names.values())
+            or names["eager"] == names["graph"]
+            or any(run.get("graph_services") != names for run in (eager, graph))):
+        return False
+    reference = _graph_launch_key(eager, True)
+    return reference is not None and reference == _graph_launch_key(graph, False)
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
     gates = _paired_gates(eager, default)
@@ -1706,12 +1761,15 @@ def compare_graphs(eager, default):
     if same_frontend and (rust or any("frontend" in runtime for runtime in runtimes)):
         same_frontend = all(runtime.get("frontend") == ("rust" if rust else "python")
                             for runtime in runtimes)
-    covered = (same_frontend and _same_batch_settings(eager, default)
+    same_launch = _same_graph_pair(eager, default)
+    if not same_launch:
+        gates["G1-launch"] = "FAIL"
+    covered = (same_launch and same_frontend and gates["G1-launch"] == "PASS"
                and default["gates"].get("G5-graph") == "PASS"
                and _probe_window_passed(default))
     gates["G5-graph"] = "PASS" if same_config and parity and covered else "FAIL"
     report = {"gates": gates, "graphs": evidence,
-              "same_model_config": same_config, "probe_parity": parity,
+              "same_model_config": same_config, "same_graph_pair": same_launch, "probe_parity": parity,
               "probe_differences": differences, "identical_choices": matched}
     # Legacy pairs have no receipts. Never combine an unbound arm with a new one.
     if gates.get("probe-logprobs") == "PASS" and any("probe_receipts" in run for run in (eager, default)):
@@ -1724,7 +1782,7 @@ def compare_graphs(eager, default):
             eager["probe_logprobs"], default["probe_logprobs"])
         if report["token_differences"]:
             gates["G5-graph"] = "FAIL"
-        if same_config and _placement(eager) == _placement(default) and _same_batch_settings(eager, default):
+        if same_launch and same_config and gates["G1-launch"] == "PASS" and same_frontend:
             diagnostics = _top5_diagnostics(eager["probe_logprobs"], default["probe_logprobs"])
             if diagnostics is not None:
                 report["top5_diagnostics"] = diagnostics
@@ -2018,7 +2076,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         result["devices"] = devices[:workers]
         port = free_port() if port is None else port
         require_free_port(port)
-        name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
+        if "_graph_services" in case:
+            result["graph_services"] = case["_graph_services"]
+            name = result["graph_services"]["eager" if case["eager"] else "graph"]
+        else:
+            name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
         visibility = ",".join(map(str, devices[:workers]))
         env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
@@ -2241,7 +2303,8 @@ def load_models(path):
     data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
-        if {"hf_overrides", "compilation_config", "kernel_config", "performance_mode", "probe_logprobs"} & model.keys():
+        if {"hf_overrides", "compilation_config", "kernel_config", "performance_mode", "probe_logprobs",
+                "_graph_services"} & model.keys():
             raise SuiteError("graph diagnostics must be requested explicitly on the command line")
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
@@ -2511,7 +2574,10 @@ def main(argv=None):
                     reference_name, graph_name = "eager" + suffix, "graph" + suffix
                     overrides["hf_overrides"] = args.hf_overrides
                 summary.update(overrides)
-                case = dict(case, **overrides)
+                # Bind both service identities before either starts, including
+                # when simultaneous CI runs use the same checkpoint and cards.
+                names = {role: f"ci-{mid}-{uuid.uuid4().hex}" for role in ("eager", "graph")}
+                case = dict(case, _graph_services=names, **overrides)
                 runs = [run_case(dict(case, eager=eager, verify_graphs=True), args.model_root,
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
                         for name, eager in ((reference_name, True), (graph_name, False))]
