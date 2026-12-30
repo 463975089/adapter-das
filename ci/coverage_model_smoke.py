@@ -121,7 +121,7 @@ def launch_command(root, mode, port):
     # HIP_VISIBLE_DEVICES from its card argument.
     env.pop("HIP_VISIBLE_DEVICES")
     env.pop("CUDA_VISIBLE_DEVICES", None)
-    print(f"CoverageModel: start_precision.sh {mode} {gpu} {port} (L1 allocation)")
+    print(f"CoverageModel: start_precision.sh {mode} on assigned L1 card, port {port}")
     return ["bash", str(root / "start_precision.sh"), mode, gpu, str(port)], env
 
 
