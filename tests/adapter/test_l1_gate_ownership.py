@@ -47,6 +47,27 @@ def test_gate_transfers_selected_family_cases(mode, tree, families, transferred)
     assert actual == expected + _vllm_host_entries("deselect")
 
 
+def test_core_imports_are_ignored_before_both_sglang_collections(monkeypatch):
+    import runpy
+
+    result = _run_block("off", "", "dense")
+    assert result.returncode == 0, result.stderr
+    kernels = result.stdout.splitlines()
+    fresh = []
+    monkeypatch.setattr(subprocess, "call", lambda args, **kw: fresh.extend(args) or 0)
+    with pytest.raises(SystemExit) as status:
+        runpy.run_path(str(ROOT / "tests/tools/_test_fresh_process_class.py"))
+    assert status.value.code == 0
+    for args in (kernels, fresh):
+        for module in ("dsa_indexer_consumer", "hy4_sparse_indexer", "vllm_allreduce",
+                       "vllm_allreduce_invariants", "vllm_allreduce_provider_inputs", "vllm_moe_aiter"):
+            assert f"--ignore=tests/adapter/test_{module}.py" in args
+        mixed = "tests/kernels/test_mla_native_plan_dynamic.py"
+        assert f"--ignore={mixed}" not in args
+        assert mixed + "::test_dynamic_plan_matches_native" in args
+        assert mixed + "::test_all_uniform_block_counts_and_mixed_rows" not in args
+
+
 def test_invalid_family_stops_before_broad_test_execution():
     result = _run_block("blocking", "available", "does-not-exist")
     assert result.returncode == 2
