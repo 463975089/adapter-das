@@ -6,7 +6,7 @@ from functools import wraps
 from hcu_adapter.infra.native_namespace import bind_native
 
 
-def _selected(config):
+def _selected(config, *, packed_banks=False):
     attention = config.attention_config
     backend = attention.backend
     if (getattr(backend, "name", backend) != "FLASHMLA_SPARSE"
@@ -18,7 +18,9 @@ def _selected(config):
     if family == "deepseek_mtp":
         target = getattr(config.speculative_config, "target_model_config", None)
         family = getattr(getattr(target, "hf_text_config", None), "model_type", None)
-    if family not in ("glm_moe_dsa", "deepseek_v32"):
+    # Recurrent layers must opt in to the same packed contract for *both*
+    # banks. Older plugins have only the per-tensor window reader.
+    if family not in ("glm_moe_dsa", "deepseek_v32") and not packed_banks:
         return False
     from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
     from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
@@ -50,7 +52,8 @@ def install(module):
 
     @wraps(original)
     def initialize(self, vllm_config, *args, **kwargs):
-        if not _selected(vllm_config):
+        if not _selected(vllm_config, packed_banks=getattr(
+                type(self), "supports_packed_sparse_banks", False)):
             return original(self, vllm_config, *args, **kwargs)
         select(self, vllm_config, *args, **kwargs)
         if (self.attn_backend.get_name() != "FLASHMLA_SPARSE"

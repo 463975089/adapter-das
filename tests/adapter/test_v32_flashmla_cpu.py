@@ -45,6 +45,19 @@ def test_other_owners_keep_their_cache_protocol(family, draft):
     assert not v32_flashmla._selected(_engine(family, draft))
 
 
+@pytest.mark.parametrize("family", ["glm_loop_text", "glm_loop_mtp"])
+def test_recurrent_layers_require_explicit_dual_bank_capability(monkeypatch, family):
+    from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
+
+    monkeypatch.setattr(bridge, "require_available", lambda: None)
+    cfg = _engine(family, False)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    assert not v32_flashmla._selected(cfg)
+    assert v32_flashmla._selected(cfg, packed_banks=True)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    assert not v32_flashmla._selected(cfg, packed_banks=True)
+
+
 @pytest.mark.parametrize("backend, dtype", [(None, "fp8_ds_mla"), ("FLASHMLA_SPARSE", "auto"),
                                            ("FLASHMLA_SPARSE", "fp8_e5m2"),
                                            ("ROCM_AITER_MLA_SPARSE", "fp8_ds_mla")])
@@ -104,7 +117,7 @@ def module(monkeypatch):
             self._fp8_kv_needs_view = getattr(
                 vllm_config, "needs_view", self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla")
 
-    monkeypatch.setattr(v32_flashmla, "_selected", lambda cfg: cfg.selected)
+    monkeypatch.setattr(v32_flashmla, "_selected", lambda cfg, *, packed_banks: cfg.selected)
     return NS(DeepseekV32MLAAttention=DeepseekV32MLAAttention,
               ROCMAiterMLASparseBackend=ROCMAiterMLASparseBackend)
 
