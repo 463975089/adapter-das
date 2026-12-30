@@ -1,14 +1,17 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Compare fresh vLLM engines with CPU FP32 on the same token prefixes."""
+"""Compare BF16 engines across switch settings or run a separate CPU diagnostic."""
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
 
-from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, STEPS, complete, passes
+from ci.vllm_numerics_report import (
+    BF16_POLICY, LIMITS, MODES, POLICY_NAME, STEPS, SWITCH_LIMIT, complete, complete_bf16, passes,
+)
 from tools import checkpoint_accuracy as accuracy
 from tools.checkpoint_files import fingerprint
 from tools.l15_checkpoint_reference import compare
@@ -118,7 +121,7 @@ def switch_error(off, current):
     return worst
 
 
-def evaluate(cases, runs, reference):
+def checked_prompts(cases, runs):
     accuracy.validate_cases(cases)
     prompts = [case for batch in cases for case in batch]
     if (
@@ -127,11 +130,56 @@ def evaluate(cases, runs, reference):
         or len({(r["vllm"], r["arch"]) for r in runs.values()}) != 1
     ):
         raise ValueError("missing mode or inconsistent runtime")
-    items, details, metrics = {}, {}, {}
     for mode in MODES:
         record = runs[mode]
         if record["mode"] != mode or len(record["rows"]) != len(prompts):
             raise ValueError("missing or mismatched engine evidence")
+    return prompts
+
+
+def evaluate_bf16(cases, runs):
+    """Compare every enabled/default generation to the disabled HCU run."""
+    prompts = checked_prompts(cases, runs)
+    items, metrics, details = {}, {}, {}
+    for mode in MODES:
+        record = runs[mode]
+        rows = []
+        for case, off, row in zip(prompts, runs["0"]["rows"], record["rows"]):
+            ids, top = row["token_ids"], row["top20"]
+            if row["label"] != case["label"] or len(ids) != STEPS or len(top) != STEPS:
+                raise ValueError("incomplete BF16 generation")
+            for token, scores in zip(ids, top):
+                if (
+                    type(token) is not int or len(scores) != 20 or len({i for _, i in scores}) != 20
+                    or any(type(i) is not int or i < 0 or type(p) not in (int, float)
+                           or not math.isfinite(p) or p > 0 for p, i in scores)
+                    or not any(i == token and p == max(x[0] for x in scores) for p, i in scores)
+                ):
+                    raise ValueError("invalid greedy BF16 top20")
+            rows.append({
+                "label": case["label"],
+                "matches": sum(a == b for a, b in zip(off["token_ids"], ids)),
+                "first_difference_vs_off": first_difference(off["token_ids"], ids),
+                "max_switch_logprob_error": switch_error(off, row),
+            })
+        details[mode] = rows
+        matches = sum(r["matches"] for r in rows)
+        delta = max(r["max_switch_logprob_error"] for r in rows)
+        positions = len(rows) * STEPS
+        metrics[mode] = {
+            "positions": positions, "matches": matches, "max_switch_logprob_error": delta,
+            "operators": len(record["dispatch"]), "hits": record.get("quant_probe", {}).get("lightop_hits"),
+        }
+        items[f"bf16-{mode}"] = "PASS" if matches == positions and delta <= SWITCH_LIMIT else "FAIL"
+        items[f"provider-{mode}"] = "PASS" if check_provider(record) else "FAIL"
+    return items, metrics, details
+
+
+def evaluate(cases, runs, reference):
+    prompts = checked_prompts(cases, runs)
+    items, details, metrics = {}, {}, {}
+    for mode in MODES:
+        record = runs[mode]
         rows = [score(case, row, reference) for case, row in zip(prompts, record["rows"])]
         for row, off, current in zip(rows, runs["0"]["rows"], record["rows"]):
             row["max_switch_logprob_error"] = switch_error(off, current)
@@ -196,7 +244,7 @@ def checked_config(runs, requested):
     if any(r["requested"] != requested or r["effective"] != effective for r in runs.values()):
         raise ValueError("inconsistent engine settings across switch modes")
     if effective["dtype"] != "bfloat16":
-        raise ValueError("expected a BF16 model for the CPU FP32 comparison")
+        raise ValueError("expected a BF16 model")
     backend = requested.get("attention_backend")
     if backend is not None and backend != effective["attention_backend"]:
         raise ValueError("attention backend override did not take effect")
@@ -207,7 +255,7 @@ def checked_config(runs, requested):
     return effective
 
 
-def run(model, out, device, *, requested=None):
+def run(model, out, device, *, requested=None, bf16_switch=False):
     import torch
     from transformers import AutoTokenizer
 
@@ -218,7 +266,7 @@ def run(model, out, device, *, requested=None):
         or torch.cuda.is_available()
         or any(name.startswith("hcu_adapter.bridges.") for name in sys.modules)
     ):
-        raise RuntimeError("CPU reference requires a clean interpreter and hidden devices")
+        raise RuntimeError("controller requires a clean interpreter and hidden devices")
     if not device.isdecimal() or not out.is_dir() or any(out.iterdir()) or out.is_relative_to(model):
         raise ValueError("expected one reserved device and a fresh empty directory")
     torch.set_num_threads(min(8, torch.get_num_threads()))
@@ -240,11 +288,14 @@ def run(model, out, device, *, requested=None):
             raise RuntimeError(f"engine-{mode} exited {rc}, see engine-{mode}.log")
         runs[mode] = json.loads((out / f"engine-{mode}.json").read_text())
     if fingerprint(model) != weights:
-        raise ValueError("checkpoint changed before CPU reference")
+        raise ValueError("checkpoint changed between engine trials")
     effective = checked_config(runs, requested)
-    items, metrics, details = evaluate(batches, runs, cpu_reference(model))
-    if fingerprint(model) != weights:
-        raise ValueError("checkpoint changed during CPU reference")
+    if bf16_switch:
+        items, metrics, details = evaluate_bf16(batches, runs)
+    else:
+        items, metrics, details = evaluate(batches, runs, cpu_reference(model))
+        if fingerprint(model) != weights:
+            raise ValueError("checkpoint changed during CPU reference")
     write_json(out / "comparison.json", details)
     passed = all(v == "PASS" for v in items.values())
     return {
@@ -252,7 +303,7 @@ def run(model, out, device, *, requested=None):
         "diagnostic": bool(requested),
         "requested": requested,
         "effective": effective,
-        "policy": POLICY_NAME,
+        "policy": BF16_POLICY if bf16_switch else POLICY_NAME,
         "items": items,
         "metrics": metrics,
         "verdict": "PASS" if passed else "FAIL",
@@ -264,11 +315,14 @@ def parse_args(argv=None):
     parser.add_argument("--model-root", type=Path, default=Path("/public/opendas/DL_DATA/llm-models"))
     parser.add_argument("--device", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--bf16-switch", action="store_true", help="Compare HCU switch modes without a CPU model")
     parser.add_argument("--attention-backend", choices=BACKENDS, default=argparse.SUPPRESS)
     parser.add_argument("--hf-overrides", type=json.loads, default=argparse.SUPPRESS,
                         help='JSON with only "head_dtype" set to "float32" or "model"')
     args = parser.parse_args(argv)
     args.requested = {k: vars(args)[k] for k in ("attention_backend", "hf_overrides") if k in vars(args)}
+    if args.bf16_switch and args.requested:
+        parser.error("BF16 CI requires default engine settings")
     try:
         engine_options(args.requested)
     except ValueError as exc:
@@ -279,8 +333,10 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     out = args.out.resolve()
-    summary = run((args.model_root / MODEL).resolve(), out, args.device, requested=args.requested)
-    if not complete(summary, requested=args.requested):
+    summary = run((args.model_root / MODEL).resolve(), out, args.device,
+                  requested=args.requested, bf16_switch=args.bf16_switch)
+    valid = complete_bf16(summary) if args.bf16_switch else complete(summary, requested=args.requested)
+    if not valid:
         raise ValueError("incomplete numeric evidence")
     write_json(out / "summary.json", summary)
     print(summary)

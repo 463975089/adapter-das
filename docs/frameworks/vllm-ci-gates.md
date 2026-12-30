@@ -776,7 +776,7 @@ vLLM L1，配对 wheel 的任务只在双包布局执行。
 | `vllm-l2` | 0 | 原有 TP1 四门。`vllm_l2_models` 只控制本任务 |
 | `vllm-comm` | 0,1 | 双卡通信和显式 DeepEP LL 桥接 |
 | `vllm-readiness`、`vllm-observe` | 各用 0 | 五类启动与小模型观察。默认 q25-05b，题集与基线按下文设置 |
-| `vllm-numerics` | 0 | 固定 Qwen2.5-0.5B-Instruct，CPU FP32 对照和独立 FP8 探针 |
+| `vllm-numerics` | 0 | 固定 Qwen2.5-0.5B-Instruct，BF16 开关一致性和独立 FP8 探针 |
 | `vllm-parallel` | 0,1 | 顺序启动 Qwen3-32B TP2、Qwen3-30B-A3B TP2 + EP2，各跑四门 |
 
 双卡模型清单为 `tests/manifests/vllm_parallel_models.json`。MoE 使用
@@ -1319,26 +1319,26 @@ HCU_GPU_IDS=4,5,6,7 HCU_VLLM_MODEL_ROOT=/llm-models-qua OUTPUT_DIR=results/pp-sl
 单卡任务 `vllm-numerics` 复用 q25-05b 的本地 safetensors。每个 vLLM 进程在
 BF16 eager 下处理相同的中英文短请求、512 和 2048 token 请求、重复输入与变更口令。
 总控按 0、1、未设置分别启动，显式两组均打开 LightOp 单项开关以隔离总控影响。
-每次运行前后核对权重和 tokenizer 字节摘要。CPU 进程禁用 Adapter 并隐藏设备，
-以 Transformers FP32 eager 对各组自己的生成前缀逐位置重算。
+每次运行前后核对权重和 tokenizer 字节摘要。控制进程隐藏设备，仅三个独立的 HCU 引擎加载模型。
 
-`engine-*.json` 保存 token、Top20、实际观察到的部分 PyTorch 算子名称和调度次数。
-`comparison.json` 记录首次 Top1 分歧的从零开始的位置、采样 logprob 误差、
-greedy regret、Top20 和尾部概率差异。Top1 匹配率只作诊断。每组同时保留两套结果。
+手动 CI 和 nightly 共用 `--bf16-switch`。关闭组是 BF16 基线，开启组和默认组
+分别对照基线，六条请求的 24 个生成位置均须返回相同的贪心 token。
+Top20 按 token ID 对齐，最大 logprob 差值上限沿用 0.15。一侧未返回的候选以
+该侧第 20 名的分数为上界，只计算能确定的最小差距。分数比较截止到首个分歧位置，
+含该位置。任一 token 不同就判失败，后续的相同 token 不能抵消分歧。
+三组相同只说明开关一致性，模型正确性仍由 L2 等独立测试验证。
 
-- `v1` 原样记录共享策略 `bf16-cpu-fp32-top20-v1` 的六项判定，包括
-  Top20 逐候选最大 logprob 误差上限 0.15。SGLang 的判定保持不变。
-- `decision` 对应 vLLM 观察策略 `vllm-bf16-cpu-fp32-top20-tv-v2`。
-  采样 logprob、greedy regret、JSD、尾部质量和遗漏质量沿用 V1。
-  对 HCU 返回的 20 个 token，依 ID 提取 CPU 概率，两侧分别用第 21 桶
-  表示其余概率。JSD 和总变差 TV 均基于这 21 桶，不能解释为完整词表距离。
-  TV 是各桶概率差绝对值之和的一半。取所有生成位置的最大值，观察上限为
-  0.02，即任意一组桶的概率总量最多相差两个百分点。这样可以区分极低概率
-  候选的相对波动与显著的概率转移。此上限只用于当前固定样本的观察任务。
-- 为捕获单个开关路径的低概率候选回归，V2 另将开启、默认组与关闭组按
-  token ID 对齐，最大 logprob 偏差不得超过 0.15。只比较前缀仍相同的位置，
-  包含首个生成分歧位置。一侧未返回的候选，按该侧第 20 名分数作为上界，
-  只计算能确定的最小差距。分歧之后仍逐位置与各自前缀的 CPU FP32 对照。
+`engine-*.json` 保存 token、Top20、调度名称和次数。`comparison.json`
+记录每条输入的首个分歧位置（从 0 开始）、相同 token 数和最大分数差异。
+只有实际模型和输出头均为 BF16、三组证据齐全的 `vllm-bf16-switch-top20-v1`
+报告能用于此项验收。旧 CPU FP32 对照仍可用下列命令单独诊断，结果不计入 CI。
+以下命令假设已分配 0 号卡，模型位于默认根目录，输出目录须为全新目录。
+
+```bash
+mkdir -p results/cpu-reference
+HCU_ADAPTER_HOST=none VLLM_PLUGINS=none HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
+  python3 -m tools.vllm_numerics --device 0 --out results/cpu-reference
+```
 
 独立探针在模型采样结束后直接调用 `QuantFP8.forward_cuda`，检查有符号输入
 的量化类型、逐行 scale、反量化误差和桥内命中计数增量。三行输入的分布和幅值
@@ -1346,9 +1346,8 @@ greedy regret、Top20 和尾部概率差异。Top1 匹配率只作诊断。每�
 scale 截断。关闭时预期走 Core，开启及当前默认配置
 各应命中 LightOp 一次。缺少 LightOp、异常回退或禁用后误调用均会标红。
 探针结果与模型调度分列，不能据此推断 BF16 模型或其他后端使用了 FP8。
-工作流与飞书复核策略版本、各项最大值和判定。V2 或探针失败、证据缺失、
-判定矛盾时标红。仅 V1 超限时卡片为橙色，展示原始 FAIL 与误差。
-V2 通过不能视为 V1 通过，也不能据此晋级为阻塞门禁。
+工作流和飞书同时复核策略版本、有效配置、开关差异和算子证据。缺失、
+超限或判定矛盾均标红。SGLang 的精度策略保持不变。
 
 ### 图回放与请求隔离
 

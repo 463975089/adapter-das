@@ -108,9 +108,9 @@ case "$1" in
     done
     ;;
   vllm-numerics)
-    # The CPU reference never imports an active host. Only fresh workers see the reserved HCU.
+    # Keep the controller isolated. Only fresh BF16 workers see the reserved HCU.
     HCU_ADAPTER_HOST=none VLLM_PLUGINS=none HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
-      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS" "${model_args[@]}"
+      timeout 5400 python3 -m tools.vllm_numerics --bf16-switch --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS" "${model_args[@]}"
     exit 0
     ;;
   vllm-observe)

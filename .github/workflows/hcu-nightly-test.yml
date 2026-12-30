@@ -1024,7 +1024,7 @@ jobs:
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
 
   vllm-numerics:
-    name: vLLM CPU FP32 comparison and operator coverage
+    name: vLLM BF16 switch consistency and operator coverage
     if: inputs.hosts != 'sglang' && needs.vllm-build.outputs.layout == 'dual'
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml

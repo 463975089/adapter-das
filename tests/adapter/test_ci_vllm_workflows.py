@@ -1117,24 +1117,31 @@ class WorkflowTests(unittest.TestCase):
         del report["requested"]
         self.assertFalse(complete(report))
 
-    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
-        from tools.checkpoint_accuracy import POLICY
+    def test_numerics_switch_consistency_in_summary_and_standalone_card(self):
+        from ci.vllm_numerics_report import BF16_POLICY, MODES, POSITIONS, SWITCH_LIMIT
 
         steps = self.validation_steps()
         suite = "vllm-numerics"
-        for jsd, decision, expected, color in (
-            (POLICY["max_top20_tail_jsd"], "PASS", "PASS", "green"),
-            (0.1, "PASS", "FAIL", "red"),
-            (0.1, "FAIL", "FAIL", "red"),
+        self.assertIn("tools.vllm_numerics --bf16-switch", (ROOT / "ci/vllm_extended.sh").read_text())
+        for delta, decision, expected, color in (
+            (SWITCH_LIMIT, "PASS", "PASS", "green"),
+            (0.2, "PASS", "FAIL", "red"),
+            (0.2, "FAIL", "FAIL", "red"),
         ):
-            with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
-                report = self.numerics_report()
-                report["verdict"] = report["items"]["fp32-1"] = decision
-                metrics = report["metrics"]
-                metrics["1"]["jsd"] = jsd
-                metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
-                if jsd > POLICY["max_top20_tail_jsd"]:
-                    metrics["1"]["v1"] = "FAIL"
+            with self.subTest(delta=delta, decision=decision), tempfile.TemporaryDirectory() as temp:
+                metrics = {
+                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                        "hits": int(m != "0"), "max_switch_logprob_error": 0}
+                    for m in MODES
+                }
+                metrics["1"]["max_switch_logprob_error"] = delta
+                report = {
+                    "policy": BF16_POLICY, "metrics": metrics, "verdict": decision,
+                    "items": {f"{k}-{m}": "PASS" for m in MODES for k in ("bf16", "provider")},
+                    "diagnostic": False, "requested": {},
+                    "effective": {"attention_backend": "TRITON_ATTN", "dtype": "bfloat16", "head_dtype": "bfloat16"},
+                }
+                report["items"]["bf16-1"] = decision
                 folder = Path(temp) / "results" / suite
                 folder.mkdir(parents=True)
                 (folder / "summary.json").write_text(json.dumps(report))
@@ -1151,8 +1158,9 @@ class WorkflowTests(unittest.TestCase):
                     cwd=temp, env=env, encoding="utf-8", timeout=10,
                 )
                 self.assertEqual(json.loads(raw)["card"]["header"]["template"], color)
-                if decision == "FAIL":
-                    self.assertIn("最大 JSD 0.1", raw)
+                if decision == expected:
+                    self.assertEqual(raw.count("BF16 同基线 token 24/24"), 3)
+                    self.assertNotIn("FP32 Top1", raw)
 
     @unittest.skipUnless(shutil.which("bash"), "workflow requires Bash")
     def test_only_probe_failures_are_optional_after_install(self):

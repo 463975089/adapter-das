@@ -371,8 +371,8 @@ jobs:
               value['verdict'] = 'FAIL'
               value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
           if suite == 'vllm-numerics':
-              from ci.vllm_numerics_report import complete
-              if not complete(value):
+              from ci.vllm_numerics_report import complete_bf16
+              if not complete_bf16(value):
                   value = {'verdict': 'FAIL', 'items': {'incomplete-report': 'FAIL'}}
           if suite == 'parallel' or suite.startswith('vllm-'):
               if os.environ['OUTCOME'] != 'success' or not value.get('items'):

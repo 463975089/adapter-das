@@ -820,14 +820,12 @@ Rust 前端先用官方参数。遇到 `--cudagraph-metrics` 只记录捕获、�
 逐题复核 `incomplete_passes`，保留判对但输出不完整的原始记录。截断或空正文
 仍会使整轮验收失败，不用这两种计数的差值推断截断总数。
 
-数值回归先跑默认 `ci/vllm_extended.sh vllm-numerics`，保留退出码和原始
-`summary.json`。CPU FP32 参照每次只使用对应引擎已经生成的前缀。定位时比较
-总控关闭、开启和默认三组的最差输入、生成步（从 1 开始）、Top20 加尾部的
-总变差距离和开关间分数差异。复跑 `python -m tools.vllm_numerics` 时按原
-CPU 隔离规则指定 `--device` 与新的空 `--out` 目录。先只加
-`--hf-overrides '{"head_dtype":"float32"}'`，再单独对比
-`--attention-backend FLASH_ATTN`。核对实际注意力层和输出投影精度。
-任何显式覆盖都记为独立诊断，不能替换默认结果、调低阈值或推广到所有模型。
+vLLM 的手动 CI 和 nightly 均用 `ci/vllm_extended.sh vllm-numerics` 运行
+`--bf16-switch`。核对模型和输出头均为 BF16，关闭组作基线，开启和默认组
+分别核对全部 24 个贪心 token 与共同前缀的 Top20 最大 logprob 差值（不超过 0.15）。
+保留每组算子调度与独立 LightOp 命中证据。开关一致性不能替代 L2 模型精度。
+CPU FP32 仅供显式独立诊断，不纳入 vLLM CI。禁止用历史报告、显式后端或
+输出头覆盖替代默认 BF16 验收。SGLang 的精度检查保持独立。
 
 双机 Mooncake 在隔离窗口内先用随机回执核对代理和独立缓存的直连结果。
 对总是先思考的模型，用 `tools/vllm_mooncake_probe.py --max-tokens 2048`
@@ -1784,10 +1782,8 @@ RDMA 容量、token 上限和显式设置。默认命令无需手动指定
 Nightly 的 vLLM 任务复用本次 `vllm-build` 产物，安装前校验提交、树和 wheel 摘要。
 单卡 L2 与 `vllm_parallel_models.json` 中的 TP2 / EP2 分开验收。双卡用例不降级为
 单卡。新增观察任务的失败与缺失结果必须在报告和通知中可见。详见上述 CI 文档。
-`vllm-numerics` 的 CPU 参考使用隐藏设备的独立解释器，固定权重字节和输入，
-按各组自身生成的前缀对照。不要把独立 LightOp 探针命中计入模型调用。
-vLLM 的 Top20+尾部 TV 观察策略与共享 V1 分开报告。保留 V1 超限和原始
-logprob，开关间只对齐共同前缀，不能把 V2 通过解释为 V1 通过。
+`vllm-numerics` 固定权重字节和输入。开启、默认、关闭分别使用独立进程。
+报告应为 `vllm-bf16-switch-top20-v1`，不要把独立 LightOp 探针命中计入模型调用。
 `vllm-readiness` 要同时核对真实回放调用、变输入、交换槽位和重复请求。
 
 
