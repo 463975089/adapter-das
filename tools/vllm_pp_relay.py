@@ -4,7 +4,10 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 VOCAB = 128
@@ -45,6 +48,7 @@ def checkpoint(path, pp):
 
 
 def run(pp, path):
+    from tools.vllm_model_suite import _CI_SERVER_SECONDS
     from vllm import LLM, SamplingParams
 
     checkpoint(path, pp)
@@ -63,17 +67,48 @@ def run(pp, path):
         return rows
     finally:
         # Close the child processes before Python waits for them at exit.
-        engine.llm_engine.engine_core.shutdown(timeout=30)
+        engine.llm_engine.engine_core.shutdown(timeout=_CI_SERVER_SECONDS)
+
+
+def checked_relay(pp, out):
+    """Wait for interpreter finalizers before publishing the PP result."""
+    from tools.vllm_model_suite import (
+        _CI_WORKER_SECONDS, _WORKER_TIMEOUT, _shutdown_diagnostics,
+    )
+
+    env = os.environ.copy()
+    env.setdefault(_WORKER_TIMEOUT, str(_CI_WORKER_SECONDS))
+    log = out.with_suffix(".log")
+    with TemporaryDirectory(dir=out.parent) as work:
+        raw = Path(work) / "tokens.json"
+        command = [sys.executable, "-m", "tools.vllm_pp_relay", "--worker",
+                   "--pp", str(pp), "--out", str(raw)]
+        with log.open("x", encoding="utf-8") as stream:
+            subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                           check=True)
+        escalation, leak, fault = _shutdown_diagnostics(log)
+        if escalation or leak or fault:
+            raise RuntimeError(f"PP shutdown failed: escalation={escalation}, "
+                               f"nanobind_leak={leak}, device_fault={fault}; see {log}")
+        result = json.loads(raw.read_text(encoding="utf-8"))
+        if result["pp"] != pp:
+            raise ValueError("PP depth mismatch")
+        check(result["tokens"])
+        return result["tokens"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pp", type=int, choices=(2, 3, 4, 8), default=2)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory() as path:
-        rows = run(args.pp, path)
+    if args.worker:
+        with TemporaryDirectory() as path:
+            rows = run(args.pp, path)
+    else:
+        rows = checked_relay(args.pp, args.out)
     with args.out.open("x", encoding="utf-8") as report:
         json.dump({"pp": args.pp, "tokens": rows}, report)
 

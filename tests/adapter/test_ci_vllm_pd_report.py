@@ -60,16 +60,16 @@ def _node(side):
                 device_count=8, current_scan=scan)
 
 
-def _pair():
+def _pair(n=32):
     graph = dict(captured=True, modes=["FULL_AND_PIECEWISE"], verdict="PASS",
                  dispatches={"FULL": 4, "PIECEWISE": 2, "NONE": 0},
                  batches=[dict(mode="FULL", tokens=6, padded=6, count=4),
                           dict(mode="PIECEWISE", tokens=18, padded=24, count=2)])
-    ev = dict(model="served", passed=32, total=32, empty_answers=[], repeated_tail=[], truncated=[],
+    ev = dict(model="served", passed=n, total=n, empty_answers=[], repeated_tail=[], truncated=[],
               results=[dict(task_id=f"HumanEval/{i}", passed=True, stop="stop", output_tokens=70,
-                            reasoning_tokens=30, reasoning_chars=100) for i in range(32)],
-              graphs=graph, mooncake=_metrics(32),
-              chat_window=dict(expected=32, requests=32, successful_chat=32, verdict="PASS"))
+                            reasoning_tokens=30, reasoning_chars=100) for i in range(n)],
+              graphs=graph, mooncake=_metrics(n),
+              chat_window=dict(expected=n, requests=n, successful_chat=n, verdict="PASS"))
     pd = dict(model="weights", architecture="gfx938", adapter_tools=TOOLS,
               runtime=dict(adapter=ADAPTER, plugin=PLUGIN, core=CORE), humaneval_file="eval.json",
               prefill=_node("prefill"), decode=_node("decode"),
@@ -97,7 +97,10 @@ class TestPDReport(unittest.TestCase):
         data = _metrics(32)
         data["dspark_receipts"] = receipt
         gate._transfers(data, "served", 32)
+        receipt["paired_transfers"] = 32
+        gate._transfers(data, "served", 32)
         for field, value in (
+            ("paired_transfers", 31), ("paired_transfers", True),
             ("verdict", "FAIL"), ("unique_transfers", 31), ("requests", 33),
             ("decode_engines", 7), ("draft_groups", [5, 5, 9]),
             ("draft_pages", {"5": 40, "7": 40}), ("draft_bytes", 511),
@@ -125,6 +128,15 @@ class TestPDReport(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(result["verdict"], ("PASS", "FAIL", "HISTORICAL")[rc])
         return result
+
+    def test_pd_checks_full_selected_cohort_and_transfer_count(self):
+        pd, ev = _pair(64)
+        self.check(pd, ev)
+        self.check(pd, ev, "--task-count", "64", rc=0)
+        ev["mooncake"]["prefill"][probe.TRANSFERS] = 32 * 8
+        self.check(pd, ev, "--task-count", "64")
+        pd, ev = _pair()
+        self.check(pd, ev, "--task-count", "64")
 
     def test_default_and_controlled_are_not_interchangeable(self):
         pd, ev = _pair()
@@ -373,7 +385,8 @@ class TestPDWorkflow(unittest.TestCase):
     workflow = (root / ".github/workflows/vllm-pd-evidence.yml").read_text(encoding="utf-8")
     env = dict(GITHUB_WORKSPACE=str(root), RUNNER_TEMP=str(root / "runner-temp"),
                SOURCE_RUN_ID="123456", ARCH="gfx938", ADAPTER_SHA=ADAPTER, PLUGIN_SHA=PLUGIN,
-               CORE_VERSION=CORE, TOOLS_SHA=TOOLS, GRAPH_MODE="FULL_AND_PIECEWISE", CAPTURE_TOKENS="")
+               CORE_VERSION=CORE, TOOLS_SHA=TOOLS, GRAPH_MODE="FULL_AND_PIECEWISE",
+               TASK_COUNT="32", CAPTURE_TOKENS="")
 
     def test_read_only_same_repo_inputs(self):
         text = self.workflow
@@ -382,7 +395,8 @@ class TestPDWorkflow(unittest.TestCase):
         for block in triggers.split("    inputs:\n")[1:]:
             self.assertEqual(set(re.findall(r"^      (\w+):$", block, re.M)),
                              {"run_id", "arch", "adapter_sha", "plugin_sha", "tools_sha",
-                              "core_version", "graph_mode", "capture_tokens"})
+                              "core_version", "graph_mode", "task_count", "capture_tokens"})
+            self.assertIn("default: '32'", block)
             self.assertIn("default: FULL_AND_PIECEWISE", block)
         self.assertEqual(jobs.split("\njobs:")[0].strip(), "contents: read\n  actions: read")
         self.assertIn("persist-credentials: false", jobs)
@@ -406,6 +420,7 @@ class TestPDWorkflow(unittest.TestCase):
                            ("ADAPTER_SHA", ADAPTER[:7]), ("PLUGIN_SHA", "--historical"),
                            ("CORE_VERSION", "0.36.0$(echo x)"), ("TOOLS_SHA", ""),
                            ("GRAPH_MODE", "NONE"), ("CAPTURE_TOKENS", "0"),
+                           ("TASK_COUNT", "0"), ("TASK_COUNT", "64 --historical"),
                            ("CAPTURE_TOKENS", "12 --historical")):
             with self.subTest(key=key), patch.dict(os.environ, {**self.env, key: value}):
                 with self.assertRaisesRegex(SystemExit, "Invalid " + key):
@@ -431,6 +446,14 @@ class TestPDWorkflow(unittest.TestCase):
             with self.subTest(names=names):
                 self.assertIn("Expected one PD report", self.run_gate(dict.fromkeys(names)))
         self.assertIn("Expected one PD report", self.run_gate({pd: None, ev: None}, symlink=True))
+
+    def test_workflow_must_select_the_correct_task_count(self):
+        pd, ev = _pair(64)
+        raw = json.dumps(ev).encode()
+        pd.update(humaneval_file="EvalScope-run.json", humaneval_sha256=hashlib.sha256(raw).hexdigest())
+        files = {"EvalScope-run.json": raw, "evidence-PD1.json": json.dumps(pd).encode()}
+        self.assertEqual(self.run_gate(files), 1)
+        self.assertEqual(self.run_gate(files, dict(TASK_COUNT="64")), 0)
 
     def test_actual_validator_exit_code_and_controlled_arm(self):
         pd, ev = _pair()

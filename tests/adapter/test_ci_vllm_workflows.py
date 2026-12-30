@@ -24,6 +24,83 @@ PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_daily_image_matches_the_existing_publisher(self):
+        import yaml
+        from ci.vllm_runtime_check import daily_image
+        target = json.loads((ROOT / "ci/line_card.json").read_text(encoding="utf-8"))["targets"]["vllm"]
+        publisher = yaml.safe_load((ROOT / ".github/workflows/nightly-image.yml").read_text(encoding="utf-8"))
+        build = publisher["jobs"]["build-image"]
+        namespace = build["env"]["IMAGE_NAMESPACE"]
+        self.assertEqual(target["image_repository"], namespace + "/vllm")
+        self.assertIn('LATEST_TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-latest"',
+                      next(s["run"] for s in build["steps"] if s.get("name") == "Build and push"))
+        for version in (target["version"], "1.2.3"):
+            with self.subTest(version=version):
+                self.assertEqual(daily_image("registry.example:5000", dict(target, version=version)),
+                                 f"registry.example:5000/{namespace}/vllm:{version}-latest")
+
+    def test_daily_image_rejects_malformed_inputs(self):
+        from ci.vllm_runtime_check import daily_image
+        target = dict(version="1.2.3", image_repository="ci/vllm")
+        for registry, config in [("", target), ("wrong/path", target),
+                                 ("registry", dict(target, version="1.2.3\nother=x")),
+                                 ("registry", dict(target, image_repository="ci/sglang"))]:
+            with self.assertRaises(ValueError):
+                daily_image(registry, config)
+
+    def test_vllm_jobs_use_the_core_image_and_isolate_discovery(self):
+        import yaml
+        for name in ("hcu-nightly-test", "pr-hcu-test"):
+            path = ROOT / f".github/workflows/{name}.yml"
+            jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+            read = next(s for s in jobs["image"]["steps"] if s.get("id") == "read")
+            self.assertEqual(read["run"].count("python3 -ISB ci/vllm_runtime_check.py --image"), 1)
+            sglang = next(s for s in jobs["image"]["steps"] if s.get("id") == "sglang_image")
+            self.assertNotIn("ci_docker_image", read["run"])
+            self.assertNotIn("GH_TOKEN", sglang.get("env", {}))
+            self.assertIn("ci/ci_docker_image", sglang["run"])
+            if name == "hcu-nightly-test":
+                self.assertEqual(sglang["if"], jobs["l15"]["if"])
+                self.assertEqual(read["if"], jobs["vllm-build"]["if"])
+            else:
+                self.assertIn("!startsWith(inputs.lane, 'vllm')", sglang["if"])
+                self.assertIn("inputs.lane == 'all'", read["if"])
+                self.assertIn('"ci-all"', read["if"])
+            self.assertEqual(read["env"]["HARBOR_SITE"], "${{ vars.HARBOR_SITE }}")
+            self.assertNotIn("actions", jobs["image"].get("permissions", {}))
+            self.assertNotIn("GH_TOKEN", read["env"])
+            self.assertNotIn("gh api", read["run"])
+            self.assertIn("vllm_image", jobs["image"]["outputs"])
+            for key, job in jobs.items():
+                if key.startswith("vllm-"):
+                    spec = job.get("container", job.get("with", {}))
+                    self.assertEqual(spec["image"], "${{ needs.image.outputs.vllm_image }}", key)
+                elif key in ("l1", "l15", "l2"):
+                    self.assertEqual(job["container"]["image"], "${{ needs.image.outputs.image }}")
+                code = "\n".join(s.get("run", "") for s in job.get("steps", []))
+                self.assertEqual("pip uninstall -y hcu-vllm-das-plugin" in code,
+                                 key == "vllm-lane")
+            if name == "hcu-nightly-test":
+                steps = str(jobs["vllm-build"]["steps"])
+                self.assertLess(steps.index("vllm_runtime_check.py"), steps.index("packaging/build.sh"))
+
+    def test_core_image_preflight_fails_before_inventory(self):
+        from ci import vllm_runtime_check as guard
+        dist = mock.Mock(version="0.36.0+dtk2610.torch2130")
+        dist.locate_file.return_value = ROOT / "vllm"
+        spec = mock.Mock(origin=ROOT / "vllm/__init__.py")
+        with mock.patch.object(guard.metadata, "distribution", return_value=dist) as find, \
+                mock.patch.object(guard.util, "find_spec", return_value=spec):
+            guard.verify("0.36.0")
+            with self.assertRaisesRegex(SystemExit, "Wrong vLLM"):
+                guard.verify("0.33.0")
+            spec.origin = ROOT / "other/vllm/__init__.py"
+            with self.assertRaisesRegex(SystemExit, "import does not resolve"):
+                guard.verify("0.36.0")
+            find.side_effect = guard.metadata.PackageNotFoundError("vllm")
+            with self.assertRaisesRegex(SystemExit, "Missing vLLM"):
+                guard.verify("0.36.0")
+
     def test_vllm_l2_card_names_failed_extra_gates_safely(self):
         from ci import feishu_notify as notify
 
@@ -96,7 +173,7 @@ class WorkflowTests(unittest.TestCase):
             argv = ["bash", "-eu", "-c", stub + step["run"]]
             preflight = ["bash", "-eu", "-c", stub + check["run"]]
             self.assertEqual(subprocess.check_output(preflight, env=env, text=True).splitlines(),
-                             ["-m", "tools.hcu_ci_preflight", "--devices", devices])
+                             ["-m", "tools.hcu_ci_preflight", "--devices", devices, "--wait-for-release"])
             command = subprocess.check_output(argv, env=env, text=True).splitlines()
             mode = ["--compare-frontends"] if suffix == ":frontends" else ["--compare-graphs", "--probe-logprobs"]
             if suffix != ":frontends":
@@ -422,17 +499,31 @@ class WorkflowTests(unittest.TestCase):
             daemon = dict(command=["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", "/tmp/pc"],
                           pid=100, exit_code=143, identities=[[1, 2, 3], [1, 3, 4]])
             report = dict(tp=2, model=model, devices=["0", "1"], architectures=["gfx936"] * 2,
+                          packages={"vllm": "0.36.0+dtk2610"},
                           verdict="PASS", sockets=sockets, daemon=daemon, clients=[])
-            (directory / "daemon.log").write_text("Weight cache daemon READY: node 0/1 serving 2 daemon(s)\n"
-                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets)))
+            daemon_log = directory / "daemon.log"
+            daemon_log.write_text("(MainProcess pid=100) Weight cache daemon READY: node 0/1 serving 2 daemon(s) in /tmp/pc\n"
+                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets))
+                + "".join(f"Weight cache target daemon rank {k} sent 430 storages (+35 aliases) to engine\n"
+                          for k in (0, 1)))
             for i in (1, 2):
                 name = f"ipc-pc-{i}"
                 ranks = {str(k): dict(pid=10*i+k, tensors=436) for k in (0, 1)}
                 command = ["vllm", "serve", *common, "--served-model-name", name, "--load-format", "ipc_cache",
+                           "--host", "127.0.0.1", "--port", str(8010 + i), "--max-num-seqs", "64",
                            "--model-loader-extra-config", json.dumps({"socket_dir": "/tmp/pc", "fallback": False})]
                 report["clients"].append(dict(model=name, command=command, pid=100+i, exit_code=0,
+                                               shutdown=dict(returncode=0, escalation=None, nanobind_leak=False,
+                                                             device_fault=False),
                                                ranks=ranks, answer="4"))
-                (directory / f"client{i}.log").write_text("".join(
+                args = dict(model_tag=model, model=model, served_model_name=[name], tensor_parallel_size=2,
+                            load_format="ipc_cache", model_loader_extra_config=json.loads(command[-1]),
+                            host="127.0.0.1", port=8010 + i, dtype="bfloat16", max_num_seqs=64)
+                (directory / f"client{i}.log").write_text(
+                    f"(APIServer pid={100+i}) INFO [startup.py:96] non-default args: {args!r}\n"
+                    f"(EngineCore pid={200+i}) Initializing a V1 LLM engine (v0.36.0+dtk2610) with config: "
+                    f"model={model!r}, dtype=torch.bfloat16, load_format=ipc_cache, tensor_parallel_size=2, "
+                    f"served_model_name={name}, enable_prefix_caching=True\n" + "".join(
                     f"(Worker_TP{k} pid={10*i+k}) INFO Mapped 436 tensors from the weight cache daemon "
                     "via zero-copy sharing\n" for k in (0, 1)))
             child = directory / "summary.json"
@@ -442,6 +533,7 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "failure", **env)
             for fault in ("fallback", "wrong-rank", "missing-client", "wrong-devices", "wrong-answer",
+                          "sigterm", "missing-shutdown", "old-core", "old-plugin", "shutdown-timeout",
                           "duplicate-daemon-socket", "bad-identity", "wrong-dtype", "failed-exit", "missing-summary"):
                 bad = json.loads(json.dumps(report))
                 second = bad["clients"][1]
@@ -463,12 +555,43 @@ class WorkflowTests(unittest.TestCase):
                     second["command"][second["command"].index("--dtype") + 1] = "float16"
                 elif fault == "failed-exit":
                     bad["daemon"]["exit_code"] = 1
+                elif fault == "sigterm":
+                    second["exit_code"] = second["shutdown"]["returncode"] = 143
+                elif fault == "missing-shutdown":
+                    del second["shutdown"]
+                elif fault == "old-core":
+                    bad["packages"]["vllm"] = "0.33.0"
+                elif fault == "old-plugin":
+                    bad["packages"]["hcu-vllm-das-plugin"] = "0.33.0"
+                elif fault == "shutdown-timeout":
+                    second["shutdown"]["escalation"] = "worker"
                 child.write_text(json.dumps(bad))
                 if fault == "missing-summary":
                     child.unlink()
                 with self.subTest(fault=fault):
                     self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
             child.write_text(json.dumps(report))
+            for filename, before, after in (
+                ("client2.log", "ipc-pc-2", "ipc-pc-1"),
+                ("client2.log", "pid=102", "pid=101"),
+                ("client2.log", "v0.36.0", "v0.33.0"),
+                ("client2.log", "8012", "8011"),
+                ("client2.log", "load_format=ipc_cache", "load_format=auto"),
+                ("client2.log", "False", "True"),
+                ("client2.log", "model='/models", "model='/other"),
+                ("client2.log", "dtype=torch.bfloat16", "dtype=torch.float16"),
+                ("client2.log", "sharing", "sharing\nnanobind: leaked 4 instances!"),
+                ("daemon.log", "sent 430", "sent 0"),
+                ("daemon.log", "pid=100", "pid=200"),
+                ("daemon.log", "aliases)", "aliases)\nException ignored in atexit callback: finalize"),
+            ):
+                path = directory / filename
+                good = path.read_text()
+                with self.subTest(filename=filename, before=before):
+                    self.assertIn(before, good)
+                    path.write_text(good.replace(before, after, 1))
+                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                path.write_text(good)
             (directory / "client2.log").unlink()
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "success", **env)
@@ -667,7 +790,8 @@ class WorkflowTests(unittest.TestCase):
                     path.parent.mkdir(parents=True)
                     self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
                     eager = mode == "eager"
-                    name = case["served_model_name"] = "ci-" + mid + "-" + ("a" if eager else "b") * 32
+                    case["graph_services"] = {"eager": f"ci-{mid}-" + "a" * 32, "graph": f"ci-{mid}-" + "b" * 32}
+                    name = case["served_model_name"] = case["graph_services"]["eager" if eager else "graph"]
                     arm = dict(profile, eager=eager, verify_graphs=True)
                     case["command"] = suite.server_argv(arm, case["model_path"], 16276, name)
                     rows = [dict(prompt=p, model=name, finish_reason="stop",
@@ -1027,24 +1151,31 @@ class WorkflowTests(unittest.TestCase):
         del report["requested"]
         self.assertFalse(complete(report))
 
-    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
-        from tools.checkpoint_accuracy import POLICY
+    def test_numerics_switch_consistency_in_summary_and_standalone_card(self):
+        from ci.vllm_numerics_report import BF16_POLICY, MODES, POSITIONS, SWITCH_LIMIT
 
         steps = self.validation_steps()
         suite = "vllm-numerics"
-        for jsd, decision, expected, color in (
-            (POLICY["max_top20_tail_jsd"], "PASS", "PASS", "green"),
-            (0.1, "PASS", "FAIL", "red"),
-            (0.1, "FAIL", "FAIL", "red"),
+        self.assertIn("tools.vllm_numerics --bf16-switch", (ROOT / "ci/vllm_extended.sh").read_text())
+        for delta, decision, expected, color in (
+            (SWITCH_LIMIT, "PASS", "PASS", "green"),
+            (0.2, "PASS", "FAIL", "red"),
+            (0.2, "FAIL", "FAIL", "red"),
         ):
-            with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
-                report = self.numerics_report()
-                report["verdict"] = report["items"]["fp32-1"] = decision
-                metrics = report["metrics"]
-                metrics["1"]["jsd"] = jsd
-                metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
-                if jsd > POLICY["max_top20_tail_jsd"]:
-                    metrics["1"]["v1"] = "FAIL"
+            with self.subTest(delta=delta, decision=decision), tempfile.TemporaryDirectory() as temp:
+                metrics = {
+                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                        "hits": int(m != "0"), "max_switch_logprob_error": 0}
+                    for m in MODES
+                }
+                metrics["1"]["max_switch_logprob_error"] = delta
+                report = {
+                    "policy": BF16_POLICY, "metrics": metrics, "verdict": decision,
+                    "items": {f"{k}-{m}": "PASS" for m in MODES for k in ("bf16", "provider")},
+                    "diagnostic": False, "requested": {},
+                    "effective": {"attention_backend": "TRITON_ATTN", "dtype": "bfloat16", "head_dtype": "bfloat16"},
+                }
+                report["items"]["bf16-1"] = decision
                 folder = Path(temp) / "results" / suite
                 folder.mkdir(parents=True)
                 (folder / "summary.json").write_text(json.dumps(report))
@@ -1061,8 +1192,9 @@ class WorkflowTests(unittest.TestCase):
                     cwd=temp, env=env, encoding="utf-8", timeout=10,
                 )
                 self.assertEqual(json.loads(raw)["card"]["header"]["template"], color)
-                if decision == "FAIL":
-                    self.assertIn("最大 JSD 0.1", raw)
+                if decision == expected:
+                    self.assertEqual(raw.count("BF16 同基线 token 24/24"), 3)
+                    self.assertNotIn("FP32 Top1", raw)
 
     @unittest.skipUnless(shutil.which("bash"), "workflow requires Bash")
     def test_only_probe_failures_are_optional_after_install(self):

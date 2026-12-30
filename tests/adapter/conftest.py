@@ -45,6 +45,7 @@ _OFFLINE_VLLM_CPU_FILES = {
     "test_vllm_pp_scheduler.py",
     "test_vllm_scaled_mm_bridge.py",
     "test_vllm_scaled_mm_failed_shapes.py",
+    "test_vllm_serve_shutdown.py",
 }
 
 # CPU oracle suites that rerun themselves via _cpu_process when a host

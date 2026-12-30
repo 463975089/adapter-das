@@ -125,8 +125,8 @@ def main():
     path = gate.DEFAULT_MANIFEST
     pair = path.with_name("vllm_l15_preload_tp2_v036.json")
     jobs = plan(json.loads(path.read_text()), json.loads(pair.read_text()), args.devices)
-    subprocess.run([sys.executable, "-m", "tools.hcu_ci_preflight", "--devices", args.devices],
-                   check=True)
+    subprocess.run([sys.executable, "-m", "tools.hcu_ci_preflight", "--devices", args.devices,
+                    "--wait-for-release"], check=True)
     args.out.mkdir(parents=True, exist_ok=False)
     prefix, affinity = preload_affinity(jobs["tp2"][0])
     print(f"TP2 preload CPU affinity: {affinity}", flush=True)

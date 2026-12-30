@@ -7,6 +7,8 @@ from tools.vllm_runtime_versions import check_versions
 
 def _required_gates(case):
     required = set(GATES)
+    if case.get("max_model_len") == -1:
+        required.add("context-limit")
     for option, gate in (("mtp", "MTP"), ("tool_probe", "tools"), ("aiter_experts", "aiter-experts"),
                          ("verify_prefix_cache", "prefix-cache"), ("verify_sampling", "sampling")):
         if case.get(option):

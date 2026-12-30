@@ -65,6 +65,53 @@ def config(backend="uni"):
     return cfg
 
 
+@pytest.mark.parametrize("implicit_util", [False, True])
+def test_extensible_kv_executor_disables_every_worker_before_profiling(monkeypatch, implicit_util):
+    import vllm.distributed as distributed
+    from vllm.utils import vmm_driver
+    from vllm.v1.executor.abstract import Executor
+
+    group = NS(cpu_group=None)
+    monkeypatch.setattr(gpu_worker, "get_world_group", lambda: group)
+    monkeypatch.setattr(distributed, "get_world_group", lambda: group)
+    core_probe = Mock(return_value="Core VMM unavailable")
+    monkeypatch.setattr(gpu_worker, "vmm_unavailable_reason", core_probe)
+    driver = Mock()
+    driver.granularity.return_value = 4096
+    driver.reserve.side_effect = [123, RuntimeError("GPU driver error 2: out of memory")]
+    monkeypatch.setattr(vmm_driver, "get_vmm_driver", lambda: driver)
+    workers = []
+    for rank in range(2):
+        worker = object.__new__(Worker)
+        worker.vllm_config = NS(kv_transfer_config=None, _hcu_auto_extensible_kv=True)
+        worker.cache_config = NS(enable_extensible_kv_cache=True, gpu_memory_utilization=0.85)
+        if implicit_util:
+            worker._hcu_vmm_utilization = 0.85
+        worker.device = torch.device("cuda", rank)
+        worker.model_runner = NS(model_memory_usage=8192)
+        worker.requested_memory = 32768
+        worker._resolve_requested_memory = Mock(return_value=16384)
+        workers.append(worker)
+    executor = NS(
+        vllm_config=NS(kv_transfer_config=None, cache_config=NS(enable_extensible_kv_cache=True)),
+        collective_rpc=lambda method: [getattr(worker, method)() for worker in workers],
+    )
+    check = Executor.extensible_kv_cache_unsupported_reason
+    assert check(executor, [{"layer": None}]) == core_probe.return_value
+    driver.reserve.assert_not_called()
+    core_probe.return_value = None
+    reason = check(executor, [{"layer": None}])
+    assert "virtual bytes" in reason
+    assert all(worker.cache_config.enable_extensible_kv_cache for worker in workers)
+    Executor.disable_extensible_kv_cache(executor, reason)
+    assert not executor.vllm_config.cache_config.enable_extensible_kv_cache
+    driver.free_reserved.assert_called_once_with(123, 24576)
+    for worker in workers:
+        assert not worker.cache_config.enable_extensible_kv_cache
+        assert worker.cache_config.gpu_memory_utilization == (None if implicit_util else 0.85)
+        assert worker.requested_memory == 16384
+
+
 def test_installed_target_methods_match_checkout():
     root = os.environ.get("VLLM_TARGET_ROOT")
     if not root:

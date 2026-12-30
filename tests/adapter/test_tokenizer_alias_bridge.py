@@ -8,6 +8,7 @@ import pytest
 from _tokenizer_alias_fixtures import (
     checkpoint as checkpoint,
     hub_checkpoint as hub_checkpoint,
+    install_or_check_native_routing,
     isolated_patterns as isolated_patterns,
 )
 from transformers import AutoConfig, AutoTokenizer, LlamaConfig, TokenizersBackend
@@ -36,7 +37,7 @@ def test_mirrored_bytelevel_checkpoint_preserves_ids_and_text(checkpoint, text, 
     }[path_kind]
     if path_kind == "cwd-dot":
         monkeypatch.chdir(checkpoint)
-    bridge.install()
+    install_or_check_native_routing()
     actual = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     expected_ids = reference.encode(text, add_special_tokens=False)
     assert actual.encode(text, add_special_tokens=False) == expected_ids
@@ -119,7 +120,7 @@ def test_nested_local_checkpoint_preserves_bytelevel_routing(
 def test_exact_hygon_hub_id_preserves_bytelevel_routing(checkpoint, hub_checkpoint):
     cache, _ = hub_checkpoint
     reference = TokenizersBackend.from_pretrained(checkpoint, local_files_only=True)
-    bridge.install()
+    install_or_check_native_routing()
     actual = AutoTokenizer.from_pretrained(
         "hygon/" + checkpoint.name, cache_dir=cache, local_files_only=True,
     )

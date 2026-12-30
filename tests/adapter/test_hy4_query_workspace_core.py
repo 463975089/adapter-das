@@ -15,7 +15,8 @@ def config():
         parallel_config=NS(prefill_context_parallel_size=16,
             decode_context_parallel_size=1, tensor_parallel_size=1),
         scheduler_config=NS(max_num_batched_tokens=98304, max_num_seqs=256),
-        speculative_config=NS(num_speculative_tokens=3, parallel_drafting=False),
+        speculative_config=NS(num_speculative_tokens=3, parallel_drafting=False,
+                              max_num_new_slots_for_drafting=0),
         use_v2_model_runner=True, attention_config=NS(hisparse_config=None))
 
 
@@ -48,6 +49,7 @@ def test_original_flashmla_constructor_keeps_global_kv_reservation(monkeypatch):
     cfg, allocations, kv_configs = config(), [], []
 
     def base_init(self, *args, **kwargs):
+        self.use_shardq = False
         self.kv_lora_rank = 512
         self.qk_rope_head_dim = 64
         self.dcp_world_size = 1
@@ -69,10 +71,18 @@ def test_original_flashmla_constructor_keeps_global_kv_reservation(monkeypatch):
     kernel.bind_query_workspace_constructor(ctor, kernel._pcp_query_rows)(bounded, **kwargs)
     assert original.workspace_specs[1] == bounded.workspace_specs[1] == ((131072, 576), torch.bfloat16)
     assert kv_configs == [cfg, cfg]
+    # Core 0.36 flattens the padded Q/output buffers. Validate their full
+    # element counts as well as the leading row dimension of token views.
+    assert len(original.workspace_specs) == len(bounded.workspace_specs) == 5
+    for specs, rows in ((original.workspace_specs, 98304), (bounded.workspace_specs, 7680)):
+        assert specs[0][0][0] == specs[4][0][0] == rows
+        for index, width in ((2, kwargs["head_size"]), (3, original.kv_lora_rank)):
+            assert prod(specs[index][0]) == rows * kwargs["num_heads"] * width
     for i in (0, 2, 3, 4):
-        assert original.workspace_specs[i][0][0] == 98304
-        assert bounded.workspace_specs[i][0][0] == 7680
-        assert original.workspace_specs[i][0][1:] == bounded.workspace_specs[i][0][1:]
+        shape, dtype = original.workspace_specs[i]
+        local_shape, local_dtype = bounded.workspace_specs[i]
+        assert dtype == local_dtype and shape[1:] == local_shape[1:]
+        assert prod(shape) * 7680 == prod(local_shape) * 98304
     def size(specs):
         return sum(prod(shape) * torch.empty((), dtype=dtype).element_size()
                    for shape, dtype in specs)

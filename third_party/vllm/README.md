@@ -119,13 +119,16 @@ sha256sum dist/*.whl
 python -m pip install --dry-run --no-index dist/*.whl
 ```
 
-**检查成功就跳过补包步骤。** 保留镜像中现有的包。若检查报错，先确认包是否存在。
+**检查成功就跳过补包步骤。** vLLM 镜像通过 `hcu-adapter[vllm-runtime]` 安装
+`meteorjson`，无需安装 `sglang-runtime`。手动用 `--no-deps` 安装 wheel 时，
+pip 也会跳过 extra 的依赖。保留镜像中现有的包。若检查报错，先确认包是否存在。
 例如旧版 0.33 镜像缺少 `meteorjson` 时，服务会在导入 API 路由时失败。
 以下命令仅在缺包时从已配置的软件源安装到虚拟环境，不改动其他包。
 离线时在 `pip install` 后加 `--no-index --find-links=/path/to/wheelhouse`。
 
 ```bash
 python -m pip show meteorjson >/dev/null || python -m pip install --no-deps "meteorjson>=3.13.0,<4"
+python -I -c 'import meteorjson'
 python -m pip install --dry-run --no-index dist/*.whl
 ```
 

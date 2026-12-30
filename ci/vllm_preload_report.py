@@ -4,19 +4,15 @@ import json
 from pathlib import PurePosixPath
 import re
 
-from tools.vllm_preload_reuse import clean_log, mappings, verify_reuse
+from tools.vllm_preload_reuse import client_mappings, option as _option, verify_daemon, verify_reuse
+from tools.vllm_runtime_versions import check_versions
 
 
-def _option(command, name):
-    if command.count(name) != 1:
-        raise ValueError(f"missing or duplicate {name}")
-    return command[command.index(name) + 1]
-
-
-def validate_reuse(root, model_root, devices):
+def validate_reuse(root, model_root, devices, *, model_name="Qwen3-8B"):
     try:
         report = json.loads((root / "summary.json").read_text(encoding="utf-8"))
-        model = str(PurePosixPath(model_root) / "Qwen3-8B")
+        check_versions(report["packages"], require_plugin=False)
+        model = str(PurePosixPath(model_root) / model_name)
         arches = report["architectures"]
         if (report["verdict"] != "PASS" or report["tp"] != 2 or report["model"] != model
                 or report["devices"] != devices.split(",") or len(report["devices"]) != 2
@@ -26,14 +22,14 @@ def validate_reuse(root, model_root, devices):
         daemon, clients = report["daemon"], report["clients"]
         processes = [daemon, *clients]
         if (len(clients) != 2 or len({p["pid"] for p in processes}) != 3
+                or type(daemon["exit_code"]) is not int or daemon["exit_code"] not in (0, -15, 143)
                 or any(type(p["pid"]) is not int or p["pid"] <= 0
-                       or type(p["exit_code"]) is not int or p["exit_code"] not in (0, -15, 143)
                        or _option(p["command"], "-tp") != "2"
                        or _option(p["command"], "--dtype") != "bfloat16" for p in processes)):
             raise ValueError("expected one TP2 daemon and two independent, stopped TP2 clients")
         directory = _option(daemon["command"], "--weight-cache-socket-dir")
         paths, identities = report["sockets"], daemon["identities"]
-        log = clean_log(root / "daemon.log")
+        log = verify_daemon(root / "daemon.log", daemon, directory)
         bindings = re.findall(r"Weight cache target daemon rank (\d+) serving on (\S+)", log)
         if (daemon["command"][:4] != ["vllm", "preload", "--model", model]
                 or "Weight cache daemon READY: node 0/1 serving 2 daemon(s)" not in log
@@ -46,7 +42,7 @@ def validate_reuse(root, model_root, devices):
         for index, client in enumerate(clients, 1):
             command = client["command"]
             config = json.loads(_option(command, "--model-loader-extra-config"))
-            observed = mappings(clean_log(root / f"client{index}.log"))
+            observed = client_mappings(root / f"client{index}.log", client, directory, model)
             if (command[:3] != ["vllm", "serve", model]
                     or _option(command, "--load-format") != "ipc_cache"
                     or _option(command, "--served-model-name") != client["model"]

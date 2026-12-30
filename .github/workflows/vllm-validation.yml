@@ -143,13 +143,16 @@ jobs:
           if [[ -n "${QWEN_DEVICES:-}" ]]; then
             [[ "$HIP_VISIBLE_DEVICES" == "$QWEN_DEVICES" && "$CUDA_VISIBLE_DEVICES" == "$QWEN_DEVICES" ]] || exit 2
           fi
-          python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES"
+          # A preceding worker can exit before HCU memory is reclaimed.
+          python3 -m tools.hcu_ci_preflight --devices "$HIP_VISIBLE_DEVICES" --wait-for-release
       - name: Download the nightly build
         if: inputs.nightly && inputs.wheel-artifact != ''
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.wheel-artifact }}
           path: .vllm-wheels
+      - name: Verify the vLLM runtime before installing Adapter wheels
+        run: python3 -I ci/vllm_runtime_check.py
       - name: Install this checkout's paired wheels
         env:
           NIGHTLY: ${{ inputs.nightly && '1' || '0' }}
@@ -358,7 +361,10 @@ jobs:
               value = validate_pp_mtp(value, path.parent, suite)
           if suite.startswith('vllm-kv-'):
               target = suite.removeprefix('vllm-kv-')
+              models = value.get('models')
+              gates = models.get('q3-fp8') if isinstance(models, dict) else None
               if (value.get('target_arch') != target or value.get('observed_architectures') != [target]
+                      or not isinstance(gates, dict) or gates.get('context-limit') != 'PASS'
                       or value.get('status') != 'VERIFIED' or value.get('items') != {'q3-fp8': 'PASS'}):
                   value.update(verdict='FAIL', items={'q3-fp8': 'FAIL'})
                   value.setdefault('status', 'MISSING_EVIDENCE')
@@ -366,8 +372,8 @@ jobs:
               value['verdict'] = 'FAIL'
               value.setdefault('items', {})['incomplete-mooncake'] = 'FAIL'
           if suite == 'vllm-numerics':
-              from ci.vllm_numerics_report import complete
-              if not complete(value):
+              from ci.vllm_numerics_report import complete_bf16
+              if not complete_bf16(value):
                   value = {'verdict': 'FAIL', 'items': {'incomplete-report': 'FAIL'}}
           if suite == 'parallel' or suite.startswith('vllm-'):
               if os.environ['OUTCOME'] != 'success' or not value.get('items'):

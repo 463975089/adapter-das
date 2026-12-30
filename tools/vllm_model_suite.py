@@ -11,6 +11,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import io
+from itertools import product
 import json
 import math
 import os
@@ -28,7 +29,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from tools.hcu_ci_preflight import require_idle
+from tools.hcu_ci_preflight import RELEASE_RECHECKS, require_idle
 from tools.vllm_upstream_gate import write_json
 from tools.vllm_gate_process import install_sigterm_handler, terminate_owned_group
 from tools.vllm_output_diagnostics import truncation_status
@@ -56,6 +57,10 @@ class SuiteError(ValueError):
     pass
 
 
+class TruncatedCompletion(SuiteError):
+    """A completed HTTP response exhausted the generation budget."""
+
+
 def completion_text(response):
     try:
         choice = response["choices"][0]
@@ -65,7 +70,8 @@ def completion_text(response):
             if type(count) is not int or count < 0:
                 count = "unknown"
             status = truncation_status(choice.get("message"))
-            raise SuiteError(f"truncated completion (finish_reason=length, completion_tokens={count}, {status})")
+            raise TruncatedCompletion(
+                f"truncated completion (finish_reason=length, completion_tokens={count}, {status})")
         text = choice["message"]["content"]
         if choice["finish_reason"] != "stop" or not isinstance(text, str) or not text.strip():
             raise SuiteError("empty, incomplete or non-text completion")
@@ -154,8 +160,9 @@ def server_argv(case, path, port, model_name):
         command.append("--trust-remote-code")
     if case.get("python_text_only") and case.get("rust") is False:
         command.extend(["--limit-mm-per-prompt", '{"image":0,"video":0}'])
-    if case.get("extensible_kv"):
-        command.append("--enable-extensible-kv-cache")
+    if "extensible_kv" in case:
+        command.append("--enable-extensible-kv-cache" if case["extensible_kv"]
+                       else "--no-enable-extensible-kv-cache")
     if case.get("numa_bind"):
         command.append("--numa-bind")
     if case.get("no_async_scheduling"):
@@ -263,13 +270,23 @@ _CI_WORKER_SECONDS = 90
 _CI_SERVER_SECONDS = 150
 
 
+def is_device_fault(line):
+    """Recognize HCU runtime diagnostics, not a prompt mentioning a VMFault."""
+    return bool(re.fullmatch(
+        r"(?:\([^)]*pid=\d+\)\s*)?(?:>+\s*KERNEL VMFault\s*!+\s*<+"
+        r"|Invalid address access: 0x[0-9a-fA-F]+, Error code: \d+\.?)", line.strip()
+    ))
+
+
 def _shutdown_diagnostics(path):
-    # A child can be killed or report retained native objects even if the
-    # launcher exits with zero. Keep the two outcomes independent.
+    # Worker failures can be hidden by a successful launcher exit.
     escalation = None
     leaked = False
+    device_fault = False
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
+            if not device_fault and ("VMFault" in line or "Invalid address access" in line):
+                device_fault = is_device_fault(line)
             if not escalation:
                 if "[shutdown] Subprocess manager: force killing remaining processes" in line:
                     escalation = "frontend"
@@ -282,7 +299,16 @@ def _shutdown_diagnostics(path):
                 line.strip(),
             ):
                 leaked = True
-    return escalation, leaked
+    return escalation, leaked, device_fault
+
+
+def runtime_packages():
+    packages = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
+    try:
+        packages["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
+    except importlib.metadata.PackageNotFoundError:
+        pass  # Adapter-only runs are supported.
+    return packages
 
 
 def isolate_service_path(env: dict[str, str]) -> None:
@@ -369,17 +395,36 @@ class OwnedServer:
         finally:
             evidence.update(returncode=process.returncode,
                             elapsed_seconds=round(time.monotonic() - started, 3))
-        evidence["escalation"], evidence["nanobind_leak"] = _shutdown_diagnostics(self.log_path)
-        if process.returncode != 0 or evidence["escalation"] or evidence["nanobind_leak"]:
+            # A startup crash can carry the only device-fault diagnostic.
+            # Never replace a process failure with a secondary log read error.
+            try:
+                stage, leak, fault = _shutdown_diagnostics(self.log_path)
+            except OSError as exc:
+                evidence["diagnostics_error"] = str(exc)
+            else:
+                evidence.update(nanobind_leak=leak, device_fault=fault)
+                if stage and evidence["escalation"]:
+                    evidence["log_escalation"] = stage
+                elif stage:
+                    evidence["escalation"] = stage
+        if ("diagnostics_error" in evidence or process.returncode != 0 or evidence["escalation"]
+                or evidence["nanobind_leak"] or evidence["device_fault"]):
             raise SuiteError(f"server shutdown failed: {evidence}")
 
     def __exit__(self, exc_type, *_):
         try:
             if self.process is not None:
-                if exc_type is None and self._serving:
-                    self._stop_service()
-                else:
+                # Cancellation has a short deadline. A failed request or readiness
+                # check still leaves a live server that should stop its own workers.
+                if not self._serving or (exc_type is not None and not issubclass(exc_type, Exception)):
                     terminate_owned_group(self.process)
+                else:
+                    try:
+                        self._stop_service()
+                    except (OSError, subprocess.SubprocessError, SuiteError) as exc:
+                        if exc_type is None:
+                            raise
+                        self.shutdown["error"] = str(exc)
         finally:
             self._resources.close()
 
@@ -417,7 +462,7 @@ def arithmetic_answer_ok(response):
 
 
 def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKENS,
-         model_sampling=False):
+         model_sampling=False, presence_penalty=None):
     payload = {
         "model": name, "messages": [{"role": "user", "content": prompt}],
         "seed": 0, "max_tokens": max_tokens,
@@ -426,6 +471,8 @@ def chat(base, name, prompt, *, thinking=False, max_tokens=DEFAULT_CHAT_MAX_TOKE
     # Let the server resolve the checkpoint's generation defaults on opt-in.
     if not model_sampling:
         payload["temperature"] = 0
+    if presence_penalty is not None:
+        payload["presence_penalty"] = presence_penalty
     # Non-streaming reasoning can exhaust the short HTTP deadline before
     # the first byte, particularly under eager decoding with a large budget.
     timeout = 600 if thinking and max_tokens > DEFAULT_CHAT_MAX_TOKENS else 120
@@ -589,6 +636,8 @@ def _attention_evidence(log, expected, *, mtp, dense=False, kv="auto", dense_mla
             # language_model to distinguish the target instead.
             hybrid_draft = mtp and not (packed or dense_mla) and not match[1]
             role = "draft" if match[2] or hybrid_draft else "target"
+            if worker_pids is not None and not dense_mla and worker not in identities:
+                raise SuiteError(f"{kind} attention row belongs to an unexpected worker")
             if dense_mla:
                 if worker not in identities:
                     raise SuiteError("DCP attention requires a worker from this engine's TP+EP groups")
@@ -680,6 +729,52 @@ def _aiter_inventory(log, configs, case, served_path):
     return selected
 
 
+def _kv_allocation_evidence(case, log):
+    """Distinguish Core's static fallback from a successful VMM extension."""
+    expected = case.get("expected_kv_allocation")
+    if expected is None and "extensible_kv" not in case:
+        return {}
+    lines = re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines()
+    extensions = [s for s in lines if "Extended KV cache to" in s]
+    reasons = [s for s in lines if "Disabling the extensible KV cache:" in s]
+    if expected == "address_fallback":
+        if (extensions or len(reasons) != 1 or not re.search(
+                r"\(EngineCore pid=[1-9]\d*\).*?\[abstract\.py:\d+\] "
+                r"Disabling the extensible KV cache: (?:HCU could not reserve [1-9]\d* virtual "
+                r"bytes for the KV budget \(GPU driver error 2:|another rank cannot reserve "
+                r"its HCU KV address range\.)", reasons[0])):
+            raise SuiteError("missing or conflicting HCU KV address fallback")
+        return {"kv_allocation": "address_fallback"}
+    if case.get("extensible_kv") is False:
+        if extensions or reasons:
+            raise SuiteError("unexpected VMM activity with extensible KV disabled")
+        return {}
+
+    # Match every active parallel axis. DCP is a subgroup of TP and EP is
+    # an additional label on the same workers, not another worker dimension.
+    widths = [case.get(axis, 1) for axis in ("pp", "pcp", "tp")]
+    ranks = set(product(*(range(w) for w in widths)))
+    blocks, pids = {}, set()
+    for line in extensions:
+        m = re.search(
+            r"\((EngineCore|Worker(?:_PP(\d+))?(?:_PCP(\d+))?(?:_TP(\d+))?(?:_DCP\d+)?(?:_EP\d+)?) "
+            r"pid=([1-9]\d*)\).*?\[extensible_kv_cache\.py:\d+\] Extended KV cache to "
+            r"([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*) blocks\b", line)
+        if not m or (m[1] == "EngineCore" and len(ranks) > 1):
+            raise SuiteError("invalid KV extension worker or block count")
+        labels = m.group(2, 3, 4)
+        if any(width > 1 and label is None for width, label in zip(widths, labels)):
+            raise SuiteError("missing KV extension worker axis")
+        rank = tuple(int(i or 0) for i in labels)
+        if rank in blocks or m[5] in pids:
+            raise SuiteError("duplicate KV extension worker")
+        blocks[rank] = int(m[6].replace(",", ""))
+        pids.add(m[5])
+    if reasons or blocks.keys() != ranks or len(set(blocks.values())) != 1:
+        raise SuiteError("missing or inconsistent KV extension after warmup")
+    return {"extended_blocks": next(iter(blocks.values()))}
+
+
 def runtime_evidence(case, log, model_config, *, served_path=None):
     """Require evidence from the engine, not just echoed CLI flags."""
     evidence = {}
@@ -760,11 +855,7 @@ def runtime_evidence(case, log, model_config, *, served_path=None):
         if frontend == "rust" and "Launching Rust frontend" not in log:
             raise SuiteError("Rust frontend launch missing")
         evidence["frontend"] = frontend
-    if case.get("extensible_kv"):
-        match = re.search(r"Extended KV cache to ([0-9,]+) blocks", log)
-        if not match or int(match[1].replace(",", "")) < 1:
-            raise SuiteError("no KV extension recorded after warmup")
-        evidence["extended_blocks"] = int(match[1].replace(",", ""))
+    evidence.update(_kv_allocation_evidence(case, log))
     if case.get("numa_bind"):
         match = re.search(r"Launching EngineCore .*?numactl .*?--cpunodebind=([0-9,]+).*?--membind=([0-9,]+)", log)
         if not match:
@@ -849,14 +940,18 @@ def check_mtp(case, server, output, base, name, *, before=None):
         time.sleep(1)
 
 
+def auto_fit_decisions(log):
+    return [line.strip() for line in log.splitlines()
+            if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+
+
 def auto_fit_evidence(models, name, log):
     """Use the served value after warmup, including any extensible KV re-fit."""
     lengths = [row.get("max_model_len") for row in models.get("data", [])
                if isinstance(row, dict) and row.get("id") == name]
     if len(lengths) != 1 or type(lengths[0]) is not int or lengths[0] <= 0:
         raise SuiteError("missing or ambiguous served max_model_len")
-    decisions = [line.strip() for line in log.splitlines()
-                 if "Auto-fit max_model_len:" in line or "reduced max_model_len from" in line]
+    decisions = auto_fit_decisions(log)
     if not decisions:
         raise SuiteError("missing engine auto-fit decision")
     return {"requested": -1, "served": lengths[0], "decisions": decisions}
@@ -1353,6 +1448,25 @@ def exercise_tools(config, path, port, name):
 _PREFIX_GATES = ("prefix-cache", "prefix-extension", "prefix-boundaries", "prefix-suffixes")
 
 
+def _valid_prefix_row(row, *, extended):
+    """Recheck saved probe evidence before comparing two successful runs."""
+    if (not isinstance(row, dict) or row.get("verdict") != "PASS"
+            or row.get("identical_token_ids") is not True or "first_mismatch_1based" in row):
+        return False
+    hits = row.get("hits")
+    size = row.get("prompt_tokens")
+    if (type(size) is not int or size <= 0 or not isinstance(hits, list)
+            or len(hits) != (4 if extended else 3) or any(type(n) is not int for n in hits)
+            or hits[0] != 0 or hits[2] != 0 or hits[1] <= 0):
+        return False
+    if not extended:
+        return "extended_tokens" not in row and hits[1] <= size
+    full = row.get("extended_tokens")
+    # The primer may have generated up to eight more common tokens.
+    return (type(full) is int and full > size and hits[1] <= min(size + 8, full)
+            and 0 < hits[3] <= full)
+
+
 def _prefix_reference(run, gate):
     """Compare independent cold requests, never engine-specific hit counts."""
     receipt = run.get(gate.replace("-", "_"))
@@ -1372,8 +1486,7 @@ def _prefix_reference(run, gate):
         primer_size, warm, replay = suffix_layout(size, unit)
         refs = []
         for n, row in enumerate(rows, 1):
-            if (not isinstance(row, dict) or row.get("verdict") != "PASS"
-                    or row.get("identical_token_ids") is not True or row.get("first_mismatch_1based")
+            if (not _valid_prefix_row(row, extended=True)
                     or row.get("prompt_tokens") != primer_size or type(row.get("suffix_tokens")) is not int
                     or row.get("suffix_tokens") != n or row.get("extended_tokens") != replay + n
                     or row.get("hits") != [0, warm, 0, replay]
@@ -1385,24 +1498,76 @@ def _prefix_reference(run, gate):
             return None
         return size, tuple(refs)
     if gate == "prefix-boundaries":
+        from tools.vllm_prefix_probe import boundary_layout
+
         unit = receipt.get("match_unit")
         rows = receipt.get("boundaries")
         if (type(unit) is not int or unit < 10 or not isinstance(rows, list) or len(rows) != 2
                 or receipt.get("identical_cold_outputs") is not True
-                or any(not isinstance(row, dict) or row.get("cold_reference_sha256") != digest
-                       or row.get("verdict") != "PASS" for row in rows)):
+                or any(not _valid_prefix_row(row, extended=True)
+                       or row.get("cold_reference_sha256") != digest for row in rows)):
             return None
-        return digest, unit
-    return digest, None
+        size = rows[0]["extended_tokens"]
+        if size < 6 * unit:
+            return None
+        for row, (boundary, primer) in zip(rows, boundary_layout(size, unit)):
+            _, warm, _, replay = row["hits"]
+            if (row["extended_tokens"] != size or row["prompt_tokens"] != primer
+                    or type(row.get("expected_warm_hits")) is not int
+                    or row["expected_warm_hits"] != boundary or warm != boundary
+                    or replay < boundary or replay % unit):
+                return None
+        return digest, unit, size
+    if not _valid_prefix_row(receipt, extended=gate == "prefix-extension"):
+        return None
+    return digest, receipt["prompt_tokens"], receipt.get("extended_tokens")
+
+
+_BATCH_FLAGS = ("VLLM_BATCH_INVARIANT", "FA_BATCH_INVARIANCE_ENABLE")
+
+
+def batch_invariance_env():
+    """Record requested switches only, without changing service defaults."""
+    flags = {key: os.environ[key] for key in _BATCH_FLAGS if key in os.environ}
+    if not _valid_batch_flags(flags):
+        raise SuiteError("unsupported batch invariance flag in validation environment")
+    return flags
+
+
+def _valid_batch_flags(flags):
+    return isinstance(flags, dict) and all(
+        k in _BATCH_FLAGS and v in ("0", "1", "true", "false", "True", "False")
+        for k, v in flags.items()
+    )
+
+
+def _same_batch_settings(first, second):
+    # Legacy reports can be compared to one another for analysis. The
+    # default CI gate separately requires explicit receipts on both arms.
+    field = "batch_invariance_env"
+    if field not in first and field not in second:
+        return True
+    return _valid_batch_flags(first.get(field)) and first.get(field) == second.get(field)
 
 
 def _paired_gates(first, second):
     left, right = first["gates"], second["gates"]
     gates = {key: "PASS" if left.get(key) == right.get(key) == "PASS" else "FAIL"
-             for key in (*GATES, "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
-                         *_PREFIX_GATES)
+             for key in (*GATES, "warmup", "MTP", "sampling", "tools", "probe-logprobs", "aiter-experts",
+                         "context-limit", *_PREFIX_GATES)
              if key in GATES or key in left or key in right}
-    if _placement(first) != _placement(second):
+    if "context-limit" in gates or any("context_length" in arm for arm in (first, second)):
+        from tools.vllm_context_limit import verify_receipt
+
+        try:
+            if first.get("served_model_name") == second.get("served_model_name"):
+                raise ValueError("auto-fit pair reused one service alias")
+            for arm in (first, second):
+                verify_receipt(arm)
+        except ValueError:
+            gates["context-limit"] = "FAIL"
+    if (_placement(first) != _placement(second) or not _same_batch_settings(first, second)
+            or first.get("chat_options") != second.get("chat_options")):
         gates["G1-launch"] = "FAIL"
     if gates.get("aiter-experts") == "PASS":
         left = first.get("runtime", {}).get("aiter_experts")
@@ -1517,6 +1682,61 @@ def _probe_window_passed(run):
     return all(n >= 0 for n in available.values())
 
 
+def _graph_launch_key(run, eager):
+    """Normalize only the per-launch fields and the graph-specific flags of server_argv."""
+    cmd = run.get("command")
+    if not isinstance(cmd, list) or len(cmd) < 10 or not all(isinstance(x, str) for x in cmd):
+        return None
+    if (not isinstance(run.get("id"), str) or not run["id"] or not cmd[2]
+            or cmd[:8] != ["vllm", "serve", run.get("model_path"), "--served-model-name",
+                    run.get("served_model_name"), "--host", "127.0.0.1", "--port"]
+            or not cmd[8].isascii() or not cmd[8].isdigit() or len(cmd[8]) > 5
+            or not 0 < int(cmd[8]) <= 65535):
+        return None
+    flags = [part.split("=", 1)[0] for part in cmd if part.startswith("--")]
+    worker = not eager and run.get("rust_requested") is True
+    if (len(flags) != len(set(flags)) or ("--enforce-eager" in flags) != eager
+            or ("--cudagraph-metrics" in flags) == eager
+            or ("--worker-extension-cls" in flags) != worker):
+        return None
+    args = cmd[9:]
+    # As in launch_matches, only the old Rust tool-parser suffix has an
+    # optional flag. It is required by Python and ignored by Rust 0.36.
+    if run.get("rust_requested") and args[-3:-1] == ["--enable-auto-tool-choice", "--tool-call-parser"]:
+        del args[-3]
+    try:
+        args.remove("--enforce-eager" if eager else "--cudagraph-metrics")
+        if worker:
+            start = args.index("--worker-extension-cls")
+            if args[start + 1] != "tools.vllm_graph_worker.GraphDispatchWorker":
+                return None
+            del args[start:start + 2]
+        if "--compilation-config" in flags:
+            start = args.index("--compilation-config")
+            compiler = json.loads(args[start + 1])
+            # Explicit operator overrides apply to both arms. Capture grids
+            # and the compiler backend only apply to the graph arm.
+            paired = _paired_ops(compiler)
+            if not _graph_diagnostic(compiler) or (eager and compiler != paired):
+                return None
+            del args[start:start + 2]
+            if paired:
+                args[start:start] = ["--compilation-config", json.dumps(paired, sort_keys=True)]
+    except (ValueError, IndexError, TypeError):
+        return None
+    return run.get("id"), cmd[2], args
+
+
+def _same_graph_pair(eager, graph):
+    names = {"eager": eager.get("served_model_name"), "graph": graph.get("served_model_name")}
+    if (not all(isinstance(name, str) and name for name in names.values())
+            or names["eager"] == names["graph"]
+            or any(run.get("graph_services") != names for run in (eager, graph))):
+        return False
+    reference = _graph_launch_key(eager, True)
+    return reference is not None and reference == _graph_launch_key(graph, False)
+
+
 def compare_graphs(eager, default):
     """Check graph coverage and deterministic probe parity for the same model."""
     gates = _paired_gates(eager, default)
@@ -1541,11 +1761,15 @@ def compare_graphs(eager, default):
     if same_frontend and (rust or any("frontend" in runtime for runtime in runtimes)):
         same_frontend = all(runtime.get("frontend") == ("rust" if rust else "python")
                             for runtime in runtimes)
-    covered = (same_frontend and default["gates"].get("G5-graph") == "PASS"
+    same_launch = _same_graph_pair(eager, default)
+    if not same_launch:
+        gates["G1-launch"] = "FAIL"
+    covered = (same_launch and same_frontend and gates["G1-launch"] == "PASS"
+               and default["gates"].get("G5-graph") == "PASS"
                and _probe_window_passed(default))
     gates["G5-graph"] = "PASS" if same_config and parity and covered else "FAIL"
     report = {"gates": gates, "graphs": evidence,
-              "same_model_config": same_config, "probe_parity": parity,
+              "same_model_config": same_config, "same_graph_pair": same_launch, "probe_parity": parity,
               "probe_differences": differences, "identical_choices": matched}
     # Legacy pairs have no receipts. Never combine an unbound arm with a new one.
     if gates.get("probe-logprobs") == "PASS" and any("probe_receipts" in run for run in (eager, default)):
@@ -1558,7 +1782,7 @@ def compare_graphs(eager, default):
             eager["probe_logprobs"], default["probe_logprobs"])
         if report["token_differences"]:
             gates["G5-graph"] = "FAIL"
-        if same_config and _placement(eager) == _placement(default):
+        if same_launch and same_config and gates["G1-launch"] == "PASS" and same_frontend:
             diagnostics = _top5_diagnostics(eager["probe_logprobs"], default["probe_logprobs"])
             if diagnostics is not None:
                 report["top5_diagnostics"] = diagnostics
@@ -1852,7 +2076,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         result["devices"] = devices[:workers]
         port = free_port() if port is None else port
         require_free_port(port)
-        name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
+        if "_graph_services" in case:
+            result["graph_services"] = case["_graph_services"]
+            name = result["graph_services"]["eager" if case["eager"] else "graph"]
+        else:
+            name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
         visibility = ",".join(map(str, devices[:workers]))
         env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility,
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
@@ -1880,10 +2108,11 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             if expected:
                 result["weight_format"] = expected
             # A long eager or frontend run can outlive the initial CI reservation check.
-            require_idle(visibility, retries=15)
+            require_idle(visibility, retries=RELEASE_RECHECKS)
         if "rust" in case:
             env["VLLM_USE_RUST_FRONTEND"] = "1" if case["rust"] else "0"
         result["rust_requested"] = case.get("rust", False)
+        result["batch_invariance_env"] = batch_invariance_env()
         result["workers"] = workers
         base = f"http://127.0.0.1:{port}"
         started = time.monotonic()
@@ -1909,6 +2138,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             if "aiter_experts" in runtime:
                 result["gates"]["aiter-experts"] = "PASS"
             if case.get("max_model_len") == -1:
+                result["gates"]["context-limit"] = "FAIL"
                 result["context_length"] = auto_fit_evidence(
                     http_json(base, "/v1/models"), name, (output/"server.log").read_text(errors="replace"))
             result["gates"]["G1-launch"] = "PASS"
@@ -1919,8 +2149,20 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
             }
             if case.get("model_sampling"):
                 chat_options["model_sampling"] = True
+            if "chat_presence_penalty" in case:
+                chat_options["presence_penalty"] = case["chat_presence_penalty"]
             result["chat_options"] = chat_options
-            completion_text(chat(base, name, "Say hello in one short sentence.", **chat_options))
+            try:
+                chat(base, name, "Say hello in one short sentence.", **chat_options)
+            except TruncatedCompletion as exc:
+                # Keep a failed warmup fatal to acceptance, but don't discard
+                # independent probes or skip graceful teardown of a live server.
+                # Transport errors may leave live requests and still abort.
+                result["gates"]["warmup"] = "FAIL"
+                result["error"] = str(exc)
+                result.setdefault("errors", {})["warmup"] = str(exc)
+                if server.process.poll() is not None:
+                    raise
             if case.get("mtp"):
                 result["gates"]["MTP"] = "FAIL"
                 before_mtp = check_mtp(case, server, output, base, name)
@@ -2027,6 +2269,12 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                         vllm_observation._validate_gsm8k(result["observation"]["gsm8k"], "candidate")
                 except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
                     result["observation_error"] = str(exc)
+            if case.get("max_model_len") == -1:
+                # Run after scoring. The overflow control intentionally returns 400.
+                from tools import vllm_context_limit
+
+                result["context_limit"] = vllm_context_limit.run(name, port, result["context_length"]["served"])
+                result["gates"]["context-limit"] = result["context_limit"]["verdict"]
             if server.process.poll() is not None:
                 raise SuiteError("server exited before validation finished")
         result["verdict"] = "PASS" if all(state == "PASS" for state in result["gates"].values()) else "FAIL"
@@ -2055,7 +2303,8 @@ def load_models(path):
     data["models"] = [{**defaults, **model} for model in data["models"]]
     ids = set()
     for model in data["models"]:
-        if {"hf_overrides", "compilation_config", "kernel_config", "performance_mode", "probe_logprobs"} & model.keys():
+        if {"hf_overrides", "compilation_config", "kernel_config", "performance_mode", "probe_logprobs",
+                "_graph_services"} & model.keys():
             raise SuiteError("graph diagnostics must be requested explicitly on the command line")
         mid, path, tp = model.get("id", ""), model.get("path", ""), model.get("tp")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
@@ -2071,6 +2320,10 @@ def load_models(path):
                 raise SuiteError(f"invalid {option}: {mid}")
         if model.get("verify_sampling") and "max_num_seqs" in model:
             raise SuiteError(f"sampling probe requires default concurrency: {mid}")
+        if "chat_presence_penalty" in model:
+            penalty = model["chat_presence_penalty"]
+            if type(penalty) not in (int, float) or not -2 <= penalty <= 2:
+                raise SuiteError(f"invalid chat_presence_penalty: {mid}")
         if "chat_max_tokens" in model:
             limit = model["chat_max_tokens"]
             if type(limit) is not int or limit < 1 or (length != -1 and limit >= length):
@@ -2100,6 +2353,10 @@ def load_models(path):
             raise SuiteError(f"invalid single-node topology: {mid}")
         if model.get("extensible_kv") and "kv_cache_memory_bytes" in model:
             raise SuiteError(f"fixed budget disables extensible KV cache: {mid}")
+        if "expected_kv_allocation" in model and (
+                model["expected_kv_allocation"] not in ("extended", "address_fallback")
+                or "extensible_kv" in model or "kv_cache_memory_bytes" in model):
+            raise SuiteError(f"invalid automatic KV allocation expectation: {mid}")
         utilization = model.get("gpu_memory_utilization", 0.80)
         if type(utilization) not in (int, float) or not 0 < utilization <= 1:
             raise SuiteError(f"invalid GPU memory utilization: {mid}")
@@ -2288,11 +2545,7 @@ def main(argv=None):
         summary["graph_frontend"] = args.graph_frontend
     summary["unselected_explicit"] = [c["id"] for c in cases if c.get("explicit_only") and c["id"] not in ids]
     try:
-        summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
-        try:
-            summary["packages"]["hcu-vllm-das-plugin"] = importlib.metadata.version("hcu-vllm-das-plugin")
-        except importlib.metadata.PackageNotFoundError:
-            pass  # Adapter-only runs are supported.
+        summary["packages"] = runtime_packages()
         if any("aiter_experts" in c for c in cases if c["id"] in ids):
             check_versions(summary["packages"], require_plugin=True)
         for mid in ids:
@@ -2321,7 +2574,10 @@ def main(argv=None):
                     reference_name, graph_name = "eager" + suffix, "graph" + suffix
                     overrides["hf_overrides"] = args.hf_overrides
                 summary.update(overrides)
-                case = dict(case, **overrides)
+                # Bind both service identities before either starts, including
+                # when simultaneous CI runs use the same checkpoint and cards.
+                names = {role: f"ci-{mid}-{uuid.uuid4().hex}" for role in ("eager", "graph")}
+                case = dict(case, _graph_services=names, **overrides)
                 runs = [run_case(dict(case, eager=eager, verify_graphs=True), args.model_root,
                                  args.out/mid/name, devices=devices, startup_timeout=args.startup_timeout)
                         for name, eager in ((reference_name, True), (graph_name, False))]

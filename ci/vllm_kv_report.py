@@ -5,9 +5,11 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 
 from tools import vllm_model_suite as suite
+from tools.vllm_context_limit import verify_receipt
 
 MANIFEST = suite.DEFAULT_MANIFEST.with_name("vllm_fp8_v036.json")
 MODEL = "q3-fp8"
@@ -37,6 +39,13 @@ def _verify_pair(root, arch, device, kv, case):
         raw = (root / arm / "server.log").read_bytes()
         log = raw.decode(errors="replace")
         config = dict(case, eager=arm == "eager", kv_cache_dtype=kv)
+        verify_receipt(run)
+        engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+        if not engines or any(re.findall(r"\bserved_model_name=([^,\s]+)", line)
+                              != [run["served_model_name"]] for line in engines):
+            raise ValueError(f"{arm} served model does not match the engine log")
+        if suite.auto_fit_decisions(log) != run["context_length"]["decisions"]:
+            raise ValueError(f"{arm} auto-fit log mismatch")
         if suite.runtime_evidence(config, log, {}) != run["runtime"]:
             raise ValueError(f"{arm} engine evidence mismatch")
         runs.append(run)

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from tools import vllm_upstream_gate as gate
@@ -89,23 +90,24 @@ class MatrixTests(unittest.TestCase):
         buses = ("HCU[7] : PCI Bus: 0000:F5:00.0 --> SN: example\n"
                  "HCU[0] : PCI Bus: 0000:09:00.0\n"
                  "HCU[6]\t\t: PCI Bus: 0000:d5:00.0\n")
-        for bus, mask in (("f5", "00000000,ffff0000,00000000,00000000"),
-                          ("d5", "0000ffff,00000000,00000000,00000000")):
-            path = self.root / f"0000:{bus}:00.0"
-            path.mkdir()
-            (path / "local_cpus").write_text(mask + "\n")
-        self.assertEqual(matrix.local_cpu_mask("6,7", buses, set(range(128)), self.root),
+        # PCI addresses include colons, which cannot be directory names on Windows.
+        with zipfile.ZipFile(self.root / "pci.zip", "w") as archive:
+            archive.writestr("0000:f5:00.0/local_cpus", "00000000,ffff0000,00000000,00000000\n")
+            archive.writestr("0000:d5:00.0/local_cpus", "0000ffff,00000000,00000000,00000000\n")
+            archive.writestr("0000:09:00.0/local_cpus", "0x1,broken")
+        sysfs = zipfile.Path(self.root / "pci.zip")
+        self.addCleanup(sysfs.root.close)
+        self.assertEqual(matrix.local_cpu_mask("6,7", buses, set(range(128)), sysfs),
                          ((1 << 32) - 1) << 80)
-        self.assertEqual(matrix.local_cpu_mask("7,6", buses, {0, 81, 97, 112}, self.root),
+        self.assertEqual(matrix.local_cpu_mask("7,6", buses, {0, 81, 97, 112}, sysfs),
                          (1 << 81) | (1 << 97))
         for table, allowed in ((buses, {81}), (buses + buses, range(128)),
                                (buses.replace("d5", "f5"), range(128)),
                                (buses.replace("HCU[6]", "HCU[5]"), range(128))):
             with self.assertRaises(ValueError):
-                matrix.local_cpu_mask("6,7", table, allowed, self.root)
-        (self.root / "0000:d5:00.0/local_cpus").write_text("0x1,broken")
-        with self.assertRaises(ValueError):
-            matrix.local_cpu_mask("6,7", buses, range(128), self.root)
+                matrix.local_cpu_mask("6,7", table, allowed, sysfs)
+        with self.assertRaisesRegex(ValueError, "invalid PCI local_cpus"):
+            matrix.local_cpu_mask("0,7", buses, range(128), sysfs)
 
     def test_unavailable_topology_preserves_the_announced_reservation(self):
         with patch.object(matrix.shutil, "which", return_value=None):
@@ -121,11 +123,13 @@ class MatrixTests(unittest.TestCase):
         out = self.root / "matrix"
         argv = ["matrix", "--out", str(out), "--devices", "1,3,4,5", "--up-tree", str(self.root)]
         with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), \
-                patch.object(subprocess, "run"), patch.object(subprocess, "Popen") as spawn, \
+                patch.object(subprocess, "run") as check, patch.object(subprocess, "Popen") as spawn, \
                 patch.object(matrix, "preload_affinity", return_value=(["taskset", "0xc"], "0xc")) as affinity:
             spawn.return_value.wait.return_value = 1
             self.assertEqual(matrix.main(), 1)
         affinity.assert_called_once_with("4,5")
+        check.assert_called_once_with([sys.executable, "-m", "tools.hcu_ci_preflight", "--devices",
+                                       "1,3,4,5", "--wait-for-release"], check=True)
         self.assertEqual(spawn.call_count, 3)
         for launch in spawn.call_args_list:
             mask = launch.kwargs["env"]["HIP_VISIBLE_DEVICES"]

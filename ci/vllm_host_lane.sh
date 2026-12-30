@@ -182,7 +182,9 @@ fi
 
 FAILS=()
 for f in "${FILES[@]}"; do
-    log="$log_dir/l1_vllm_$(basename "$f" .py).log"
+    # Keep selectors distinct without ':' (rejected by upload-artifact).
+    log_name="$(basename "$f" .py)"
+    log="$log_dir/l1_vllm_${log_name//::/__}.log"
     if [[ -n "${native[$f]:-}" ]]; then
         cmd=(env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none
              PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS=

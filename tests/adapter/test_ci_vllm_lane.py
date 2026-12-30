@@ -75,6 +75,9 @@ def test_sglang_transfers_keep_one_applicable_core_owner(arch, monkeypatch):
     _, native = vllm_lane.native_files("0.36.0")
     inventory = list(vllm_lane.installed_inventory(root, [], arch, native))
     targets = [target for target, kind in inventory if kind == "contract"]
+    assert len(targets) == len(set(targets))
+    native_owners = {n.partition("[")[0] for n in vllm_lane.native_nodes(vllm_lane.MLA, "gfx938")}
+    assert native_owners.isdisjoint(targets)
     assert "tests/adapter/test_dsa_indexer_consumer.py" in targets
     assert "tests/adapter/test_hy4_sparse_indexer.py" in targets
     assert ("tests/kernels/test_mla_inverse_rope_tiles.py" in targets) == (arch == "gfx938")
@@ -238,6 +241,7 @@ esac
                  VLLM_PLUGINS="hcu_adapter", _HCU_ADAPTER_ACTIVE_HOST="vllm", PYTEST_ADDOPTS="-k hidden")
     transferred = run(**extra)
     assert transferred.returncode == 0 and "test_y.py::test_one PASS" in transferred.stdout, transferred
+    assert (tmp_path / "l1_vllm_test_y.py__test_one.log").is_file()
     assert run(**extra, TRANSFER_PASSED="0").returncode != 0
     assert run(**extra, TRANSFER_INCOMPLETE="1").returncode != 0
     assert run(**extra, TRANSFER_RC="5").returncode != 0

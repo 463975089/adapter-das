@@ -195,7 +195,8 @@ def build_backend(vendor):
             parallel = cfg.parallel_config
             self._glm_current_stream = (
                 cfg.model_config is not None
-                and cfg.model_config.hf_text_config.model_type == "glm_moe_dsa"
+                and cfg.model_config.hf_text_config.model_type in (
+                    "glm_moe_dsa", "glm_loop_text", "glm_loop_mtp")
                 and cfg.cache_config.cache_dtype == "fp8_ds_mla"
                 and cfg.attention_config.hisparse_config is None
                 and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
@@ -205,6 +206,34 @@ def build_backend(vendor):
                 # logical top-k. No cross-stream Event enters Dynamo's graph.
                 self.group_conversion_decode_only = True
                 self.index_group = None
+
+        def forward_packed_bank(self, q, cache, logical, metadata):
+            """Read an explicit logical KV bank and return output and natural LSE (T,H)."""
+            import torch
+            from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadata
+            from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
+
+            rows, stride = flat_kv_row_view(cache, metadata.block_size)
+            if (self.kv_cache_dtype != "fp8_ds_mla" or rows.shape[-1] != 656
+                    or rows.element_size() != 1
+                    or q.dtype != torch.bfloat16 or q.shape[-1] != 576
+                    or logical.shape[0] != q.shape[0]):
+                raise ValueError("Packed sparse banks require BF16 D576 queries and 656-byte KV")
+            # The converted indices already include the physical stride. Pass
+            # flat storage in 64-token kernel pages so gaps are counted once.
+            pages = rows.view(-1, 64, rows.shape[-1])
+            # A window and a prefix may share the query but never a page
+            # table, top-k conversion workspace or width-dependent schedule.
+            slots = _glm_current_stream_topk(
+                logical, metadata, block_stride_rows=stride, return_valid_counts=False)
+            kernel = FlashMLASparseMetadata.FP8KernelMetadata(
+                scheduler_metadata=vendor.get_mla_metadata()[0],
+                dummy_block_table=None, cache_lens=None)
+            out, lse = self._fp8_flash_mla_kernel(
+                q.unsqueeze(0), pages, slots.unsqueeze(0), kernel)
+            empty = ~(slots >= 0).any(dim=1)
+            return (out[0].masked_fill(empty[:, None, None], 0),
+                    lse[0].T.masked_fill(empty[:, None], -torch.inf))
 
         def _convert_logical_to_physical_topk(
             self, logical_topk_indices, attn_metadata, *, block_stride_rows, return_valid_counts

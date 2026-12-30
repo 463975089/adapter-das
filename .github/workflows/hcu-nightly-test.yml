@@ -55,7 +55,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      image: ${{ steps.read.outputs.image }}
+      image: ${{ steps.sglang_image.outputs.image }}
+      vllm_image: ${{ steps.read.outputs.vllm_image }}
     steps:
       - name: Checkout base branch
         uses: actions/checkout@v4
@@ -64,16 +65,24 @@ jobs:
           # 同一 run 内 l15/l2 与 image job ref 一致，镜像和被测代码同源
           persist-credentials: false
           
-      - name: Read ci/ci_docker_image
-        id: read
+      - name: Read SGLang CI image
+        id: sglang_image
+        if: inputs.hosts != 'vllm'
         run: |
           set -euo pipefail
-          # 这个 workflow 要被 release 线复用，那条分支上的基础设施文件是后补的；
-          # 缺失时直接报出来，比 tr 报 "No such file" 更容易定位
-          [ -f ci/ci_docker_image ]             || { echo "::error::${{ github.ref_name }} 上没有 ci/ci_docker_image"; exit 1; }
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
-          echo "用镜像: $image"
+          test -n "$image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve vLLM CI image
+        id: read
+        if: inputs.hosts != 'sglang'
+        env:
+          HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+        run: |
+          set -euo pipefail
+          image="$(python3 -ISB ci/vllm_runtime_check.py --image)"
+          echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
 
   # A tag lookup failure must not cancel the vLLM jobs on scheduled all-host runs.
   sglang-ref:
@@ -421,7 +430,7 @@ jobs:
     runs-on: hygon-build
     timeout-minutes: 30
     container:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
     env:
       HCU_ADAPTER_HOST: none
     defaults:
@@ -440,6 +449,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check vLLM Core before building Adapter wheels
+        run: HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py
       - name: L0 structural gate
         run: python3 ci/l0_gate.py
       - name: Build vLLM wheels once for this revision
@@ -485,7 +496,7 @@ jobs:
     runs-on: hygon-bw1100-1card
     timeout-minutes: 150
     container:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
     env:
       HCU_L1_TIMEOUT_SCALE: "2"
       VLLM_LANE_MODE: observe
@@ -579,6 +590,13 @@ jobs:
             echo "no cache seed at $HCU_CACHE_SEED -- cold JIT"
             echo "TVM_FFI_DISABLE_TORCH_C_DLPACK=1" >> "$GITHUB_ENV"
           fi
+
+      # This disposable job tests Adapter discovery without third-party
+      # entry points. Model and upstream jobs retain the integrated image.
+      - name: Isolate Adapter discovery in the L1 container
+        run: |
+          HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py
+          HCU_ADAPTER_HOST=none python3 -m pip uninstall -y hcu-vllm-das-plugin
 
       - name: vLLM host lane (ci/vllm_host_lane.sh)
         # 容器里只有分到的那张卡，编号固定为 0
@@ -925,7 +943,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: upstream
       nightly: true
@@ -943,7 +961,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: models
       nightly: true
@@ -962,7 +980,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-comm
       nightly: true
@@ -980,7 +998,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-readiness
       nightly: true
@@ -998,7 +1016,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-observe
       nightly: true
@@ -1011,12 +1029,12 @@ jobs:
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
 
   vllm-numerics:
-    name: vLLM CPU FP32 comparison and operator coverage
+    name: vLLM BF16 switch consistency and operator coverage
     if: inputs.hosts != 'sglang' && needs.vllm-build.outputs.layout == 'dual'
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: vllm-numerics
       nightly: true
@@ -1034,7 +1052,7 @@ jobs:
     needs: [image, vllm-build]
     uses: ./.github/workflows/vllm-validation.yml
     with:
-      image: ${{ needs.image.outputs.image }}
+      image: ${{ needs.image.outputs.vllm_image }}
       ref: ${{ github.sha }}
       suite: parallel
       nightly: true

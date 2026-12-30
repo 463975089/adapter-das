@@ -38,7 +38,7 @@ class PairedGate(unittest.TestCase):
         self.calls.append((case["id"], case["eager"]))
         kv = gate.LANES[self.arch][0]
         case = dict(case, kv_cache_dtype=kv)
-        name = f"ci-{case['id']}-{len(self.calls):032x}"
+        name = case["_graph_services"]["eager" if case["eager"] else "graph"]
         model = str(root / case["path"])
         cmd = suite.server_argv(case, model, 8000, name)
         self.assertNotIn("--max-num-seqs", cmd)
@@ -59,10 +59,12 @@ class PairedGate(unittest.TestCase):
         if case["rust"]:
             log += "Launching Rust frontend\n"
         record = dict(id=case["id"], devices=devices, workers=2, tp=2, model_path=model, model_config_sha256="a"*64,
-                      served_model_name=name, command=cmd, architectures=[self.arch]*2, requested_kv_cache_dtype="fp8",
+                      graph_services=case["_graph_services"], served_model_name=name, command=cmd,
+                      architectures=[self.arch]*2, requested_kv_cache_dtype="fp8",
                       kv_cache_dtype=kv, fp8_weights=False, weight_format=case["expected_weight_format"],
                       rust_requested=case["rust"], enable_expert_parallel=case.get("enable_expert_parallel", False),
                       runtime=suite.runtime_evidence(case, log, {}), sampling=suite.sampling_expectations(),
+                      batch_invariance_env={},
                       gates=dict.fromkeys((*suite.GATES, "sampling", "probe-logprobs"), "PASS"), verdict="PASS",
                       responses={g: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]} for g in suite.GATES[1:]})
         if case.get("mtp"):
@@ -191,6 +193,19 @@ class PairedGate(unittest.TestCase):
         self.assertEqual(rc, 0)
         record = out / "paired" / gate.LANES["gfx938"][1][1] / "default"
         original = json.loads((record / "result.json").read_text())
+        # Matching diagnostic arms must not pass as the default graph gate.
+        for flags in (None, {"FA_BATCH_INVARIANCE_ENABLE": "1"}, {"VLLM_BATCH_INVARIANT": "1"}, {}):
+            for arm in ("eager", "default"):
+                path = record.parent / arm / "result.json"
+                run = json.loads(path.read_text())
+                if flags is None:
+                    del run["batch_invariance_env"]
+                else:
+                    run["batch_invariance_env"] = flags
+                suite.write_json(path, run)
+            if flags != {}:
+                with self.subTest(flags=flags), self.assertRaises(ValueError):
+                    gate.verify_report(out, "gfx938", "2,3")
         for mutation in ({"devices": [1, 2]}, {"architectures": ["gfx938", "gfx936"]},
                          {"kv_cache_dtype": "fp8_e5m2"}, {"weight_format": "fp8"},
                          {"command": original["command"] + ["--performance-mode", "interactivity"]},

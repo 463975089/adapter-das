@@ -37,6 +37,42 @@ def _task_gone_or_zombie(stat):
     return not fields or fields[2] == "Z"
 
 
+class RelayShutdownTests(unittest.TestCase):
+    def test_only_publish_after_clean_interpreter_exit(self):
+        from tools import vllm_pp_relay as relay
+
+        tokens = [[relay.expected(n) for n in batch] for batch in relay.BATCHES]
+        for message in (
+            "",
+            "nanobind: leaked 4 instances!",
+            "[shutdown] Executor: workers still running after grace period",
+            "Invalid address access: 0x1234, Error code: 1.",
+        ):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "relay.json"
+
+                def finish(command, *, env, stdout, stderr, check):
+                    self.assertTrue(check)
+                    self.assertEqual(stderr, subprocess.STDOUT)
+                    self.assertEqual(env[suite._WORKER_TIMEOUT], "17")
+                    raw = Path(command[command.index("--out") + 1])
+                    raw.write_text(json.dumps({"pp": 3, "tokens": tokens}), encoding="utf-8")
+                    self.assertFalse(out.exists())
+                    print(message, file=stdout)
+
+                with patch.dict(os.environ, {suite._WORKER_TIMEOUT: "17"}), \
+                        patch.object(sys, "argv", ["relay", "--pp", "3", "--out", str(out)]), \
+                        patch.object(relay.subprocess, "run", side_effect=finish):
+                    if message:
+                        with self.assertRaisesRegex(RuntimeError, "PP shutdown failed"):
+                            relay.main()
+                        self.assertFalse(out.exists())
+                    else:
+                        relay.main()
+                        self.assertEqual(json.loads(out.read_text())["tokens"], tokens)
+                    self.assertIn(message, out.with_suffix(".log").read_text())
+
+
 class ModelSuiteTests(unittest.TestCase):
     def test_checkpoint_io_is_exclusive_and_does_not_disable_graphs(self):
         for loading in suite.WEIGHT_LOADING:
@@ -188,7 +224,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertNotIn("--kv-cache-memory-bytes", cmd)
         config = {"quantization_config": {"quant_method": "awq", "bits": 4}}
         lines = ["Launching EngineCore subprocess with numactl --cpunodebind=3 --membind=3",
-                 "Extended KV cache to 14,640 blocks (64.34 GiB).",
+                 "(EngineCore pid=33) INFO [extensible_kv_cache.py:577] Extended KV cache to 14,640 blocks (64.34 GiB).",
                  "linear    |   320 | TritonW4A16LinearKernel | model"]
         evidence = suite.runtime_evidence(case, "\n".join(lines), config)
         self.assertEqual(evidence, {"numa_cpu_nodes": "3", "numa_memory_nodes": "3",
@@ -198,10 +234,40 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 suite.runtime_evidence(case, "\n".join(x for x in lines if x != missing),
                                        config if missing else {})
 
+    def test_kv_allocation_checks_every_worker_and_separates_fallback(self):
+        auto = {"tp": 2, "expected_kv_allocation": "extended"}
+        fallback = dict(auto, expected_kv_allocation="address_fallback")
+        off = {"tp": 2, "extensible_kv": False}
+        for case in (auto, fallback):
+            self.assertFalse(any("extensible-kv-cache" in s for s in suite.server_argv(case, "x", 8000, "x")))
+        self.assertIn("--no-enable-extensible-kv-cache", suite.server_argv(off, "x", 8000, "x"))
+        first = ("(Worker_TP0 pid=12) INFO [extensible_kv_cache.py:577] "
+                 "Extended KV cache to 11792 blocks (51.82 GiB).\n")
+        second = first.replace("TP0 pid=12", "TP1 pid=13")
+        reason = ("(EngineCore pid=11) WARNING [abstract.py:177] Disabling the extensible KV cache: "
+                  "HCU could not reserve 60500029440 virtual bytes for the KV budget "
+                  "(GPU driver error 2: out of memory).\n")
+        for case in (auto, {"tp": 2, "extensible_kv": True}):
+            self.assertEqual(suite.runtime_evidence(case, first + second, {}), {"extended_blocks": 11792})
+            for bad in ("", first, first + first, reason + first + second,
+                        first + second.replace("pid=13", "pid=12"), first + second.replace("TP1", "TP2"),
+                        first.replace("_TP0", "") + second, first + second.replace("11792", "11791"),
+                        first + second.replace("11792", "1,1"), (first + second).replace("11792", "0")):
+                with self.subTest(bad=bad), self.assertRaises(suite.SuiteError):
+                    suite.runtime_evidence(case, bad, {})
+        self.assertEqual(suite.runtime_evidence(fallback, reason, {}), {"kv_allocation": "address_fallback"})
+        for case, bad in ((fallback, reason + first), (fallback, reason * 2), (off, reason), (off, second),
+                          (fallback, reason.replace("error 2:", "error 3:")), (fallback, "")):
+            with self.subTest(case=case, bad=bad), self.assertRaises(suite.SuiteError):
+                suite.runtime_evidence(case, bad, {})
+
     def test_invalid_matrix_fails_before_serve(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "manifest.json"
             for opts in ({"extensible_kv": True, "kv_cache_memory_bytes": 1024},
+                         {"expected_kv_allocation": "unknown"},
+                         {"expected_kv_allocation": "extended", "extensible_kv": False},
+                         {"expected_kv_allocation": "address_fallback", "kv_cache_memory_bytes": 1024},
                          {"numa_bind": "1"}, {"awq": 1}, {"dtype": "invalid"},
                          {"expected_dtype": "auto"}, {"expected_dtype": "bfloat16", "dtype": "half"},
                          {"max_model_len": 0}, {"max_model_len": -2}, {"max_model_len": True},
@@ -276,7 +342,82 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertEqual(server.shutdown["escalation"], role)
                     self.assertTrue(server.shutdown["nanobind_leak"])
             log.write_text("prompt='nanobind: leaked 4 instances!'\nnanobind: leaked 0 instances!")
-            self.assertEqual(suite._shutdown_diagnostics(log), (None, False))
+            self.assertEqual(suite._shutdown_diagnostics(log), (None, False, False))
+
+    def test_zero_parent_cannot_mask_device_memory_faults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            for message in (">>>>>>>> KERNEL VMFault !!!! <<<<<<",
+                            "(Worker_TP0 pid=23) Invalid address access: 0xABCD, Error code: 3."):
+                with self.subTest(message=message):
+                    log.write_text(message)
+                    server = suite.OwnedServer(["vllm", "serve", "test"], log, {})
+                    server.process = MagicMock(pid=98765, returncode=0)
+                    server.process.poll.return_value = None
+                    with patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                        with self.assertRaisesRegex(suite.SuiteError, "device_fault"):
+                            server.__exit__(None, None, None)
+                    self.assertTrue(server.shutdown["device_fault"])
+            log.write_text("prompt='>>>>>>>> KERNEL VMFault !!!! <<<<<<'\nNo VMFault observed")
+            self.assertEqual(suite._shutdown_diagnostics(log), (None, False, False))
+
+    def test_failed_probe_preserves_error_and_records_service_teardown(self):
+        for reason in ("normal", "premature_exit", "controller_timeout", "worker"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(suite, "serve_entrypoint", return_value="vllm"), \
+                    patch.object(suite, "check_placement", return_value=False), \
+                    patch.object(suite, "require_idle"), \
+                    patch.object(suite, "terminate_owned_group") as stop, \
+                    patch.object(subprocess, "Popen") as launch, \
+                    patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                root = Path(tmp)
+                (root / "config.json").write_text("{}")
+                proc = launch.return_value
+                proc.pid = 98765
+                proc.returncode = 1 if reason == "premature_exit" else 0
+                proc.poll.return_value = proc.returncode if reason == "premature_exit" else None
+                if reason == "controller_timeout":
+                    proc.wait.side_effect = subprocess.TimeoutExpired("vllm", 150)
+                    proc.returncode = -9
+
+                def fail(server, *_):
+                    if reason in ("worker", "controller_timeout"):
+                        server.log.write("[shutdown] Executor: workers still running after 90 seconds\n")
+                    if reason == "premature_exit":
+                        server.log.write(">>>>>>>> KERNEL VMFault !!!! <<<<<<\n")
+                    server.log.flush()
+                    raise suite.SuiteError("server readiness timeout")
+
+                with patch.object(suite, "wait_ready", side_effect=fail):
+                    result = suite.run_case({"id": "test", "path": ".", "tp": 1}, root,
+                                            root / "out", devices=[0])
+                saved = json.loads((root / "out" / "result.json").read_text())
+                self.assertEqual(saved, result)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertEqual(result["error"], "server readiness timeout")
+                evidence = saved["shutdown"]
+                self.assertEqual(evidence["returncode"], proc.returncode)
+                self.assertEqual(evidence["escalation"], None if reason == "normal" else reason)
+                self.assertIs(evidence["device_fault"], reason == "premature_exit")
+                self.assertEqual("error" in evidence, reason != "normal")
+                if reason == "controller_timeout":
+                    self.assertEqual(evidence["log_escalation"], "worker")
+                if reason != "premature_exit":
+                    proc.terminate.assert_called_once_with()
+                    proc.wait.assert_called_once_with(timeout=150)
+                self.assertEqual(stop.call_count, int(reason in ("premature_exit", "controller_timeout")))
+
+    def test_missing_shutdown_log_fails_without_hiding_process_error(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(os, "killpg", create=True, side_effect=ProcessLookupError), \
+                patch.object(suite, "terminate_owned_group"):
+            for code, message in ((None, "diagnostics_error"), (1, "exited before shutdown")):
+                server = suite.OwnedServer(["vllm", "serve", "test"], Path(tmp) / "missing", {})
+                server.process = MagicMock(pid=98765, returncode=code or 0)
+                server.process.poll.return_value = code
+                with self.assertRaisesRegex(suite.SuiteError, message):
+                    server.__exit__(None, None, None)
+                self.assertIn("diagnostics_error", server.shutdown)
 
     def test_shutdown_failure_reaps_owned_group(self):
         for reason in ("premature_exit", "controller_timeout", "remaining_group"):
@@ -439,6 +580,8 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         self.assertEqual([suite.worker_count(c) for c in cases], [2, 4, 2, 2, 2, 2])
         for case in cases:
             self.assertTrue(case["model_sampling"])
+            self.assertEqual(case["chat_presence_penalty"], 1.5)
+            self.assertNotIn("--presence-penalty", suite.server_argv(case, "local", 8000, "ci"))
             self.assertEqual(case["mtp"], 3)
             self.assertTrue(case["enable_expert_parallel"])
             self.assertFalse(case.get("eager"))
@@ -700,6 +843,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 model.update(change)
                 path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
                 with self.subTest(change=change), self.assertRaisesRegex(suite.SuiteError, "verify_mtp_attention"):
+                    suite.load_models(path)
+
+    def test_chat_presence_penalty_only_changes_requested_field(self):
+        with patch.object(suite, "http_json", return_value=self.response()) as http:
+            suite.chat("base", "chat", "hi", model_sampling=True)
+            baseline = http.call_args.args[2]
+            self.assertNotIn("presence_penalty", baseline)
+            suite.chat("base", "chat", "hi", model_sampling=True, presence_penalty=1.5)
+            self.assertEqual(http.call_args.args[2], dict(baseline, presence_penalty=1.5))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "models.json"
+            for val in (None, "1.5", True, -2.1, 2.01, float("nan")):
+                model = dict(id="probe", path="local", tp=1, model_sampling=True, chat_presence_penalty=val)
+                path.write_text(json.dumps({"schema_version": 1, "models": [model]}))
+                with self.subTest(value=val), self.assertRaisesRegex(suite.SuiteError, "presence_penalty"):
                     suite.load_models(path)
 
     def test_model_sampling_must_be_boolean(self):
@@ -1775,11 +1933,21 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             launch.assert_not_called()
 
     @staticmethod
+    def _launch(record, eager):
+        names = {"eager": "eager-alias", "graph": "graph-alias"}
+        name = names["eager" if eager else "graph"]
+        case = dict(tp=1, verify_graphs=True, eager=eager, rust=record.get("rust_requested"))
+        return dict(id="demo", model_path="/m", graph_services=names, served_model_name=name,
+                    command=suite.server_argv(case, "/m", 8100 if eager else 8101, name))
+
+    @staticmethod
     def _graph_run(record, **overrides):
+        record.update(ModelSuiteTests._launch(record, True))
         start = b"Graph capturing finished in 2 secs\n"
         log = (start + b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n"
                b"| 5 | 8 | 3 | PIECEWISE | 2 |\n| 4 | 4 | 0 | FULL | 2 |\n")
-        return dict(record, gates={**record["gates"], "G5-graph": "PASS"},
+        return dict(record, **ModelSuiteTests._launch(record, False),
+                    gates={**record["gates"], "G5-graph": "PASS"},
                     graphs=suite.graph_evidence(log.decode()),
                     probe_graph_window=suite.probe_graph_window(start, log), **overrides)
 
@@ -2308,6 +2476,47 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                     self.assertEqual(run["graphs"], suite.graph_evidence(after.decode()))
                     self.assertEqual(run["graphs"]["verdict"], "PASS")
 
+    def test_graph_pair_binds_launch_roles_settings_and_service_names(self):
+        ref = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
+               "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
+               "responses": {k: {"usage": {"prompt_tokens": 7}} for k in suite.GATES[1:]}}
+        graph = self._graph_run(ref)
+        self.assertEqual(suite.compare_graphs(ref, graph)["verdict"], "PASS")
+        cmd = graph["command"]
+        incomplete = {key: value for key, value in ref.items() if key != "graph_services"}
+        for wrong in (incomplete, graph, dict(ref, command=cmd), dict(ref, command=None),
+                      dict(ref, served_model_name=graph["served_model_name"]),
+                      dict(ref, graph_services={"eager": "eager-alias", "graph": "another"}),
+                      dict(ref, model_path="/other"), dict(ref, id="other")):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(suite.compare_graphs(wrong, graph)["gates"]["G5-graph"], "FAIL")
+        for extra in (["--attention-backend", "TRITON_ATTN"], ["--kv-cache-dtype", "fp8_e5m2"],
+                      ["--max-model-len", "1024"], ["--kv-cache-memory-bytes", "4096"],
+                      ["--port", "8101"], ["--enforce-eager"], ["--cudagraph-metrics"],
+                      ["--worker-extension-cls", "other"], ["--compilation-config", "{}"]):
+            with self.subTest(extra=extra):
+                other = dict(graph, command=cmd + extra)
+                self.assertEqual(suite.compare_graphs(ref, other)["verdict"], "FAIL")
+
+    def test_graph_launch_equivalence_keeps_only_intentional_differences(self):
+        for rust in (False, True):
+            for compiler in (None, {"backend": "eager"}, suite.SILU_CONFIG,
+                             {suite.PREFILL_SIZES: [1, 2, 4, 8]},
+                             {**suite.SILU_ROPE_CONFIG, suite.PREFILL_SIZES: [1, 2, 4, 8]}):
+                with self.subTest(rust=rust, compiler=compiler):
+                    runs = []
+                    for eager in (True, False):
+                        case = dict(tp=2, rust=rust, eager=eager, verify_graphs=True,
+                                    attention_backend="FLASH_ATTN", compilation_config=compiler)
+                        arm = dict(self._launch({"rust_requested": rust}, eager), rust_requested=rust)
+                        arm["command"] = suite.server_argv(case, "/m", 8100, arm["served_model_name"])
+                        runs.append(arm)
+                    self.assertTrue(suite._same_graph_pair(*runs))
+                    self.assertFalse(suite._same_graph_pair(*reversed(runs)))
+                    cmd = runs[1]["command"]
+                    cmd[cmd.index("FLASH_ATTN")] = "TRITON_ATTN"
+                    self.assertFalse(suite._same_graph_pair(*runs))
+
     def test_graph_pair_rejects_changed_inputs_outputs_and_missing_evidence(self):
         r = {"verdict": "PASS", "model_config_sha256": "a", "graph_probes": [" 3", " 9"],
              "gates": dict.fromkeys(suite.GATES, "PASS"), "rust_requested": False,
@@ -2315,6 +2524,17 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                            for k in suite.GATES[1:]}}
         default = self._graph_run(r)
         self.assertEqual(suite.compare_graphs(r, default)["verdict"], "PASS")
+        mixed = dict(default, chat_options={"presence_penalty": 1.5})
+        self.assertEqual(suite.compare_graphs(r, mixed)["gates"]["G1-launch"], "FAIL")
+        for key in ("FA_BATCH_INVARIANCE_ENABLE", "VLLM_BATCH_INVARIANT"):
+            diag = {"batch_invariance_env": {key: "1"}}
+            with self.subTest(setting=key):
+                for arm in (r, dict(r, batch_invariance_env={}), dict(r, batch_invariance_env={key: "0"})):
+                    report = suite.compare_graphs(arm, dict(default, **diag))
+                    self.assertEqual(report["verdict"], "FAIL")
+                    self.assertEqual(report["gates"]["G5-graph"], "FAIL")
+                paired = suite.compare_graphs(dict(r, **diag), dict(default, **diag))
+                self.assertEqual(paired["verdict"], "PASS")
         python = dict(r, runtime={"frontend": "python"})
         self.assertEqual(suite.compare_graphs(python, self._graph_run(python))["verdict"], "PASS")
         no_window = dict(default)
@@ -2333,6 +2553,15 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
         for changed in (r, dict(default, model_config_sha256="b"), dict(default, responses={}),
                         dict(default, graph_probes=[" 4", " 9"]), dict(default, verdict="FAIL")):
             self.assertEqual(suite.compare_graphs(r, changed)["verdict"], "FAIL")
+
+    def test_batch_invariance_records_only_the_two_known_flags(self):
+        with patch.dict(os.environ, {"UNRELATED": "unused"}, clear=True):
+            self.assertEqual(suite.batch_invariance_env(), {})
+            os.environ["FA_BATCH_INVARIANCE_ENABLE"] = "1"
+            self.assertEqual(suite.batch_invariance_env(), {"FA_BATCH_INVARIANCE_ENABLE": "1"})
+            os.environ["VLLM_BATCH_INVARIANT"] = "invalid"
+            with self.assertRaises(ValueError):
+                suite.batch_invariance_env()
 
     def test_graph_probe_diagnostics_preserve_exact_parity(self):
         eager = {"verdict": "PASS", "model_config_sha256": "a",
@@ -2460,7 +2689,9 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                       "responses": {k: {"usage": {"prompt_tokens": 5}} for k in suite.GATES[1:]},
                       "rust_requested": False, "graph_probes": original,
                       "probe_logprobs": replay, "probe_receipts": receipts}
-            return self._graph_run(record) if model == "graph-alias" else record
+            if model == "graph-alias":
+                return self._graph_run(record)
+            return dict(record, **self._launch(record, True))
 
         eager = arm("eager-alias", [" 3"])
         graph = json.loads(json.dumps(arm("graph-alias", [" 3"])))
@@ -2636,7 +2867,7 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
     def test_real_http_process_four_gates_and_failure_artifacts(self):
         fake = Path(__file__).parent / "cases/ci_vllm_http_server.py"
         for mode, expected in (("good", "PASS"), ("thinking", "PASS"), ("short-context", "FAIL"),
-                               ("truncated", "FAIL"), ("foreign", "FAIL")):
+                               ("truncated", "FAIL"), ("warmup-limit", "FAIL"), ("foreign", "FAIL")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 (root/"weights").mkdir()
@@ -2657,6 +2888,13 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
                 self.assertEqual(saved, result)
                 if mode == "truncated":
                     self.assertIn("finish_reason=length", saved["error"])
+                    self.assertEqual(set(saved["errors"]), {"warmup", *suite.GATES[1:]})
+                if mode == "warmup-limit":
+                    self.assertEqual(saved["gates"]["warmup"], "FAIL")
+                    self.assertEqual(set(saved["responses"]), set(suite.GATES[1:]))
+                    self.assertIn("finish_reason=length", saved["errors"]["warmup"])
+                    self.assertTrue(all(saved["gates"][key] == "PASS" for key in suite.GATES))
+                    self.assertEqual(suite._paired_gates(saved, saved)["warmup"], "FAIL")
                 if mode == "thinking":
                     self.assertEqual(saved["chat_options"], {"thinking": True, "max_tokens": 2048})
                     self.assertNotIn("private scratch", json.dumps(saved))

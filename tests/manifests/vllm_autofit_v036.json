@@ -2,6 +2,8 @@
   "schema_version": 1,
   "models": [
     {"id": "q3-8b-auto", "path": "Qwen3-8B", "tp": 1, "expected_dtype": "bfloat16", "max_model_len": -1, "kv_cache_memory_bytes": 2147483648},
-    {"id": "q3-8b-auto-extensible", "path": "Qwen3-8B", "tp": 1, "expected_dtype": "bfloat16", "max_model_len": -1, "extensible_kv": true, "gpu_memory_utilization": 0.55, "verify_sampling": true}
+    {"id": "q3-8b-auto-extensible", "path": "Qwen3-8B", "tp": 1, "expected_dtype": "bfloat16", "max_model_len": -1, "extensible_kv": true, "gpu_memory_utilization": 0.55, "verify_sampling": true},
+    {"id": "q3-8b-vmm-auto", "path": "Qwen3-8B", "tp": 2, "expected_dtype": "bfloat16", "max_model_len": -1, "max_num_seqs": 64, "expected_kv_allocation": "extended", "explicit_only": true},
+    {"id": "q3-8b-vmm-fallback", "path": "Qwen3-8B", "tp": 2, "expected_dtype": "bfloat16", "max_model_len": -1, "max_num_seqs": 64, "expected_kv_allocation": "address_fallback", "explicit_only": true}
   ]
 }
