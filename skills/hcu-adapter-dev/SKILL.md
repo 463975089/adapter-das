@@ -198,6 +198,9 @@ D 端按 DP + EP + DeepEP LL 启动，分别保留带图指标的单次启动日
 每个 EP rank 的初始化。启动检查只覆盖配置。再走代理与直连对照，核验跨机 KV 字节、
 接收端外部 token、RDMA 端口增量和失败计数。不要把单节点精度、D 端预热、分端启动或
 仅有网卡流量当作双机通过。保留 DSpark 分层连接器自己的验收路径。
+做长输入对照时，给 `tools.vllm_mooncake_probe` 同时传 `--receipt-repeats` 和
+`--min-external-tokens`。按实际分词长度留出生成空间，核对单次代理请求与活跃 D 引擎
+的外部 KV 增量。直连对照和工具验证放在 HumanEval 计分窗口外。
 
 验证 layerwise MTP 的打包稀疏 MLA 时，P 和 D 都使用 `FLASHMLA_SPARSE` 与
 `fp8_ds_mla`。分端 `tools.vllm_parallel_profile` 和联合 `tools.vllm_evalscope`

@@ -708,6 +708,12 @@ python -m tools.vllm_evalscope "$RUN" --model "$MODEL" --require-thinking
 MiniMax M2 等始终开启思考的模型可在探针命令中追加 `--max-tokens 512`，两端共用这一正整数上限。
 两端均须以 `stop` 结束，且 `message.content` 的正文或其中的 `text` 段拼接后须精确匹配回执号，只有思考内容时检查失败。
 
+长输入对照可在同一探针命令追加 `--receipt-repeats 4096 --min-external-tokens 16384`。
+第一项控制两次请求中填充句子的重复次数，实际输入长度由分词器决定。给思考和最终答案留出生成预算。
+第二项要求代理请求期间 P 和 D 各完成一次请求，D 的生成量与响应 usage 一致，
+外部 KV 只由本次完成请求的 D 引擎消费，且数量在指定下限与实际输入长度之间。
+直连请求使用独立的缓存盐，在传输快照之后执行。长短探针均应放在正式评测窗口外。
+
 对于独占且每题一次生产端传输的 Mooncake P/D 评测，先完成直接与代理工具对照，再对
 两端的 /metrics 各取一次快照。32 题结束后立即再次采集。检查命令追加
 `--mooncake-metrics P.before P.after D.before D.after --draft-width 3`。参数顺序为

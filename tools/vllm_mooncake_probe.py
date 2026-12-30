@@ -568,11 +568,34 @@ def rdma_bytes(device, side, port):
     return read_rdma_bytes(path)
 
 
-def receipt_prompt(expected):
+def receipt_prompt(expected, repeats=150):
     """Keep the random key in the first line and require an exact plain-text reply."""
-    return (f"The receipt number is {expected}.\n" + "This line contains no numbers. " * 150
+    return (f"The receipt number is {expected}.\n" + "This line contains no numbers. " * repeats
             + "\nCopy the receipt number from the first line. Reply with exactly five ASCII digits. "
             "No Markdown, bold, punctuation, spaces or explanation.")
+
+
+def _receipt_window(before, after, usage, minimum):
+    """Only count transferred tokens on the D engine that served the proxy request."""
+    for name in ("prompt_tokens", "completion_tokens"):
+        value = usage.get(name) if isinstance(usage, dict) else None
+        if type(value) is not int or value < 1:
+            raise ValueError(f"missing or invalid proxy usage.{name}")
+    request_window(before["prefill"], after["prefill"], side="prefill", requests=1)
+    start, end = before["decode"], after["decode"]
+    window = request_window(start, end, side="decode", requests=1,
+                            output_lengths=[usage["completion_tokens"]])
+    active = next(rank for rank, count in window["requests_per_engine"].items() if count)
+    external = 0
+    changes = _engine_deltas(start, end, (EXTERNAL,), "decode")
+    for (_, rank), delta in zip(start.engines, changes, strict=True):
+        if rank == active:
+            external = delta[EXTERNAL]
+        elif delta[EXTERNAL]:
+            raise ValueError("external KV consumed on a different decode engine")
+    if int(external) != external or not minimum <= external <= usage["prompt_tokens"]:
+        raise ValueError(f"expected {minimum}..{usage['prompt_tokens']} external tokens, got {external}")
+    return dict(decode_engine=active, prompt_tokens=usage["prompt_tokens"], external_tokens=int(external))
 
 
 def main():
@@ -587,6 +610,10 @@ def main():
                         help="JSON object accepted by the checkpoint chat template")
     parser.add_argument("--max-tokens", type=int, default=32,
                         help="generation limit for both reference and proxy (default: 32)")
+    parser.add_argument("--receipt-repeats", type=int, default=150,
+                        help="copies of the filler sentence in both prompts (default: 150)")
+    parser.add_argument("--min-external-tokens", type=int,
+                        help="require a single proxy request and at least this many external KV tokens on its D rank")
     parser.add_argument("--draft-width", type=int, help="require this many proposed tokens per draft")
     parser.add_argument("--expected-decode-engines", type=int,
                         help="require exactly this many managed D engines in both snapshots")
@@ -600,6 +627,10 @@ def main():
     args = parser.parse_args()
     if args.max_tokens < 1:
         parser.error("--max-tokens must be a positive integer")
+    if args.receipt_repeats < 1:
+        parser.error("--receipt-repeats must be a positive integer")
+    if args.min_external_tokens is not None and args.min_external_tokens < 1:
+        parser.error("--min-external-tokens must be a positive integer")
     if args.expected_decode_engines is not None and args.expected_decode_engines < 1:
         parser.error("--expected-decode-engines must be a positive integer")
     if not isinstance(args.chat_template_kwargs, dict):
@@ -609,10 +640,11 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     expected = str(10000 + secrets.randbelow(90000))
-    prompt = receipt_prompt(expected)
+    prompt = receipt_prompt(expected, args.receipt_repeats)
 
     def snapshot():
-        return {side: metrics(request(urls[side] + "/metrics"))
+        return {side: metrics(request(urls[side] + "/metrics"),
+                              request_window=args.min_external_tokens is not None)
                 for side in ("prefill", "decode")}
 
     def chat(side):
@@ -636,18 +668,18 @@ def main():
         if not isinstance(content, str) or not content.strip():
             raise ValueError(f"{side} returned no final text in message.content "
                              f"(--max-tokens={args.max_tokens})")
-        return content.strip()
+        return content.strip(), result.get("usage")
 
     # A direct request also increments the consumer's draft counters.
     # Take both transfer snapshots first in this mode.
-    reference = expected if args.direct_decode_reference else chat("reference")
+    reference = expected if args.direct_decode_reference else chat("reference")[0]
     before = snapshot()
     for side, values in before.items():
         check_engines(values, values, side=side, require_idle=True, expected_model=args.model,
                       expected_engines=args.expected_decode_engines if side == "decode" else None)
     if args.rdma_device:
         start = rdma_bytes(args.rdma_device, args.rdma_side, args.rdma_port)
-    answer = chat("proxy")
+    answer, usage = chat("proxy")
     # Worker statistics can lag the HTTP response by a logging interval.
     for attempt in range(31):
         try:
@@ -655,6 +687,8 @@ def main():
             deltas = validate(before, after, reference, answer, expected,
                               require_idle=True, expected_model=args.model,
                               expected_decode_engines=args.expected_decode_engines)
+            if args.min_external_tokens is not None:
+                deltas["receipt"] = _receipt_window(before, after, usage, args.min_external_tokens)
             if args.draft_width is not None:
                 deltas["speculative"] = speculative_deltas(
                     before["decode"], after["decode"], args.draft_width)
@@ -669,7 +703,7 @@ def main():
             time.sleep(1)
         else:
             if args.direct_decode_reference:
-                reference = chat("reference")
+                reference, _ = chat("reference")
                 if reference != answer:
                     raise ValueError(f"direct decode answer differs: {reference!r} vs {answer!r}")
             print(json.dumps(dict(model=args.model, reference=reference, answer=answer,

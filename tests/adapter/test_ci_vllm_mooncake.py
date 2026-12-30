@@ -391,7 +391,62 @@ def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options,
     assert calls == [(f"http://127.0.0.1:{port}/v1/chat/completions", limit) for port in ports]
 
 
-@pytest.mark.parametrize("option", ["--max-tokens", "--expected-decode-engines"])
+@pytest.mark.parametrize("fault", [None, "short", "other_rank", "other_request",
+                                   "bad_prompt", "too_many", "wrong_output", "fractional"])
+def test_receipt_external_tokens_belong_to_one_request(monkeypatch, capsys, counters, fault):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--direct-decode-reference", "--receipt-repeats", "4096",
+                                             "--min-external-tokens", "128"])
+    monkeypatch.setattr(probe.secrets, "randbelow", lambda _: 0)
+    snapshots = []
+    for i, sample in enumerate(counters):
+        count = i * (2 if fault == "other_request" else 1)
+        snapshots.append(_scrape(dict(sample["prefill"], request_generation_tokens_count=count,
+                                      request_generation_tokens_sum=count)))
+        rows = []
+        for rank in (0, 1):
+            values = dict(sample["decode"], request_generation_tokens_count=i * (rank == 1),
+                          request_generation_tokens_sum=i * (rank == 1) * 4)
+            if rank != (0 if fault == "other_rank" else 1):
+                values[probe.EXTERNAL] = 0
+            elif fault == "short":
+                values[probe.EXTERNAL] = 127 * i
+            elif fault == "fractional":
+                values[probe.EXTERNAL] = 128.5 * i
+            rows.append(_scrape(values, rank))
+        snapshots.append("".join(rows))
+    posts = []
+
+    def request(url, data=None):
+        if data is None:
+            return snapshots.pop(0)
+        posts.append(data)
+        usage = dict(prompt_tokens=129, completion_tokens=4)
+        if fault == "bad_prompt":
+            usage["prompt_tokens"] = True
+        if fault == "too_many":
+            usage["prompt_tokens"] = 127
+        if fault == "wrong_output":
+            usage["completion_tokens"] = 5
+        return json.dumps({"usage": usage, "choices": [
+            {"finish_reason": "stop", "message": {"content": "10000"}}]})
+
+    monkeypatch.setattr(probe, "request", request)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    if fault:
+        with pytest.raises(ValueError, match="external|prompt_tokens|request count|output tokens"):
+            probe.main()
+        assert len(posts) == 1
+    else:
+        probe.main()
+        assert len(posts) == 2 and posts[0]["messages"] == posts[1]["messages"]
+        assert posts[0]["messages"][0]["content"].count("This line contains no numbers.") == 4096
+        assert "cache_salt" not in posts[0] and posts[1]["cache_salt"]
+        evidence = json.loads(capsys.readouterr().out)["deltas"]["receipt"]
+        assert evidence == {"decode_engine": "1", "prompt_tokens": 129, "external_tokens": 128}
+
+
+@pytest.mark.parametrize("option", ["--max-tokens", "--expected-decode-engines",
+                                     "--receipt-repeats", "--min-external-tokens"])
 @pytest.mark.parametrize("limit", ["0", "-1", "1.5"])
 def test_probe_invalid_limit(monkeypatch, capsys, option, limit):
     monkeypatch.setattr(sys, "argv", PROBE + ["--reference", "8003", option, limit])
