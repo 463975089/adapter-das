@@ -3,6 +3,8 @@
 
 """Fixed real-checkpoint cases and BF16 probability comparison policy."""
 
+import math
+
 POLICY = {
     "max_logprob_error": .15,
     "max_greedy_regret": .15,
@@ -16,6 +18,13 @@ POLICY_NAME = "bf16-cpu-fp32-top20-v1"
 # its probabilities are re-summed in float64. The top20/tail vectors below
 # are normalized before JSD and mass comparisons; reject only larger drift.
 REFERENCE_MASS_TOLERANCE = 1e-3
+TOP20_MASS_TOLERANCE = 1e-5
+
+
+def check_top20_mass(scores):
+    """The omitted tail can have positive mass, but never negative mass."""
+    if math.fsum(math.exp(lp) for lp, _ in scores) > 1 + TOP20_MASS_TOLERANCE:
+        raise ValueError("top20 probability mass exceeds one")
 
 
 def cases(tokenizer):
@@ -81,7 +90,7 @@ def compare_top20(reference, observed, *, include_tv=False):
         raise ValueError("invalid top20 token identities or logprobs")
     selected = reference.double().gather(1, ids)
     head, ref_head = scores.exp(), selected.exp()
-    if (head.sum(-1) > 1 + 1e-5).any():
+    if (head.sum(-1) > 1 + TOP20_MASS_TOLERANCE).any():
         raise ValueError("top20 probability mass exceeds one")
     p = torch.cat((head, (1 - head.sum(-1, keepdim=True)).clamp_min(0)), -1)
     q = torch.cat((ref_head, (1 - ref_head.sum(-1, keepdim=True)).clamp_min(0)), -1)

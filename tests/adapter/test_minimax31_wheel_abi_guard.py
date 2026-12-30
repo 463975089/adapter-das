@@ -8,6 +8,7 @@ from hcu_adapter.bridges import vllm_minimax_abi as bridge
 from pathlib import Path
 
 SOURCE = Path(__file__).parent / 'fixtures' / 'minimax31_known_26_wrapper.py'
+OLD_SOURCE = SOURCE.with_name('minimax31_known_25_wrapper.py')
 def load_source(path):
     spec=importlib.util.spec_from_file_location('fixture_'+path.stem,str(path))
     mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
@@ -27,7 +28,7 @@ def test_known_26_new_native_passes_untouched(monkeypatch):
     assert bridge.install() is False and ops.fused_minimax_m3_qknorm_rope_kv_insert is fn
 
 def test_25_wrapper_rejected_for_new_native(monkeypatch):
-    fn=importlib.import_module('vllm._custom_ops').fused_minimax_m3_qknorm_rope_kv_insert
+    fn=load_source(OLD_SOURCE)
     setup(monkeypatch,fn,bridge._NEW_SCHEMA)
     with pytest.raises(RuntimeError,match='wrapper drift'):bridge.install()
 
@@ -44,9 +45,18 @@ def test_marker_rejected(monkeypatch):
     with pytest.raises(RuntimeError,match='wrapper drift'):bridge.install()
 
 def test_release_25_old_native_passes(monkeypatch):
-    fn=importlib.import_module('vllm._custom_ops').fused_minimax_m3_qknorm_rope_kv_insert
+    fn=load_source(OLD_SOURCE)
     ops=setup(monkeypatch,fn,bridge._OLD_SCHEMA)
     assert bridge.install() is False and ops.fused_minimax_m3_qknorm_rope_kv_insert is fn
+
+
+def test_installed_core_wrapper_matches_its_native_schema(monkeypatch):
+    import torch
+    fn = importlib.import_module('vllm._custom_ops').fused_minimax_m3_qknorm_rope_kv_insert
+    schema = str(torch.ops._C.fused_minimax_m3_qknorm_rope_kv_insert.default._schema)
+    ops = setup(monkeypatch, fn, schema)
+    assert bridge.install() is False
+    assert ops.fused_minimax_m3_qknorm_rope_kv_insert is fn
 
 def test_unknown_schema_rejected(monkeypatch):
     fn=load_source(SOURCE);setup(monkeypatch,fn,'unrecognized')

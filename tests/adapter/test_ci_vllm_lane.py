@@ -37,6 +37,9 @@ def test_device_inventory():
     doc = cpu_contracts.load()
     files = vllm_lane.device_files(doc)
     assert "tests/kernels/test_vllm_boltops_gemm.py" in files
+    assert "tests/kernels/test_vllm_deepgemm_mqa.py" in files
+    assert "tests/kernels/test_vllm_deepgemm_paged_mqa.py" in files
+    assert "tests/adapter/test_paged_deepgemm_cpu.py" in doc["cpu"]
     assert "tests/kernels/test_vllm_paged_mqa_mask.py" in files
     assert "tests/kernels/test_vllm_prefill_mqa_lightop.py" in files
     assert not set(files).intersection(doc["cpu"])
@@ -45,6 +48,65 @@ def test_device_inventory():
         "tests/kernels/test_other.py": "shared GPU",
         "tests/adapter/test_vllm_example.py": "host",
     }}) == ["tests/kernels/test_vllm_new.py"]
+
+
+def test_all_exclusions_have_exactly_one_vllm_owner():
+    root = Path(__file__).resolve().parents[2]
+    inventory = vllm_lane.host_inventory(root, vllm_lane.device_files(cpu_contracts.load()))
+    paths = [path for path, _ in inventory]
+    assert len(paths) == len(set(paths))
+    for line in (root / vllm_lane.TRANSFERS).read_text().splitlines():
+        entry = line.partition("#")[0].strip()
+        if entry:
+            target = entry.split()[1]
+            assert sum(item in {target, target.partition("::")[0]} for item in paths) == 1
+    assert ("tests/adapter/test_vllm_preload.py", "host") in inventory
+    assert ("tests/adapter/test_sparse_flashmla_abi.py", "contract") in inventory
+    assert ("tests/adapter/test_hy4_prefill_windows.py::test_complete_native_prefill_body_uses_owned_windows",
+            "contract") in inventory
+    assert ("tests/kernels/test_tra114_regressions.py::test_f002_worker_reload_and_finish_weight_update_refresh",
+            "contract") in inventory
+
+
+@pytest.mark.parametrize("arch", ["gfx938", "gfx936", "gfx928"])
+def test_sglang_transfers_keep_one_applicable_core_owner(arch, monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(vllm_lane, "_hcu_arch", lambda: arch)
+    _, native = vllm_lane.native_files("0.36.0")
+    inventory = list(vllm_lane.installed_inventory(root, [], arch, native))
+    targets = [target for target, kind in inventory if kind == "contract"]
+    assert len(targets) == len(set(targets))
+    native_owners = {n.partition("[")[0] for n in vllm_lane.native_nodes(vllm_lane.MLA, "gfx938")}
+    assert native_owners.isdisjoint(targets)
+    assert "tests/adapter/test_dsa_indexer_consumer.py" in targets
+    assert "tests/adapter/test_hy4_sparse_indexer.py" in targets
+    assert ("tests/kernels/test_mla_inverse_rope_tiles.py" in targets) == (arch == "gfx938")
+    assert vllm_lane.MLA + "::test_inplace_selector_updates_within_one_forward" in targets
+    assert vllm_lane.MLA + "::test_native_decode_graph_fresh_plans" not in targets
+    assert ((vllm_lane.MLA, "native") in inventory) == (arch in ("gfx936", "gfx938"))
+    assert not any("test_all_uniform_block_counts_and_mixed_rows" in t for t in targets)
+    assert "tests/kernels/test_shared_act_quant_precision.py::test_clamp_special_values_and_bf16_boundaries" in targets
+    assert not any("test_lightop_rejects_unaligned_width" in t for t in targets)
+
+
+@pytest.mark.parametrize("entry", [
+    "unknown tests/adapter/test_x.py",
+    "ignore tests/adapter/test_x.py::test_foo",
+    "deselect tests/adapter/test_x.py",
+    "ignore tests/adapter/test_missing.py",
+    "ignore tests/adapter/test_x.py\ndeselect tests/adapter/test_x.py::test_foo",
+    "deselect tests/adapter/test_x.py::test_foo\nignore tests/adapter/test_x.py",
+])
+def test_transfer_manifest_rejects_missing_or_ambiguous_targets(tmp_path, entry):
+    manifest = tmp_path / vllm_lane.TRANSFERS
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(entry)
+    adapter = tmp_path / "tests/adapter"
+    adapter.mkdir()
+    (adapter / "test_vllm_a.py").touch()
+    (adapter / "test_x.py").touch()
+    with pytest.raises(ValueError):
+        vllm_lane.host_inventory(tmp_path, [])
 
 
 def test_installed_036_native_inventory(tmp_path, monkeypatch, capsys):
@@ -66,7 +128,8 @@ def test_installed_036_native_inventory(tmp_path, monkeypatch, capsys):
             assert f"{mla} EMPTY -- native_provider not applicable to {arch}" in capsys.readouterr().err
     assert glm in cpu_contracts.load()["cpu"] and mla in cpu_contracts.load()["gpu"]
     glm_cases = vllm_lane.native_nodes(glm)
-    assert len(set(glm_cases)) == 4
+    assert len(set(glm_cases)) == 5
+    assert "tests/adapter/test_v32_flashmla_cpu.py::test_target_core_constructor_and_query_contract" in glm_cases
     assert {node.rsplit("[", 1)[-1] for node in glm_cases if "[" in node} == {"False]", "True]"}
     common = set(vllm_lane.native_nodes(mla, "gfx936"))
     extended = set(vllm_lane.native_nodes(mla, "gfx938"))
@@ -122,7 +185,14 @@ def test_host_lane_shards(tmp_path):
 case "$2" in
     tools.vllm_lane)
         if [[ "$3" == --installed ]]; then
-            echo tests/kernels/test_vllm_d.py
+            echo tests/adapter/test_vllm_a.py host
+            echo tests/adapter/test_vllm_b.py host
+            echo tests/adapter/cases/vllm_c.py host
+            echo tests/adapter/test_model_mutation.py host
+            echo tests/kernels/test_vllm_d.py device
+            if [[ "${FAKE_TRANSFER:-}" == 1 ]]; then
+                echo tests/adapter/test_y.py::test_one contract
+            fi
             if [[ "${FAKE_NATIVE:-}" == 1 ]]; then
                 echo gfx938 architecture
                 echo tests/adapter/test_glm_flashmla_cpu.py native
@@ -138,6 +208,12 @@ case "$2" in
             exit 1
         fi ;;
     pytest)
+        if [[ "$5" == tests/adapter/test_y.py::test_one ]]; then
+            [[ "$HCU_ADAPTER_HOST" == none && "$VLLM_PLUGINS" == none ]] || exit 1
+            [[ -z "$_HCU_ADAPTER_ACTIVE_HOST" && -z "$PYTEST_ADDOPTS" ]] || exit 1
+            echo "VLLM-RESULT passed=${TRANSFER_PASSED:-10} incomplete=${TRANSFER_INCOMPLETE:-0}"
+            exit "${TRANSFER_RC:-0}"
+        fi
         [[ "$HCU_ADAPTER_HOST" == vllm ]] || exit 1
         missing=0
         if [[ "$5" == tests/adapter/test_vllm_a.py ]]; then missing=1; fi
@@ -161,6 +237,14 @@ esac
     native = run(FAKE_NATIVE="1", VLLM_PLUGINS="hcu_adapter",
                  _HCU_ADAPTER_ACTIVE_HOST="vllm", PYTEST_ADDOPTS="-k hidden")
     assert native.returncode == 0 and "GREEN (7 files)" in native.stdout, native
+    extra = dict(FAKE_TRANSFER="1", VLLM_LANE_MODE="observe",
+                 VLLM_PLUGINS="hcu_adapter", _HCU_ADAPTER_ACTIVE_HOST="vllm", PYTEST_ADDOPTS="-k hidden")
+    transferred = run(**extra)
+    assert transferred.returncode == 0 and "test_y.py::test_one PASS" in transferred.stdout, transferred
+    assert (tmp_path / "l1_vllm_test_y.py__test_one.log").is_file()
+    assert run(**extra, TRANSFER_PASSED="0").returncode != 0
+    assert run(**extra, TRANSFER_INCOMPLETE="1").returncode != 0
+    assert run(**extra, TRANSFER_RC="5").returncode != 0
     assert run(FAKE_NATIVE="1", NATIVE_INCOMPLETE="1").returncode != 0
     assert run(FAKE_NATIVE="1", NATIVE_RC="1", VLLM_LANE_MODE="observe").returncode != 0
     env.update(HCU_L1_SHARD_COUNT="2", HCU_L1_SHARD_DIR="run")

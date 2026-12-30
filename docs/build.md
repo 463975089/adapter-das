@@ -125,7 +125,9 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
   （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
   （tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
-  （torchvision/torchaudio）。
+  （torchvision、torchaudio、torchcodec）。使用对应 DTK 归档安装整个子组，
+  让 pip 按 Adapter 的 Torch 版本约束选择匹配的多媒体包。只安装基础包
+  `hcu-adapter` 时不会引入这三个包。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是
@@ -194,3 +196,27 @@ workflow 副本；Dockerfile 从 `packaging/hcu-adapter/VERSION` 读取本线路
 标识并等于 sglang 版本；main 的镜像 tag/插件版本由 `ci/line_version` 标识
 （`1.0.1.dev0`），sglang 依赖安装公网最新版本。
 手动触发 wheel 构建只保留 artifact，不做上传后版本改写。
+
+## vLLM 运行时隔离验证
+
+正常安装沿用上面的配套 wheel，保留 SGLang 和原生扩展所需的版本约束。
+vLLM 从 `hcu-adapter` 自身读取插件版本，无需导入 `sgl_kernel` 或读取其发行包元数据。
+该规则与 GPU 型号无关。下面的用例将 Adapter wheel 解压到独立目录，
+通过 Python 隔离模式排除源码和系统包，验证内核模块及其元数据均不可见。
+
+```bash
+python3 -m pytest -q tests/adapter/test_packaging.py -k vllm_bridge
+python3 -m pytest -q tests/adapter/test_vllm_bridge.py
+```
+
+在已装好配套 wheel 的镜像内，从仓库外验证服务。依次启动，先停止前一个进程。
+无需卸载现有软件。专用算子是否可用，仍取决于本地扩展及对应卡型的能力。
+
+```bash
+cd /tmp
+vllm serve /models/Qwen3-8B -tp 2 --max-model-len 16384 --max-num-seqs 64
+```
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 vllm serve /models/Qwen3-8B -tp 2 --max-model-len 16384 --max-num-seqs 64
+```

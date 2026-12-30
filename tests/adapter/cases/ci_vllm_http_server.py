@@ -29,8 +29,9 @@ def main():
                 if data["max_tokens"] != 2048 or data["chat_template_kwargs"]["enable_thinking"] is not True:
                     return self.send({"error": "wrong reasoning request"})
                 msg["reasoning"] = "private scratch"
+            truncated = mode == "truncated" or (mode == "warmup-limit" and prompt.startswith("Say hello"))
             self.send({"choices": [{"message": msg,
-                                     "finish_reason": "length" if mode == "truncated" else "stop"}],
+                                     "finish_reason": "length" if truncated else "stop"}],
                        "usage": {"prompt_tokens": 12 if mode == "short-context" else 3000}})
 
     HTTPServer(("127.0.0.1", port), Handler).serve_forever()

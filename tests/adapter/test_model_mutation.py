@@ -18,7 +18,7 @@ from hcu_adapter.bridges import vllm_model_load as host
 pytest.importorskip("vllm")
 from vllm import envs
 from vllm.config import get_current_vllm_config
-from vllm.v1.worker import gpu_worker
+from vllm.v1.worker import extensible_kv_cache as kv, gpu_worker
 from vllm.v1.worker.gpu import model_runner as v2
 from hcu_adapter.bridges.vllm_worker import Worker
 from test_vllm_post_model_load import config
@@ -159,6 +159,30 @@ def test_worker_weight_session(monkeypatch, draft, failure):
     value.get_draft_model = lambda: speculative
     value._set_draft_weight_update_target = lambda: setattr(engine, "model", speculative)
 
+    # Exercise Core's actual KV loan context. Force a shortfall without a device.
+    loan = []
+    cache = NS(buffer=NS(physical_bytes=4096), torch_memory_limit=1024,
+               release_physical=lambda: loan.append("release"),
+               recommit=lambda: loan.append("recommit"))
+
+    def set_limit(limit):
+        loan.append(limit)
+        cache.torch_memory_limit = limit
+
+    cache.set_torch_memory_limit = set_limit
+    value.model_runner.extensible_kv_cache = cache
+    value._kv_cache_reclaimable = True
+    monkeypatch.setattr(kv, "current_platform", NS(free_device_memory=lambda: 0))
+    monkeypatch.setattr(kv, "torch", NS(accelerator=NS(
+        memory_reserved=lambda: 0, memory_allocated=lambda: 0, empty_cache=lambda: None)))
+    monkeypatch.setattr(kv, "max_layer_reload_bytes", lambda model: 1024)
+    monkeypatch.setattr(kv, "has_kv_transfer_group", lambda: False)
+
+    def check_returned():
+        assert loan == ["release", None, "recommit", 1024]
+        assert cache.torch_memory_limit == 1024
+        loan.clear()
+
     def event(name):
         events.append(name)
         if name == failure:
@@ -167,6 +191,7 @@ def test_worker_weight_session(monkeypatch, draft, failure):
     def hook(action):
         if action == "start":
             assert engine.model is selected
+            assert cache.torch_memory_limit is None
         event(action)
 
     def reset():
@@ -190,12 +215,16 @@ def test_worker_weight_session(monkeypatch, draft, failure):
     if failure:
         with pytest.raises(RuntimeError, match=f"failed {failure}"):
             transfer()
+        check_returned()
+        assert value._incomplete_weight_updates == {draft}
         assert events.count("abort") == events.count("reset") == 1
         assert "end" not in events and not value._weight_update_active
         assert engine.model is target
         failure = None
         events.clear()
     transfer()
+    check_returned()
+    assert not value._incomplete_weight_updates
     assert events == [
         "engine-start", "start", "receive", "receive", "drain", "validate",
         "finish", "reset", "end",

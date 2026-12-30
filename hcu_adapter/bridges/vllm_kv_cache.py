@@ -47,6 +47,59 @@ def localize_kv_cache_config(config, cache_config):
     return result
 
 
+def _probe_kv_address_space(worker):
+    """Check an upper bound before profiling, without mapping physical pages."""
+    from vllm.utils.vmm_driver import get_vmm_driver
+
+    # Core has accounted for external weights in requested_memory. Local
+    # weights are loaded but graph/activation peaks have not yet been profiled.
+    remaining = worker.requested_memory - int(worker.model_runner.model_memory_usage)
+    if remaining <= 0:
+        return None
+    driver = get_vmm_driver()
+    granule = driver.granularity(worker.device.index)
+    size = ((remaining + granule - 1) // granule) * granule
+    try:
+        ptr = driver.reserve(size)
+    except RuntimeError as exc:
+        # Only a capacity failure from address reservation is recoverable.
+        # Use Core's driver so HIP's last error is cleared before continuing.
+        if not str(exc).startswith("GPU driver error 2:"):
+            raise
+        return f"HCU could not reserve {size} virtual bytes for the KV budget ({exc})"
+    driver.free_reserved(ptr, size)
+    return None
+
+
+def vmm_reservation_reason(worker):
+    """Core probes one granule. Some HCU runtimes limit larger VA ranges."""
+    from torch.distributed import ReduceOp
+    from vllm.distributed import get_world_group
+    from vllm.distributed.utils import all_reduce_int
+
+    # External DP engines can agree on enabling VMM but differ in whether
+    # they requested it explicitly. All must vote. Explicit intent keeps
+    # Core in control on every rank, unless an unexpected driver error wins.
+    available, insufficient, explicit, fatal = range(4)
+    failure = reason = None
+    status = explicit
+    if getattr(worker.vllm_config, "_hcu_auto_extensible_kv", False):
+        try:
+            reason = _probe_kv_address_space(worker)
+            status = insufficient if reason else available
+        except Exception as exc:
+            failure = exc
+            status = fatal
+    status = all_reduce_int(get_world_group().cpu_group, status, ReduceOp.MAX)
+    if status == fatal:
+        if failure is not None:
+            raise failure
+        raise RuntimeError("HCU KV address probe failed on another rank")
+    if status == insufficient:
+        return reason or "another rank cannot reserve its HCU KV address range"
+    return None
+
+
 def configure_extensible_allocator(worker):
     """Keep the native allocator for VMM KV when it is already active.
 
@@ -104,6 +157,7 @@ def configure_vmm_budget(worker):
     if worker.requested_memory <= fraction * total - external:
         return
     cache.gpu_memory_utilization = fraction
+    worker._hcu_vmm_utilization = fraction
     worker.requested_memory = worker._resolve_requested_memory()
     LOG.info("Reserved VMM headroom on gfx938 (free %d, total %d, utilization %.4f)",
              free, total, fraction)

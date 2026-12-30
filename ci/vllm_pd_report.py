@@ -18,7 +18,7 @@ import re
 import shlex
 
 from tools import vllm_mooncake_probe as probe
-from tools.vllm_evalscope import TASKS
+from tools.vllm_evalscope import DEFAULT_TASK_COUNT, TASK_COUNTS, task_ids
 from tools.vllm_pd_checkpoint import compare
 
 
@@ -231,6 +231,8 @@ def _receipts(receipt, requests):
     _require(receipt["verdict"] == "PASS" and _integer(receipt["requests"]) == requests
              and _integer(receipt["unique_transfers"]) == requests
              and _integer(receipt["decode_engines"]) == len(RANKS), "wrong DSpark receipt count")
+    if "paired_transfers" in receipt:
+        _require(_integer(receipt["paired_transfers"]) == requests, "wrong DSpark paired transfer count")
     for label, expected in (("requests_per_engine", requests),
                             ("draft_bytes_per_engine", _integer(receipt["draft_bytes"], 1))):
         values = receipt[label]
@@ -289,11 +291,11 @@ def _transfers(window, model, requests, *, historical=False):
                      f"decode aggregate mismatch: {name}")
 
 
-def _evaluation(ev):
-    n = len(TASKS)
+def _evaluation(ev, n):
+    tasks = task_ids(n)
     _require(_integer(ev["passed"]) == _integer(ev["total"]) == n and all(
         ev[key] == [] for key in ("truncated", "empty_answers", "repeated_tail")), "HumanEval gate failed")
-    _require(len(ev["results"]) == n and {r["task_id"] for r in ev["results"]} == set(TASKS),
+    _require(len(ev["results"]) == n and {r["task_id"] for r in ev["results"]} == set(tasks),
              "missing or duplicate tasks")
     for row in ev["results"]:
         _require(row["passed"] is True and row["stop"] == "stop"
@@ -338,10 +340,10 @@ def validate(args):
     _require(rx["device"] == pd["topology"]["hca"][1] and _integer(rx["port"], 1),
              "probe RDMA endpoint mismatch")
     _transfers(direct["deltas"], model, 1)
-    _evaluation(ev)
+    _evaluation(ev, args.task_count)
     _require(ev["mooncake"] == pd["mooncake"] and ev["graphs"] == pd["graphs"]["isolated_humaneval"],
              "PD and EvalScope windows differ")
-    _transfers(ev["mooncake"], model, len(TASKS), historical=args.historical)
+    _transfers(ev["mooncake"], model, args.task_count, historical=args.historical)
     counts = _graphs(ev["graphs"], args.expected_graph_mode, args.capture_tokens)
     return dict(verdict="HISTORICAL" if args.historical else "PASS",
                 arm="default" if args.capture_tokens is None else "controlled",
@@ -363,6 +365,7 @@ def main(argv=None):
     parser.add_argument("--expected-graph-mode", choices=("FULL_AND_PIECEWISE", "PIECEWISE"),
                         default="FULL_AND_PIECEWISE")
     parser.add_argument("--capture-tokens", type=int)
+    parser.add_argument("--task-count", type=int, choices=TASK_COUNTS, default=DEFAULT_TASK_COUNT)
     parser.add_argument("--historical", action="store_true", help="audit older evidence only (exit 2)")
     args = parser.parse_args(argv)
     try:

@@ -6,7 +6,13 @@
 import argparse
 import re
 import subprocess
+import sys
 import time
+
+
+# The scheduler may hand off a reservation before the previous process's
+# device memory is reclaimed. Keep the same grace period at each CI boundary.
+RELEASE_RECHECKS = 15
 
 
 def _ids(requested):
@@ -61,22 +67,28 @@ def check_devices(table, requested):
     for device in ids:
         if device not in rows:
             raise ValueError(f"device {device} absent from HCU SMI")
+    for device in ids:
         memory, utilization = rows[device]
         if memory >= 5 or utilization != 0:
-            raise DeviceBusy(f"reserved device {device} is busy; defer this job")
+            raise DeviceBusy(f"reserved device {device} is busy (VRAM {memory:g}%, HCU {utilization:g}%)")
     return ids
 
 
 def require_idle(requested, *, retries=0):
     """Recheck only busy devices after teardown. Invalid SMI data fails immediately."""
+    if type(retries) is not int or retries < 0:
+        raise ValueError("expected a nonnegative retry count")
+    initial = retries
     while True:
         result = subprocess.run(["rocm-smi"], capture_output=True, text=True,
                                 check=True, timeout=30)
         try:
             return check_devices(result.stdout, requested)
-        except DeviceBusy:
+        except DeviceBusy as exc:
             if retries <= 0:
                 raise
+            if retries == initial:
+                print(f"{exc}. Rechecking the same reservation up to {retries} times.", file=sys.stderr, flush=True)
             retries -= 1
             time.sleep(1)
 
@@ -84,13 +96,15 @@ def require_idle(requested, *, retries=0):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devices", required=True)
+    parser.add_argument("--wait-for-release", action="store_const", const=RELEASE_RECHECKS, default=0,
+                        help="Briefly recheck the same busy reservation at one-second intervals")
     parser.add_argument("--group", action="append", metavar="JOB=IDS",
                         help="repeat for all concurrent jobs to check exact reservation coverage")
     args = parser.parse_args()
     try:
         if args.group:
             check_groups(_ids(args.devices), args.group)
-        ids = require_idle(args.devices)
+        ids = require_idle(args.devices, retries=args.wait_for_release)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(2, f"HCU resource preflight failed: {exc}\n")
     print("HCU reserved-device preflight: PASS (" + ",".join(ids) + ")")

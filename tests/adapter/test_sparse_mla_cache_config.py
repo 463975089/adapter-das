@@ -9,6 +9,36 @@ import pytest
 from hcu_adapter.bridges import vllm_sparse_flashmla as bridge
 
 
+@pytest.mark.parametrize("dtype", ["auto", "bfloat16", "fp8_ds_mla"])
+def test_sparse_default_uses_published_core_capabilities(monkeypatch, dtype):
+    from unittest.mock import Mock
+
+    fields = dict(kv_cache_dtype=dtype, use_dcp=False, head_size=576, block_size=64)
+    selector = NS(**fields, _asdict=lambda: fields)
+    platform = NS(get_device_capability=lambda: "device")
+    check = Mock(return_value=[])
+    published = NS(backend=NS(validate_configuration=check), enum=object())
+    monkeypatch.setattr(bridge, "_publication", published)
+    monkeypatch.setattr(bridge, "require_healthy", lambda: None)
+    monkeypatch.setattr(bridge, "op_disabled", lambda _: False)
+    monkeypatch.setattr(bridge.hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    assert bridge.sparse_default(selector, platform) is published.enum
+    check.assert_called_once_with(device_capability="device", **fields)
+    check.return_value = ["unsupported combination"]
+    assert bridge.sparse_default(selector, platform) is None
+    check.reset_mock()
+    assert bridge.sparse_default(NS(use_dcp=True), platform) is None
+    assert bridge.sparse_default(NS(kv_cache_dtype="fp8_e5m2"), platform) is None
+    monkeypatch.setattr(bridge, "op_disabled", lambda _: True)
+    assert bridge.sparse_default(selector, platform) is None
+    monkeypatch.setattr(bridge, "op_disabled", lambda _: False)
+    monkeypatch.setattr(bridge.hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert bridge.sparse_default(selector, platform) is None
+    monkeypatch.setattr(bridge, "_publication", None)
+    assert bridge.sparse_default(selector, platform) is None
+    check.assert_not_called()
+
+
 def config(backend='FLASHMLA_SPARSE', dtype='fp8_e4m3'):
     return NS(attention_config=NS(backend=NS(name=backend)),
               cache_config=NS(cache_dtype=dtype))

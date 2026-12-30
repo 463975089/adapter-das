@@ -197,8 +197,22 @@ def _topk_bias_384_k6_64x6_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_PADDING: tl.constexpr,
     HAS_VL: tl.constexpr,
+    CHECK_NATIVE: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if CHECK_NATIVE:
+        # Core clears winners to a finite sentinel. Extreme correction bias
+        # can therefore select the same expert twice. Keep ordinary native
+        # rows untouched, including the exact FP32 cutoff and normalization.
+        slots = tl.arange(0, 8)
+        offset = row.to(tl.int64) * 6
+        ids = tl.load(topk_ids_ptr + offset + slots, mask=slots < 6, other=-1)
+        weights = tl.load(topk_weights_ptr + offset + slots, mask=slots < 6, other=0.0)
+        invalid = (ids < 0) | (ids >= 384) | (weights != weights) | (tl.abs(weights) == float("inf"))
+        for i in tl.static_range(5):
+            invalid = invalid | ((slots > i) & (ids == tl.load(topk_ids_ptr + offset + i)))
+        if tl.sum(((slots < 6) & invalid).to(tl.int32), axis=0) == 0:
+            return
     l = tl.arange(0, 64)
     base = gating_output_ptr + row.to(tl.int64) * 384
 
@@ -401,6 +415,19 @@ def fused_topk_bias_384_k6(
         return topk_weights, topk_ids
 
     has_vl = bias_vl is not None and image_sentinel_lo > 0
+    # The Core HIP kernel and Triton can round exp/log differently even with
+    # sqrt_rn. A single ULP changes an expert ID at a tie. Use the registered
+    # operator for its ordinary FP32 ABI without importing vLLM into other hosts.
+    native = getattr(torch.ops._moe_C, "topk_softplus_sqrt", None)
+    use_native = (
+        native is not None and not has_vl and is_padding is None
+        and (e_score_correction_bias is None or e_score_correction_bias.dtype == torch.float32)
+        and len(native.default._schema.arguments) == 12
+    )
+    if use_native:
+        sources = torch.empty_like(topk_ids, dtype=torch.int32)
+        native(topk_weights, topk_ids, sources, gating_output, renormalize,
+               float(routed_scaling_factor), e_score_correction_bias, None, None, None, None, 0)
     _topk_bias_384_k6_64x6_kernel[(num_tokens,)](
         gating_output,
         e_score_correction_bias,
@@ -416,6 +443,7 @@ def fused_topk_bias_384_k6(
         HAS_BIAS=e_score_correction_bias is not None,
         HAS_PADDING=is_padding is not None,
         HAS_VL=has_vl,
+        CHECK_NATIVE=use_native,
         num_warps=1,
         enable_fp_fusion=False,
     )

@@ -1,8 +1,28 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-25）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-30）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
+
+## humming_megamoe
+
+MiniMax M3.1 Flash EP8 native Humming W4A8
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| humming | candidate Explicit plugin selection at load ti |
+
+路由变量：（auto）
+
+## humming_gemm
+
+Humming N32 GEMM on HCU
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| humming | candidate Explicit plugin selection at load ti |
+
+路由变量：（auto）
 
 ## sglang_qwen3_parsers
 
@@ -255,15 +275,27 @@ Explicit Core033 target-only HiSparse native HIP cache ops
 
 路由变量：（auto）
 
+## vllm_prefill_mqa_logits
+
+Non-paged FP8 MQA scores with absolute key positions
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| core | production Keep the caller's Core scorer and ch |
+| deepgemm | candidate gfx938 DTK E4M3FN prefill scores. Ot |
+
+路由变量：（auto）
+
 ## vllm_paged_mqa_logits
 
-vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales
+vLLM/plugin non-MX row-major page64 FP8 MQA with FP32 page-tail scales
 
 | 档位 | 状态 / 备注 |
 |---|---|
 | triton | candidate Opt-in existing official vLLM Triton |
 | emu | candidate Explicit HCU page64/D128 next_n=1 pr |
 | aiter | candidate Default HCU AITER Opus page64 provid |
+| deepgemm | candidate gfx936/gfx938. Fallback uses Triton. |
 
 路由变量：（auto）
 
@@ -2292,7 +2324,7 @@ platform.bf16_tflops_limit
 
 | 档位 | 状态 / 备注 |
 |---|---|
-| guard | candidate MFU denominator only; BW1101 peak no |
+| guard | candidate MFU denominator only; the tuning dev |
 
 路由变量：（auto）
 

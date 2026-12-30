@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 
-from tools.hcu_ci_preflight import check_devices, check_groups
+from tools.hcu_ci_preflight import DeviceBusy, check_devices, check_groups, main, require_idle
 
 
 TABLE = """HCU Temp AvgPwr Perf PwrCap VRAM% HCU% Dec% Enc% Mode
@@ -15,6 +18,42 @@ TABLE = """HCU Temp AvgPwr Perf PwrCap VRAM% HCU% Dec% Enc% Mode
 
 def test_only_explicit_reserved_devices_are_checked():
     assert check_devices(TABLE, "4,5") == ["4", "5"]
+
+
+def test_busy_preflight_waits_for_the_original_reservation(capsys):
+    busy = SimpleNamespace(stdout=TABLE)
+    idle = SimpleNamespace(stdout=TABLE.replace("89%", "0%"))
+    with patch("sys.argv", ["preflight", "--devices", "0,4", "--wait-for-release"]), \
+            patch("subprocess.run", side_effect=[busy, busy, idle]) as smi, patch("time.sleep") as sleep:
+        main()
+        assert smi.call_count == 3 and sleep.call_count == 2
+        output = capsys.readouterr()
+        assert "VRAM 89%" in output.err and "PASS (0,4)" in output.out
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_busy_preflight_never_switches_to_other_idle_devices(retries):
+    with patch("subprocess.run", return_value=SimpleNamespace(stdout=TABLE)) as smi, patch("time.sleep") as sleep:
+        with pytest.raises(DeviceBusy):
+            require_idle("0", retries=retries)
+        assert smi.call_count == retries + 1 and sleep.call_count == retries
+
+
+@pytest.mark.parametrize("table", ["", TABLE.replace("89%", "nan%")])
+def test_preflight_does_not_retry_missing_or_invalid_rows(table):
+    with patch("subprocess.run", return_value=SimpleNamespace(stdout=table)) as smi, patch("time.sleep") as sleep:
+        with pytest.raises(ValueError):
+            require_idle("0", retries=2)
+        smi.assert_called_once()
+        sleep.assert_not_called()
+
+
+def test_busy_first_device_cannot_hide_a_missing_second_device():
+    with patch("subprocess.run", return_value=SimpleNamespace(stdout=TABLE)) as smi, patch("time.sleep") as sleep:
+        with pytest.raises(ValueError, match="device 8 absent"):
+            require_idle("0,8", retries=2)
+        smi.assert_called_once()
+        sleep.assert_not_called()
 
 
 def test_parallel_groups_allow_noncontiguous_lease():

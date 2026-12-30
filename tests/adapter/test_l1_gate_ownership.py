@@ -44,7 +44,28 @@ def test_gate_transfers_selected_family_cases(mode, tree, families, transferred)
                 if case["kind"] == "adapter-pytest"]
     # The vLLM-host exclusions are appended after the family transfer: they are
     # not family representatives, but they must still reach pytest.
-    assert actual == expected + _vllm_host_deselects()
+    assert actual == expected + _vllm_host_entries("deselect")
+
+
+def test_core_imports_are_ignored_before_both_sglang_collections(monkeypatch):
+    import runpy
+
+    result = _run_block("off", "", "dense")
+    assert result.returncode == 0, result.stderr
+    kernels = result.stdout.splitlines()
+    fresh = []
+    monkeypatch.setattr(subprocess, "call", lambda args, **kw: fresh.extend(args) or 0)
+    with pytest.raises(SystemExit) as status:
+        runpy.run_path(str(ROOT / "tests/tools/_test_fresh_process_class.py"))
+    assert status.value.code == 0
+    for args in (kernels, fresh):
+        for module in ("dsa_indexer_consumer", "hy4_sparse_indexer", "vllm_allreduce",
+                       "vllm_allreduce_invariants", "vllm_allreduce_provider_inputs", "vllm_moe_aiter"):
+            assert f"--ignore=tests/adapter/test_{module}.py" in args
+        mixed = "tests/kernels/test_mla_native_plan_dynamic.py"
+        assert f"--ignore={mixed}" not in args
+        assert mixed + "::test_dynamic_plan_matches_native" in args
+        assert mixed + "::test_all_uniform_block_counts_and_mixed_rows" not in args
 
 
 def test_invalid_family_stops_before_broad_test_execution():
@@ -76,14 +97,40 @@ def test_empty_affected_list_stops_before_broad_test_execution(tmp_path):
     assert "CAPTURE" not in result.stdout
 
 
-def _vllm_host_deselects():
+def test_affected_list_filters_whole_vllm_files_but_keeps_mixed_modules(tmp_path):
+    ignored = _vllm_host_entries("ignore")
+    nodes = _vllm_host_entries("deselect")
+    assert ignored and nodes
+    mixed = nodes[0].split("::", 1)[0]
+    kept = ["tests/kernels/test_a.py", mixed]
+    listing = tmp_path / "l1_affected.txt"
+    listing.write_text("\n".join([kept[0], *ignored, mixed]), encoding="utf-8")
+    result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.split("CAPTURE\n", 1)[1].splitlines()
+    assert args[5:args.index("-vv")] == kept
+    assert all(f"--ignore={path}" in args for path in ignored)
+    assert nodes[0] in args
+
+
+def test_only_vllm_files_stop_before_broad_test_execution(tmp_path):
+    ignored = _vllm_host_entries("ignore")
+    assert ignored
+    listing = tmp_path / "l1_affected.txt"
+    listing.write_text("\n".join(ignored) + "  \n", encoding="utf-8")
+    result = _run_block("off", "", "dense", extra_env={"L1_AFFECTED_FILE": str(listing)})
+    assert result.returncode == 2
+    assert "CAPTURE" not in result.stdout
+
+
+def _vllm_host_entries(kind):
     manifest = ROOT / "tests/manifests/sglang_lane_vllm_host_exclusions.txt"
     if not manifest.is_file():
         return []
     nodes = []
     for line in manifest.read_text(encoding="utf-8").splitlines():
         entry = line.split("#", 1)[0].strip()
-        if entry.startswith("deselect "):
+        if entry.startswith(kind + " "):
             nodes.append(entry.split(" ", 1)[1].strip())
     return nodes
 

@@ -120,7 +120,13 @@ Llama model types or replace the global `hf` provider to solve a mirror alias.
 
 The bridge is limited to supported Transformers `>=5.16.1,<5.21.0`, requires the
 audited upstream list contract, and rejects list drift before publication.
-It does not enable later dependency versions. A fresh-process
+Transformers 5.27.1 in the vLLM 0.36 image handles Llama ByteLevel assets
+itself. Leave that route intact. On image updates, check both the existing
+bridge tests with 5.20.2 and the native routing cases with the image version.
+L1 must resolve the offline Hub snapshot and exercise Core's cached Hub and
+local tokenizers. Check IDs and decoded text against TokenizersBackend in all
+cases. The install return value alone cannot establish tokenizer correctness.
+A fresh-process
 `HCU_DISABLE_OPS=vllm_tokenizer_aliases` restores unadapted upstream routing;
 this is a diagnostic rollback, not a passing model configuration. Other models
 or a same-named checkpoint with different tokenizer assets need a new audit.

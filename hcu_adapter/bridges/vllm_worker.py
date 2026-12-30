@@ -48,6 +48,18 @@ class Worker(OfficialWorker):
         configure_extensible_allocator(self)
         return result
 
+    def extensible_kv_cache_unsupported_reason(self) -> str | None:
+        from hcu_adapter.bridges.vllm_kv_cache import vmm_reservation_reason
+
+        return super().extensible_kv_cache_unsupported_reason() or vmm_reservation_reason(self)
+
+    def disable_extensible_kv_cache(self) -> None:
+        # The static allocator has its own Core default. Preserve explicit caps.
+        implicit = getattr(self, "_hcu_vmm_utilization", None)
+        if implicit is not None and self.cache_config.gpu_memory_utilization == implicit:
+            self.cache_config.gpu_memory_utilization = None
+        super().disable_extensible_kv_cache()
+
     def _make_model_runner(self):
         from hcu_adapter.bridges.vllm_model_runner import create_model_runner
         from hcu_adapter.features.hy4 import pcp_profile
@@ -62,9 +74,11 @@ class Worker(OfficialWorker):
     def initialize_from_config(self, kv_cache_config) -> None:
         from hcu_adapter.bridges.vllm import require_runtime_healthy
         from hcu_adapter.bridges.vllm_kv_cache import localize_kv_cache_config
+        from hcu_adapter.bridges.vllm_sampling import reserve_sampling_workspace
 
         require_runtime_healthy()
         local_config = localize_kv_cache_config(self.vllm_config, kv_cache_config)
+        reserve_sampling_workspace(self)
         return super().initialize_from_config(local_config)
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
@@ -139,17 +153,10 @@ class Worker(OfficialWorker):
         try:
             hook("abort")
         finally:
-            # Core already resets the target on receive errors, but not on
-            # errors before finish or while finalizing layerwise reload.
+            # Core ends failed receives/finishes itself. For earlier hook
+            # errors, return its KV loan and restore the target and draft head.
             if self._weight_update_active:
-                self._weight_update_active = False
-                self.weight_transfer_engine.reset_weight_update_target()
-                if self._weight_update_is_draft:
-                    from vllm.model_executor.layers.quantization.online.lm_head import (
-                        restore_quantized_lm_heads,
-                    )
-                    if (draft := self.get_draft_model()) is not None:
-                        restore_quantized_lm_heads(draft, refresh=False)
+                self._end_weight_update(refresh=False)
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
         try:

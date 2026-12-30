@@ -184,6 +184,60 @@ def _pin_lib():
     return module
 
 
+def test_media_packages_follow_the_shared_aux_extra(adapter_wheel):
+    """Check media requirements and their shared Torch constraint in the wheel."""
+    requirements = [
+        Requirement(row) for row in _metadata(adapter_wheel).get_all("Requires-Dist")
+    ]
+    assert any(req.name == "torch" and not req.marker and req.specifier
+               for req in requirements)
+    for package in ("torchvision", "torchaudio", "torchcodec"):
+        media, = (req for req in requirements if req.name == package)
+        assert media.marker is not None
+        assert media.marker.evaluate({"extra": "hcu-runtime-aux"})
+        assert not media.marker.evaluate({"extra": ""})
+        assert not media.url and not media.specifier
+    assert any(req.name == "hcu-adapter" and "hcu-runtime-aux" in req.extras
+               and req.marker and req.marker.evaluate({"extra": "hcu-runtime"})
+               for req in requirements)
+
+
+def test_vllm_runtime_supplies_meteorjson_without_sglang(adapter_wheel):
+    """The vLLM image installs Core with --no-deps and only its own host extra."""
+    meta = _metadata(adapter_wheel)
+    assert "vllm-runtime" in meta.get_all("Provides-Extra", [])
+    requirements = [Requirement(row) for row in meta.get_all("Requires-Dist", [])]
+    json_deps = [r for r in requirements if r.name.lower() == "meteorjson"]
+    assert all(r.marker and not r.marker.evaluate({"extra": ""}) for r in json_deps)
+    active, = (r for r in json_deps if r.marker.evaluate({"extra": "vllm-runtime"}))
+    assert active.specifier == Requirement("meteorjson>=3.13.0,<4").specifier
+
+
+def test_vllm_bridge_reads_adapter_wheel_without_kernel(adapter_wheel, tmp_path):
+    """Exclude the checkout and any kernel installed in the runner image."""
+    import packaging
+
+    root = tmp_path / "isolated"
+    with zipfile.ZipFile(adapter_wheel) as archive:
+        archive.extractall(root)
+    shutil.copytree(Path(packaging.__file__).parent, root / "packaging")
+    expected = _metadata(adapter_wheel)["Version"]
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", """
+import importlib.metadata as metadata
+import importlib.util
+import sys
+sys.path.insert(0, sys.argv[1])
+assert importlib.util.find_spec("sgl_kernel") is None
+assert not list(metadata.distributions(name="sgl-kernel"))
+from hcu_adapter.bridges.vllm import _installed_adapter_version
+assert _installed_adapter_version() == sys.argv[2]
+assert "sgl_kernel" not in sys.modules
+""", str(root), expected],
+        cwd=tmp_path, check=True,
+    )
+
+
 def test_kernel_wheel_is_pure_shadow_kernel(kernel_wheel):
     members, archive = _members(kernel_wheel)
     version = _kernel_version()

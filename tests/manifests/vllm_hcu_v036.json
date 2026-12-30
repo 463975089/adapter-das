@@ -10,7 +10,10 @@
     {"id":"pcp2-ep-mtp3-flashmla", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "expected_dtype":"bfloat16", "pcp":2, "enable_expert_parallel":true, "mtp":3, "attention_backend":"FLASHMLA"},
     {"id":"dcp2-ep-mtp3-flashmla", "path":"ZhipuAI/GLM-4.7-Flash", "tp":2, "expected_dtype":"bfloat16", "dcp":2, "enable_expert_parallel":true, "mtp":3, "attention_backend":"FLASHMLA"},
     {"id":"pp2-mtp3", "path":"ZhipuAI/GLM-4.7-Flash", "tp":1, "expected_dtype":"bfloat16", "pp":2, "mtp":3, "attention_backend":"TRITON_MLA", "kv_cache_dtype":"fp8", "kv_cache_memory_bytes":4294967296, "max_model_len":4096},
-    {"id":"rust-triton", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "rust":true, "attention_backend":"TRITON_ATTN", "eager":true, "reasoning_parser":"qwen3", "chat_max_tokens":2048},
+    {"id":"rust-triton", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "rust":true, "attention_backend":"TRITON_ATTN", "verify_dense_attention":true, "eager":true, "reasoning_parser":"qwen3", "chat_max_tokens":2048},
+    {"id":"rust-flash", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "rust":true, "attention_backend":"FLASH_ATTN", "verify_dense_attention":true, "eager":true, "reasoning_parser":"qwen3", "chat_max_tokens":2048, "explicit_only":true},
+    {"id":"rust-triton-graph", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "rust":true, "attention_backend":"TRITON_ATTN", "verify_dense_attention":true, "reasoning_parser":"qwen3", "chat_max_tokens":2048, "explicit_only":true},
+    {"id":"rust-flash-graph", "path":"qwen3/Qwen3-0.6B", "tp":1, "expected_dtype":"bfloat16", "rust":true, "attention_backend":"FLASH_ATTN", "verify_dense_attention":true, "reasoning_parser":"qwen3", "chat_max_tokens":2048, "explicit_only":true},
     {"id":"q3-w8a8-kv8", "path":"Qwen3-8B-Channel-INT8-w8a8", "tp":1, "expected_dtype":"bfloat16", "expected_weight_format":"w8a8", "attention_backend":"FLASH_ATTN", "kv_cache_dtype":"fp8", "kv_cache_memory_bytes":4294967296, "reasoning_parser":"qwen3", "chat_max_tokens":8192, "max_model_len":16384, "model_sampling":true}
   ]
 }

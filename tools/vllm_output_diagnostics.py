@@ -3,11 +3,13 @@
 
 
 def repeated_tail(value):
-    """Detect an exact period of 1–32 characters in the last 2048 characters."""
+    """Require at least four complete cycles in the last 2048 characters."""
     if not isinstance(value, str) or len(value) < 2048:
         return False
     tail = value[-2048:]
-    return any(tail[period:] == tail[:-period] for period in range(1, 33))
+    # A loop may be a whole paragraph. Allow a partial cycle at the cutoff,
+    # but compare the entire suffix, not just two matching fragments.
+    return any(tail.startswith(tail[:-p], p) for p in range(1, len(tail) // 4 + 1))
 
 
 def _field_status(value):

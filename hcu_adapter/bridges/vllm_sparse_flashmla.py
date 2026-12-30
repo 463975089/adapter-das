@@ -131,6 +131,25 @@ def require_available():
                            'DTK flash-mla provider and enable ' + OP)
 
 
+def sparse_default(selector, platform):
+    """Prefer the registered provider only for compatible sparse MLA layers."""
+    if (_publication is None or not hcu_env.vllm_custom_ops_allowed() or op_disabled(OP)
+            or getattr(selector, 'use_dcp', False)
+            or getattr(selector, 'kv_cache_dtype', None) == 'fp8_e5m2'):
+        return None
+    require_healthy()
+    # Ask Core about the actual head size, block layout, sinks and cache type.
+    # Leave selection to the platform for unsupported layers and old selectors.
+    if not hasattr(selector, '_asdict'):
+        return None
+    capability = platform.get_device_capability()
+    if capability is None:
+        return None
+    reasons = _publication.backend.validate_configuration(
+        device_capability=capability, **selector._asdict())
+    return None if reasons else _publication.enum
+
+
 def configure_cache_dtype(vllm_config):
     """Resolve public E4M3 aliases before Core's early sparse-backend probe.
 
@@ -203,6 +222,13 @@ def install():
         owner.register_backend(enum, BACKEND)
         _publication = _Publication(os.getpid(), owner, enum,
                                    owner.register_backend, backend, vendor, functions)
+        if version.release[:2] == (0, 36):
+            from hcu_adapter.features.dsa import v32_flashmla
+            from hcu_adapter.infra import post_import
+
+            post_import.on_module_loaded(
+                "vllm.models.deepseek_v32.amd.rocm", v32_flashmla.install
+            )
     _lifecycle.run_once(OP, publish)
     require_healthy()
     return True

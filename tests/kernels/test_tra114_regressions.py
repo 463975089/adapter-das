@@ -214,11 +214,19 @@ def test_f002_worker_reload_and_finish_weight_update_refresh(monkeypatch):
 
     inst = object.__new__(vllm_worker.Worker)
     inst.vllm_config = SimpleNamespace()
+    model = torch.nn.Module()
+    model.quant_method = SimpleNamespace(
+        validate_weight_update=lambda layer, *, operation: events.append(
+            ("validate", layer, operation)
+        )
+    )
+    inst.model_runner = SimpleNamespace(get_model=lambda: model)
     inst.reload_weights(iter(()))
     inst.finish_weight_update()
     assert events == [
         "owners",
         ("dispatch", "reload_weights"),
+        ("validate", model, "checkpoint_reload"),
         "prepare",
         "super_reload",
         "finish",

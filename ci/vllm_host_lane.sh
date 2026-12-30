@@ -101,14 +101,8 @@ then
     exit 1
 fi
 
-# Mirror of tests/adapter/conftest.py _is_vllm_host_file. conftest remains
-# the source of truth for the host-domain scoping; the per-file counts below
-# make any drift between the two lists visible in every run.
+# Build one ordered inventory for both workers and the shard collector.
 FILES=()
-for f in tests/adapter/test_vllm_*.py; do [ -f "$f" ] && FILES+=("$f"); done
-for f in tests/adapter/cases/vllm_*.py;  do [ -f "$f" ] && FILES+=("$f"); done
-[ -f tests/adapter/test_model_mutation.py ] && FILES+=("tests/adapter/test_model_mutation.py")
-[ ${#FILES[@]} -gt 0 ] || { echo "VLLM-LANE: no vllm-host files found"; exit 1; }
 
 # L0 already enforces exhaustive CPU/GPU classification. Reuse the GPU
 # inventory so newly classified vLLM kernels cannot miss this host lane.
@@ -116,15 +110,20 @@ inventory=(--installed)
 if [[ "${1:-}" == --summary ]]; then inventory+=(--summary); fi
 kernels="$(HCU_ADAPTER_HOST=none VLLM_PLUGINS=none python3 -m tools.vllm_lane "${inventory[@]}")" || exit 1
 [ -n "$kernels" ] || { echo "VLLM-LANE: missing kernel inventory"; exit 1; }
-declare -A native=()
+declare -A native=() contract=()
 arch=""
 while read -r f kind; do
     if [[ "$kind" == architecture ]]; then arch="$f"; continue; fi
+    case "$kind" in
+        host|device|native) ;;
+        contract) contract["$f"]=1 ;;
+        *) echo "VLLM-LANE: invalid assignment for $f"; exit 1 ;;
+    esac
     FILES+=("$f")
     if [[ "$kind" == native ]]; then native["$f"]=1; fi
 done <<< "$kernels"
 
-strict_file() { [[ "$1" == tests/kernels/* || -n "${native[$1]:-}" ]]; }
+strict_file() { [[ "$1" == tests/kernels/* || -n "${native[$1]:-}" || -n "${contract[$1]:-}" ]]; }
 
 die() { echo "VLLM-LANE: $*" >&2; exit 1; }
 log_dir=/tmp
@@ -183,11 +182,19 @@ fi
 
 FAILS=()
 for f in "${FILES[@]}"; do
-    log="$log_dir/l1_vllm_$(basename "$f" .py).log"
+    # Keep selectors distinct without ':' (rejected by upload-artifact).
+    log_name="$(basename "$f" .py)"
+    log="$log_dir/l1_vllm_${log_name//::/__}.log"
     if [[ -n "${native[$f]:-}" ]]; then
         cmd=(env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none
              PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS=
              python3 -m tools.vllm_lane --native "$f")
+    elif [[ -n "${contract[$f]:-}" ]]; then
+        # Real Core imports, isolated from runtime activation. A node selector
+        # collects every parameter combination without running its siblings.
+        cmd=(env -u _HCU_ADAPTER_ACTIVE_HOST HCU_ADAPTER_HOST=none VLLM_PLUGINS=none
+             PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS=
+             python3 -m pytest -p tools.vllm_lane "$f" -q --no-header)
     else
         cmd=(env HCU_ADAPTER_HOST=vllm python3 -m pytest -p tools.vllm_lane "$f" -q --no-header)
     fi
@@ -217,7 +224,7 @@ done
 if [ ${#FAILS[@]} -gt 0 ]; then
     echo "VLLM-LANE: RED (${#FILES[@]} files, ${#FAILS[@]} failed)"
     for f in "${FAILS[@]}"; do
-        if [[ -n "${native[$f]:-}" ]]; then exit 1; fi
+        if [[ -n "${native[$f]:-}" || -n "${contract[$f]:-}" ]]; then exit 1; fi
     done
     [ "${VLLM_LANE_MODE:-blocking}" = observe ] && { echo "VLLM-LANE: observe mode -- reported, not gating"; exit 0; }
     exit 1

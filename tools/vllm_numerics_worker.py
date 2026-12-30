@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from ci.vllm_numerics_report import MODES, STEPS
-from tools.checkpoint_accuracy import validate_cases
+from tools.checkpoint_accuracy import check_top20_mass, validate_cases
 from tools.checkpoint_files import fingerprint
 from tools.vllm_upstream_gate import write_json
 
@@ -87,6 +87,7 @@ def extract(request, case):
         row = sorted(((entry.logprob, idx) for idx, entry in scores.items()), reverse=True)
         if any(not math.isfinite(lp) or lp > 0 for lp, _ in row) or scores[token].logprob != row[0][0]:
             raise ValueError("invalid greedy probability evidence")
+        check_top20_mass(row)
         rows.append(row)
     return {"label": case["label"], "token_ids": ids, "top20": rows}
 

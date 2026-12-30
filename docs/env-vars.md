@@ -368,7 +368,20 @@ adapter 模型默认值可能在 plugin 注册前应用，因此在 DSA 默认�
 无用户值时仍使用已有 HCU 模型默认值。Ninja helper 的启动跳过逻辑
 保持原有独立处理。
 
+### vLLM 0.36 non-paged MQA prefill
+
+In `hcu_adapter.yaml`, `ops.vllm_prefill_mqa_logits` defaults to `core`.
+Set it to `deepgemm` to request DTK non-paged FP8 E4M3FN scoring on gfx938.
+`VLLM_HCU_USE_CUSTOM_OPS=0` or `HCU_DISABLE_OPS=vllm_prefill_mqa_logits`
+keeps the original scorer. The paged setting below is independent.
+See [the public API, routing and checks](frameworks/vllm036-prefill-mqa.md).
+
 ### Explicit vLLM/plugin paged MQA candidate
+
+The default `ops.vllm_paged_mqa_logits` is `aiter`. The optional `deepgemm`
+provider uses DTK's non-MX page64 API on gfx936 and gfx938 for row-major
+E4M3FN keys followed by FP32 page-tail scales. It never consumes SHUFFLE
+pages. See [paged MQA prerequisites](frameworks/vllm036-prefill-mqa.md#page64).
 
 `HCU_DISABLE_OPS=vllm_paged_mqa_logits` refuses the non-MX FP8 page64
 provider at model construction in a fresh process. No CUDA/native fallback

@@ -45,7 +45,7 @@ def test_glm53_channel_int4_routes_to_core_with_hcu_indexer(monkeypatch):
     assert cfg.model_config.hf_text_config is cfg.model_config.hf_config
     assert original.architectures == ["GlmMoeDsaForCausalLM"]
     assert cfg.model_config.quantization == "glm53-channel-int4"
-    assert cfg.load_config.safetensors_load_strategy == "eager"
+    assert cfg.load_config.safetensors_load_strategy is None
 
 
 @pytest.mark.parametrize("case", [
@@ -145,14 +145,30 @@ def test_glm_selects_core_generic_model_with_existing_indexer_owner(monkeypatch)
     }
 
 
-@pytest.mark.parametrize("requested,expected", [(None, "eager"), ("prefetch", "prefetch")])
-def test_default_glm_checkpoint_read_preserves_explicit_strategy(monkeypatch, requested, expected):
-    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: None)
-    cfg = config()
-    cfg.load_config.safetensors_load_strategy = requested
-    glm_flashmla.configure(cfg, "gfx936")
-    assert cfg.load_config.safetensors_load_strategy == expected
+@pytest.mark.parametrize("make_config", [config, _channel_int4_config])
+@pytest.mark.parametrize("strategy,threaded", [
+    (None, False), (None, True), ("lazy", True), ("prefetch", False), ("eager", False),
+])
+def test_attention_selection_preserves_core_loader(monkeypatch, make_config, strategy, threaded):
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
+    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: None)
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+    monkeypatch.delenv("VLLM_DISABLE_COMPILE_CACHE", raising=False)
+    cfg = make_config()
+    extra = {"enable_multithread_load": True, "num_threads": 2} if threaded else {}
+    cfg.load_config = LoadConfig(
+        load_format="auto" if make_config is config else "safetensors",
+        safetensors_load_strategy=strategy,
+        model_loader_extra_config=extra.copy(),
+    )
+    glm_flashmla.configure(cfg, "gfx936")
+    assert cfg.model_config.hf_config.architectures == [glm_flashmla.ARCH]
+    # The official loader rejects threaded loading combined with eager or prefetch.
+    DefaultModelLoader(cfg.load_config)
+    assert cfg.load_config.safetensors_load_strategy == strategy
+    assert cfg.load_config.model_loader_extra_config == extra
 
 
 @pytest.mark.parametrize("kind", ["glm_loop_text", "glm_loop_mtp"])

@@ -61,6 +61,24 @@ with tempfile.TemporaryDirectory(prefix="vllm_ipc_") as root:
                 "cases": [{"id": "norm", "nodeids": ["tests/kernels/test_x.py::test_x[a]"],
                            "timeout": 60, "mode": "observe"}]}
 
+    def test_inventory_checks_installed_plugin_against_selected_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate.subprocess, "run") as run:
+            for core, plugin, expected in (
+                ("0.33.0", "0.33.0", True),
+                ("0.36.0", None, True),
+                ("0.36.0", "0.36.0+dtk2610", True),
+                ("0.36.0", "0.33.0", False),
+                ("0.36.0", "0.36.0+bad+build", False),
+            ):
+                data = {"packages": {"vllm": core, "hcu-vllm-das-plugin": plugin}}
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps(data), "")
+                with self.subTest(core=core, plugin=plugin):
+                    if expected:
+                        self.assertEqual(gate.runtime_inventory(core, {}, Path(tmp)), data)
+                    else:
+                        with self.assertRaisesRegex(gate.GateError, "hcu-vllm-das-plugin"):
+                            gate.runtime_inventory(core, {}, Path(tmp))
+
     def test_missing_upstream_conftest_dependency_fails_before_device_probe(self):
         # A stdlib-only interpreter reproduces a missing tblib on any CI host.
         run = subprocess.run

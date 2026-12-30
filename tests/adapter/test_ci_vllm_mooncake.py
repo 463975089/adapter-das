@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """A successful HTTP request alone cannot qualify Mooncake."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -12,6 +17,42 @@ from tools import vllm_mooncake_store_probe as store
 
 PROBE = ["probe", "--model", "fixture", "--prefill", "8000", "--decode", "8001",
          "--proxy", "8002"]
+
+
+@pytest.mark.parametrize("fault", [None, "legacy", "split", "start", "delta", "end", "missing_inf"])
+def test_request_histogram_is_cumulative_per_engine_and_window(fault):
+    def scrape(after):
+        rows = []
+        for rank in (0, 1):
+            tags = f'model_name="m",engine="{rank}"'
+            prefix = "vllm:request_generation_tokens_"
+            count = 26 if after else 10
+            rows += [f"{prefix}count{{{tags}}} {count}", f"{prefix}sum{{{tags}}} {113 if after else 65}"]
+            if fault == "legacy":
+                continue
+            bins = [1, 20, 25, 26] if after else [1, 4, 9, 10]
+            if fault == "split" and after:
+                # Each engine finished 16 requests, but bucket deltas claim 0 and 32.
+                bins = [1, 4, 9, 10] if rank == 0 else [1, 36, 41, 42]
+            if fault == "start" and rank == 0:
+                bins[0] = 5  # Invalid initial histogram but a valid delta.
+            if fault == "delta" and after:
+                bins[2] += 1 if rank else -1  # Both snapshots and global deltas look valid.
+            if fault == "end" and after:
+                bins[-1] += 1 if rank else -1
+            for bound, value in reversed(list(zip(("2", "5", "10", "+Inf"), bins))):
+                if fault != "missing_inf" or bound != "+Inf":
+                    rows.append(f'{prefix}bucket{{{tags},le="{bound}"}} {value}')
+        return probe.metrics("\n".join(rows), request_window=True)
+
+    before, after = scrape(False), scrape(True)
+    opts = dict(side="decode", requests=32, output_lengths=[3] * 32, require_active=True)
+    if fault in (None, "legacy"):
+        result = probe.request_window(before, after, **opts)
+        assert result["requests_per_engine"] == {"0": 16, "1": 16}
+    else:
+        with pytest.raises(ValueError, match="bucket"):
+            probe.request_window(before, after, **opts)
 
 
 def _worker(dp, line):
@@ -30,6 +71,87 @@ def _receipt(dp, index):
             "draft_pages={5: 5, 7: 5, 9: 5} bytes=280320\n")
 
 
+def _scheduler(dp=None):
+    name = "EngineCore pid=900" if dp is None else f"EngineCore_DP{dp} pid={700 + dp}"
+    return f"({name}) INFO 12-30 02:01:04 "
+
+
+def _windows(index, dp=None):
+    groups, start = ((1,), 0) if dp is None else ((5, 7, 9), 1)
+    return "".join(
+        _scheduler(dp) + f"[mooncake_layer_split.py:1894] DSpark Mooncake window producer={dp is None} "
+        f"transfer=xfer-656bc562-d0f4-4880-995f-{index:012x} group={group} "
+        f"context_tokens=171 logical_pages=[{start},6) block_size=32\n" for group in groups)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "foreign-p", "foreign-d", "wrong-dp", "wrong-pid", "ambiguous", "restarted", "rotated",
+    "reused-p", "reused-d", "partial", "wrong-role", "wrong-context", "wrong-tail", "wrong-end",
+    "missing-group", "duplicate-group", "invalid-layout", "wrong-layout", "missing-owner", "missing-p",
+    "short-p", "wrong-block",
+])
+def test_dspark_matches_both_schedulers_to_each_worker_receipt(fault):
+    ready = "[kv_cache_utils.py:1200] GPU KV cache size: 100 tokens\n"
+    p = (_scheduler() + ready + "(Worker_PCP0_EP0 pid=1010) INFO 12-30 01:41:21 "
+         "[mooncake_layer_split.py:562] DSpark Mooncake groups producer=True rank=0 draft=(1,) main=(0, 2, 3)\n")
+    d = _startup() + "".join(_scheduler(i) + ready for i in range(2))
+    sends = _windows(1) + _windows(0)
+    pulls = _windows(0, 0) + _windows(1, 1)
+    if fault == "foreign-p":
+        sends = _windows(2) + _windows(0)
+    elif fault == "foreign-d":
+        pulls = _windows(2, 0) + _windows(1, 1)
+    elif fault == "wrong-dp":
+        pulls = _windows(1, 0) + _windows(0, 1)
+    elif fault == "wrong-pid":
+        pulls = pulls.replace("pid=700", "pid=701")
+    elif fault == "ambiguous":
+        p += _scheduler().replace("pid=900", "pid=888") + ready
+    elif fault == "restarted":
+        pulls += _scheduler(0) + ready
+    elif fault == "reused-p":
+        p += _windows(1)
+    elif fault == "reused-d":
+        d += _windows(0, 0)
+    elif fault == "partial":
+        sends = sends.rstrip()
+    elif fault == "wrong-role":
+        sends = sends.replace("producer=True", "producer=False")
+    elif fault == "wrong-context":
+        sends = sends.replace("171", "172", 1)
+    elif fault == "wrong-tail":
+        pulls = pulls.replace("[1,6)", "[0,6)", 1)
+    elif fault == "wrong-end":
+        pulls = pulls.replace("[1,6)", "[2,7)", 1)
+    elif fault == "missing-group":
+        pulls = pulls.split("\n", 1)[1]
+    elif fault == "duplicate-group":
+        pulls += _windows(1, 1)
+    elif fault == "invalid-layout":
+        p = p.replace("(1,)", "(1, 1)")
+    elif fault == "wrong-layout":
+        sends = sends.replace("group=1", "group=2")
+    elif fault == "missing-owner":
+        d = d.replace(_scheduler(0) + ready, "")
+    elif fault == "missing-p":
+        sends = ""
+    elif fault == "short-p":
+        sends = sends.replace("[0,6)", "[2,6)", 1)
+    elif fault == "wrong-block":
+        sends = sends.replace("[0,6) block_size=32", "[0,11) block_size=16", 1)
+    p_end = ("" if fault == "rotated" else p) + sends.replace("INFO", "\x1b[32mINFO\x1b[0m")
+    d_end = d + pulls + _receipt(1, 1) + _receipt(0, 0)
+    opts = dict(expected_requests=2, expected_decode_engines=2, prefill_logs=(p, p_end))
+    if fault:
+        with pytest.raises(ValueError) as error:
+            probe.dspark_receipt_window(d, d_end, **opts)
+        assert "656bc562" not in str(error.value)
+    else:
+        result = probe.dspark_receipt_window(d, d_end, **opts)
+        assert result["paired_transfers"] == 2 and result["draft_pages"] == {"5": 10, "7": 10, "9": 10}
+        assert "656bc562" not in json.dumps(result)
+
+
 def test_dspark_receipts_use_only_appended_logs_without_publishing_ids():
     before = _startup(8) + _receipt(0, 99) + "warmup done\n"
     delta = "".join(_receipt(i % 8, i) for i in range(32))
@@ -37,6 +159,7 @@ def test_dspark_receipts_use_only_appended_logs_without_publishing_ids():
     delta = delta.replace("INFO", "\x1b[32mINFO\x1b[0m")
     result = probe.dspark_receipt_window(before, before + delta, expected_requests=32, expected_decode_engines=8)
     assert result["verdict"] == "PASS" and result["requests"] == result["unique_transfers"] == 32
+    assert "paired_transfers" not in result
     assert result["decode_engines"] == 8 and result["draft_groups"] == [5, 7, 9]
     assert result["draft_pages"] == {"5": 159, "7": 159, "9": 159}
     assert result["requests_per_engine"] == {str(i): 4 for i in range(8)}
@@ -268,7 +391,62 @@ def test_probe_generation_limit_on_both_requests(monkeypatch, counters, options,
     assert calls == [(f"http://127.0.0.1:{port}/v1/chat/completions", limit) for port in ports]
 
 
-@pytest.mark.parametrize("option", ["--max-tokens", "--expected-decode-engines"])
+@pytest.mark.parametrize("fault", [None, "short", "other_rank", "other_request",
+                                   "bad_prompt", "too_many", "wrong_output", "fractional"])
+def test_receipt_external_tokens_belong_to_one_request(monkeypatch, capsys, counters, fault):
+    monkeypatch.setattr(sys, "argv", PROBE + ["--direct-decode-reference", "--receipt-repeats", "4096",
+                                             "--min-external-tokens", "128"])
+    monkeypatch.setattr(probe.secrets, "randbelow", lambda _: 0)
+    snapshots = []
+    for i, sample in enumerate(counters):
+        count = i * (2 if fault == "other_request" else 1)
+        snapshots.append(_scrape(dict(sample["prefill"], request_generation_tokens_count=count,
+                                      request_generation_tokens_sum=count)))
+        rows = []
+        for rank in (0, 1):
+            values = dict(sample["decode"], request_generation_tokens_count=i * (rank == 1),
+                          request_generation_tokens_sum=i * (rank == 1) * 4)
+            if rank != (0 if fault == "other_rank" else 1):
+                values[probe.EXTERNAL] = 0
+            elif fault == "short":
+                values[probe.EXTERNAL] = 127 * i
+            elif fault == "fractional":
+                values[probe.EXTERNAL] = 128.5 * i
+            rows.append(_scrape(values, rank))
+        snapshots.append("".join(rows))
+    posts = []
+
+    def request(url, data=None):
+        if data is None:
+            return snapshots.pop(0)
+        posts.append(data)
+        usage = dict(prompt_tokens=129, completion_tokens=4)
+        if fault == "bad_prompt":
+            usage["prompt_tokens"] = True
+        if fault == "too_many":
+            usage["prompt_tokens"] = 127
+        if fault == "wrong_output":
+            usage["completion_tokens"] = 5
+        return json.dumps({"usage": usage, "choices": [
+            {"finish_reason": "stop", "message": {"content": "10000"}}]})
+
+    monkeypatch.setattr(probe, "request", request)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    if fault:
+        with pytest.raises(ValueError, match="external|prompt_tokens|request count|output tokens"):
+            probe.main()
+        assert len(posts) == 1
+    else:
+        probe.main()
+        assert len(posts) == 2 and posts[0]["messages"] == posts[1]["messages"]
+        assert posts[0]["messages"][0]["content"].count("This line contains no numbers.") == 4096
+        assert "cache_salt" not in posts[0] and posts[1]["cache_salt"]
+        evidence = json.loads(capsys.readouterr().out)["deltas"]["receipt"]
+        assert evidence == {"decode_engine": "1", "prompt_tokens": 129, "external_tokens": 128}
+
+
+@pytest.mark.parametrize("option", ["--max-tokens", "--expected-decode-engines",
+                                     "--receipt-repeats", "--min-external-tokens"])
 @pytest.mark.parametrize("limit", ["0", "-1", "1.5"])
 def test_probe_invalid_limit(monkeypatch, capsys, option, limit):
     monkeypatch.setattr(sys, "argv", PROBE + ["--reference", "8003", option, limit])
@@ -534,11 +712,158 @@ def test_store_only_waits_for_idle_after_its_own_request(monkeypatch, fault):
         assert not sleeps
 
 
-def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch):
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires Bash")
+def test_extended_mooncake_does_not_prepend_checkout(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ, PYTHONPATH="vendor-sdk", HCU_GPU_IDS="5,2",
+               OUTPUT_DIR=(tmp_path / "run").as_posix(), UPSTREAM_TREE="upstream")
+    script = """
+    python3() {
+        if [[ $2 == tools.vllm_mooncake_ci ]]; then printf '%s' "$PYTHONPATH"; fi
+    }
+    source "$0" vllm-mooncake
+    """
+    assert subprocess.check_output(["bash", "-ec", script, "ci/vllm_extended.sh"], cwd=root, env=env,
+                                   text=True, timeout=10) == "vendor-sdk"
+
+
+@pytest.mark.parametrize("outcome", ["normal", "timeout", "nonzero", "leak"])
+def test_mooncake_engine_requires_graceful_exit(tmp_path, monkeypatch, outcome):
+    from unittest.mock import MagicMock
     from tools import vllm_mooncake_ci as lane
 
-    monkeypatch.setattr(sys, "argv", ["lane", "--devices", "0,1", "--model", "fixture",
+    proc = MagicMock(pid=8123, returncode=1 if outcome == "nonzero" else 0)
+    proc.poll.return_value = None
+    if outcome == "timeout":
+        proc.wait.side_effect = [subprocess.TimeoutExpired("serve", 150), -9]
+    popen = MagicMock(return_value=proc)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=ProcessLookupError), raising=False)
+    monkeypatch.setattr(lane.suite, "terminate_owned_group", MagicMock())
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "parent-only")
+    log = tmp_path / "engine.log"
+    command = [sys.executable, "-P", "-m", "vllm.entrypoints.cli.main", "serve", "model"]
+    expected = (nullcontext() if outcome == "normal" else
+                pytest.raises(subprocess.TimeoutExpired if outcome == "timeout" else lane.suite.SuiteError))
+    with expected, lane.service(log, command, {}) as engine:
+        assert engine is proc
+        if outcome == "leak":
+            log.write_text("nanobind: leaked 4 instances!\n")
+    proc.terminate.assert_called_once_with()
+    assert "MOONCAKE_CONFIG_PATH" not in popen.call_args.kwargs["env"]
+
+
+@pytest.mark.parametrize("mode,vendor", [("pd", "vendor-sdk"), ("store", "")])
+def test_mooncake_servers_do_not_import_the_checkout(tmp_path, monkeypatch, mode, vendor):
+    from types import SimpleNamespace
+    from tools import vllm_mooncake_ci as lane
+
+    root = Path(lane.__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+    original = os.pathsep.join([str(root), ".", vendor, ""])
+    monkeypatch.setenv("PYTHONPATH", original)
+    args = SimpleNamespace(model="relative/model", out=tmp_path, devices=["5", "2"],
+                           upstream=tmp_path, device="")
+    engines = []
+
+    def start(log, command, env):
+        if log.stem.startswith("engine-"):
+            engines.append((command, env))
+        return nullcontext(object())
+
+    monkeypatch.setattr(lane, "service", start)
+    monkeypatch.setattr(lane, "free_ports", lambda n: range(8000, 8000 + n))
+    monkeypatch.setattr(lane, "ready", lambda *a, **kw: None)
+    monkeypatch.setattr(lane, "store_probe", lambda *a: {})
+    monkeypatch.setattr(lane.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="{}"))
+    lane.phase(args, mode)
+    assert len(engines) == 2
+    for command, env in engines:
+        assert command[:6] == [sys.executable, "-P", "-m", "vllm.entrypoints.cli.main", "serve", args.model]
+        assert env.get("PYTHONPATH") == (vendor or None)
+    assert os.environ["PYTHONPATH"] == original
+
+
+@pytest.fixture
+def mooncake_lane(tmp_path, monkeypatch):
+    from tools import vllm_model_suite as suite
+    from tools import vllm_mooncake_ci as lane
+
+    for key in ("HCU_GPU_IDS", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.setenv(key, "5,2")
+    for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["lane", "--devices", "5,2", "--model", str(tmp_path),
         "--upstream", str(tmp_path), "--out", str(tmp_path)])
+    monkeypatch.setattr(suite, "_device_arches", lambda env: ["gfx936", "gfx938"])
+    monkeypatch.setattr(suite, "_tensor_dtypes", lambda path: [("q.weight", "BF16")])
+    return lane
+
+
+@pytest.mark.parametrize("arches,dtype,declared,allowed", [
+    (["gfx936", "gfx938"], "BF16", True, False),
+    (["gfx938", "gfx936"], "F8_E4M3", False, False),
+    (["gfx938"], "F8_E4M3", False, False),
+    (["gfx938", "gfx938"], "F8_E4M3", False, True),
+    (["gfx936", "gfx938"], "I8", False, True),
+    (["gfx936", "gfx936"], "I32", False, True),
+])
+def test_mooncake_ci_checks_both_devices_once(
+        tmp_path, monkeypatch, mooncake_lane, arches, dtype, declared, allowed):
+    from tools import vllm_model_suite as suite
+
+    if declared:
+        (tmp_path / "config.json").write_text(json.dumps({
+            "text_config": {"quantization_config": {"quant_method": "fp8"}}}))
+    probes, reads, phases = [], [], []
+
+    def probe_arches(env):
+        probes.append((env["HIP_VISIBLE_DEVICES"], env["CUDA_VISIBLE_DEVICES"]))
+        return arches
+
+    def tensors(path):
+        reads.append(path)
+        return [("q.weight", dtype)]
+
+    def run(args, mode):
+        phases.append((mode, args.devices))
+        return dict(verdict="PASS")
+
+    monkeypatch.setattr(suite, "_device_arches", probe_arches)
+    monkeypatch.setattr(suite, "_tensor_dtypes", tensors)
+    monkeypatch.setattr(mooncake_lane, "phase", run)
+    assert mooncake_lane.main() == int(not allowed)
+    report = json.loads((tmp_path / "summary.json").read_text())
+    assert probes == [("5,2", "5,2")]
+    assert report["devices"] == [5, 2] and report["architectures"] == arches
+    assert len(reads) <= 1
+    if allowed:
+        assert phases == [("pd", ["5", "2"]), ("store", ["5", "2"])]
+        assert reads == [tmp_path]
+        assert report["fp8_weights"] is dtype.startswith("F8")
+    else:
+        assert not phases and report["items"] == {"pd": "FAIL", "store": "FAIL"}
+        for mode in report["items"]:
+            receipt = json.loads((tmp_path / f"{mode}.json").read_text())
+            assert receipt["verdict"] == "FAIL" and receipt["reason"] == report["placement_error"]
+        if len(arches) == 2:
+            assert "FP8 weights require gfx938" in report["placement_error"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("HIP_VISIBLE_DEVICES", "2,5"), ("CUDA_VISIBLE_DEVICES", "5,1"),
+    ("HCU_GPU_IDS", "0,2"), ("ROCR_VISIBLE_DEVICES", "0,1"), ("GPU_DEVICE_ORDINAL", "0"),
+])
+def test_mooncake_ci_rejects_ambiguous_devices(tmp_path, monkeypatch, mooncake_lane, key, value):
+    monkeypatch.setenv(key, value)
+    monkeypatch.setattr(mooncake_lane, "phase", lambda *_: pytest.fail("unexpected launch"))
+    assert mooncake_lane.main() == 1
+    assert key in json.loads((tmp_path / "summary.json").read_text())["placement_error"]
+
+
+def test_mooncake_ci_keeps_store_result_if_pd_fails(tmp_path, monkeypatch, mooncake_lane):
+    lane = mooncake_lane
 
     def run(args, mode):
         if mode == "pd":

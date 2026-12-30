@@ -6,11 +6,47 @@ import ast
 from contextlib import nullcontext
 import os
 import runpy
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 import pytest
 from hcu_adapter.features.dsa import glm_flashmla
-config = runpy.run_path(str(Path(__file__).with_name("test_vllm_glm_flashmla.py")))["config"]
+_fixtures = runpy.run_path(str(Path(__file__).with_name("test_vllm_glm_flashmla.py")))
+config = _fixtures["config"]
+
+
+def test_core_v32_channel_int4_indexer_keeps_native_architecture(monkeypatch):
+    from hcu_adapter.bridges import vllm
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+    from hcu_adapter.infra import hcu_env
+
+    # Core 0.36 constructs the platform V32 model without the 0.33 rewrite.
+    cfg = _fixtures["_channel_int4_config"]()
+    hf = cfg.model_config.hf_text_config
+    pc = cfg.parallel_config
+    device = NS(detected=True, architecture="gfx936")
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: device)
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    assert indexer.matches(cfg)
+    assert cfg.model_config.hf_config is hf
+    assert hf.architectures == ["GlmMoeDsaForCausalLM"]
+    for obj, key, value in (
+        (device, "architecture", "gfx938"), (device, "detected", False),
+        (pc, "tensor_parallel_size", 4), (pc, "pipeline_parallel_size", 2),
+        (pc, "data_parallel_size", 2), (pc, "enable_expert_parallel", True),
+        (pc, "prefill_context_parallel_size", 8), (pc, "decode_context_parallel_size", 2),
+        (cfg, "speculative_config", object()), (hf, "num_hidden_layers", 77),
+        (hf, "index_topk", 1024), (hf, "model_type", "deepseek_v32"),
+        (cfg.attention_config, "hisparse_config", object()),
+        (cfg.attention_config, "backend", "TRITON_MLA"),
+        (cfg.cache_config, "cache_dtype", "auto"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not indexer.matches(cfg), key
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not indexer.matches(cfg)
+
 
 @pytest.mark.parametrize("arch", ["gfx936", "gfx938"])
 def test_ep_mtp_uses_private_core_configs(monkeypatch, arch):
@@ -196,3 +232,90 @@ def test_draft_keeps_packed_flashmla_backend(monkeypatch, explicit):
     if legacy.is_file():
         assert result.attention_config is not original.attention_config
     assert original.attention_config.backend == "FLASHMLA_SPARSE"
+
+
+@pytest.mark.parametrize("family", ["glm_moe_dsa", "deepseek_mtp"])
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_packed_glm_dsa_uses_the_same_indexer_for_target_and_draft(monkeypatch, family, quant):
+    from hcu_adapter.bridges import vllm
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+    from hcu_adapter.infra import hcu_env
+
+    text = NS(model_type=family, index_n_heads=32, index_head_dim=128, index_topk=2048)
+    target = NS(hf_config=NS(model_type="glm_moe_dsa"))
+    model = NS(hf_config=text, hf_text_config=text, quantization=quant)
+    parallel = NS(prefill_context_parallel_size=1, decode_context_parallel_size=1)
+    cfg = NS(model_config=model, parallel_config=parallel,
+             quant_config=NS(quant_format="int-quantized"),
+             attention_config=NS(backend=NS(name="FLASHMLA_SPARSE"), hisparse_config=None),
+             cache_config=NS(cache_dtype="fp8_ds_mla"),
+             speculative_config=NS(target_model_config=target))
+    monkeypatch.setattr(vllm, "detect_hcu", lambda: NS(detected=True, architecture="gfx938"))
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    assert indexer.matches(cfg)
+    parallel.prefill_context_parallel_size = 8
+    assert indexer.matches(cfg)
+    if quant == "compressed-tensors":
+        for obj, key, value in (
+            (cfg.quant_config, "quant_format", "float-quantized"),
+            (cfg.attention_config, "backend", "TRITON_MLA"),
+            (cfg.attention_config, "hisparse_config", object()),
+            (cfg.cache_config, "cache_dtype", "fp8_e4m3"),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(obj, key, value)
+                assert not indexer.matches(cfg)
+    for obj, key, value in (
+        (text, "index_topk", 1024), (text, "index_head_dim", 64),
+        (text, "index_n_heads", 16), (model, "quantization", "fp8"),
+
+        (parallel, "decode_context_parallel_size", 2),
+        (text if family == "glm_moe_dsa" else target.hf_config, "model_type", "deepseek_v32"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not indexer.matches(cfg)
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: False)
+    assert not indexer.matches(cfg)
+
+
+@pytest.mark.parametrize("quant", ["hcu_channel_w4a8", "compressed-tensors"])
+def test_packed_glm_pcp_prepare_requires_core_k_insert(monkeypatch, quant):
+    from hcu_adapter.features.dsa import glm_sparse_indexer as indexer
+
+    cfg = config()
+    cfg.model_config.quantization = quant
+    if quant == "compressed-tensors":
+        cfg.quant_config = NS(quant_format="int-quantized")
+    cfg.parallel_config.prefill_context_parallel_size = 8
+    cfg.compilation_config = NS(splitting_ops=[], use_inductor_graph_partition=False)
+    layer = NS(compress_ratio=1, topk_tokens=2048, head_dim=128, use_fp4_cache=False,
+               quant_block_size=128, scale_fmt="ue8m0", candidate_blocks=None,
+               candidate_block_size=0, candidate_write=False, dcp_world_size=1,
+               use_pcp=True, skip_k_cache_insert=True)
+    monkeypatch.setitem(sys.modules, "vllm.platforms", NS(current_platform=NS(dispatch_key="CUDA")))
+    core = NS(rocm_aiter_sparse_attn_indexer=lambda *, use_pcp, pcp_shard_decode_requests: None)
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.ops", NS(rocm_aiter_mla_sparse=core))
+    registrations = []
+    monkeypatch.setattr(indexer, "_register", registrations.append)
+
+    # V32 gathers K before Core inserts it. A fused rank-local write is invalid in PCP.
+    with pytest.raises(ValueError, match="Core K insertion"):
+        indexer.prepare(layer, cfg)
+    layer.skip_k_cache_insert = False
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "rocm_aiter_sparse_attn_indexer", lambda *, use_pcp: None)
+        with pytest.raises(ValueError, match="parallel indexer ABI"):
+            indexer.prepare(layer, cfg)
+    assert not registrations and not cfg.compilation_config.splitting_ops
+    indexer.prepare(layer, cfg)
+    assert registrations == ["CUDA"]
+    assert cfg.compilation_config.splitting_ops == ["vllm::" + glm_flashmla.OP_NAME]
+
+
+@pytest.mark.parametrize("shard", [False, True])
+def test_glm_indexer_uses_core_pcp_gather_only_for_pcp(shard):
+    from hcu_adapter.features.dsa.glm_sparse_indexer import _pcp_options
+
+    assert _pcp_options(False, shard) == {}
+    assert _pcp_options(True, shard) == dict(use_pcp=True, pcp_shard_decode_requests=shard)

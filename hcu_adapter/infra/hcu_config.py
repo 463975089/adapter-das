@@ -69,6 +69,26 @@ class HcuConfigError(RuntimeError):
 # backends   selectable backend -> {status, note}
 
 BACKEND_CATALOG = {
+    "humming_megamoe": {
+        "var": None,
+        "summary": "MiniMax M3.1 Flash EP8 native Humming W4A8",
+        "backends": {
+            "humming": {
+                "status": "candidate",
+                "note": "Explicit plugin selection at load time. EP8 prefill and decode share one IPC arena across layers per role. HCU_DISABLE_OPS=humming_megamoe restores stock on restart.",
+            },
+        },
+    },
+    "humming_gemm": {
+        "var": None,
+        "summary": "Humming N32 GEMM on HCU",
+        "backends": {
+            "humming": {
+                "status": "candidate",
+                "note": "Explicit plugin selection at load time. W8A8 dense INT8 only. HCU_DISABLE_OPS=humming_gemm restores stock on restart.",
+            },
+        },
+    },
     "sglang_qwen3_parsers": {
         "var": None,
         "summary": "Qwen3 non-streaming tool parsing on SGLang 1.0.0 and 1.0.1",
@@ -276,13 +296,22 @@ BACKEND_CATALOG = {
         "summary": "Explicit Core033 target-only HiSparse native HIP cache ops",
         "backends": {"cpp": {"status": "candidate", "note": "Precompiled explicit load only; no import-time JIT. Wave-independent metadata, mapped pinned host alias. CPU compile/contracts are not GPU, Graph, DFly or model qualification."}},
     },
+    "vllm_prefill_mqa_logits": {
+        "var": None,
+        "summary": "Non-paged FP8 MQA scores with absolute key positions",
+        "backends": {
+            "core": {"status": "production", "note": "Keep the caller's Core scorer and chunking policy."},
+            "deepgemm": {"status": "candidate", "note": "gfx938 DTK E4M3FN prefill scores. Other inputs keep Core."},
+        },
+    },
     "vllm_paged_mqa_logits": {
         "var": None,
-        "summary": "vLLM/plugin non-MX FP8 paged MQA with FP32 page-tail scales",
+        "summary": "vLLM/plugin non-MX row-major page64 FP8 MQA with FP32 page-tail scales",
         "backends": {
-            "aiter": {"status": "candidate", "note": "Default HCU AITER Opus page64 provider on gfx936/gfx938; page-stride capable AITER builds accept pitched page64 caches on gfx938; older builds or unavailable APIs use the existing Triton provider. FP32 owned zero-masked output; explicit emu/triton overrides supported."},
+            "aiter": {"status": "candidate", "note": "Default HCU AITER Opus page64 provider on gfx936/gfx938; page-stride capable AITER builds accept pitched page64 caches on gfx938; older builds or unavailable APIs use the existing Triton provider. FP32 owned zero-masked output; explicit emu/triton/deepgemm overrides supported."},
             "emu": {"status": "candidate", "note": "Explicit HCU page64/D128 next_n=1 provider; FP32 logits and folded Q scales. CPU and gfx938 eager/Graph contracts covered; serving/wheel/throughput gates pending. Startup kill switch refuses, never selects CUDA."},
             "triton": {"status": "candidate", "note": "Opt-in existing official vLLM Triton page64/D128 H32/H64 launcher; zero-masked independent FP32 output. Explicit ops config; Torch fallback for CPU/unsupported strides or heads. HCU model and changing-input Graph gates required."},
+            "deepgemm": {"status": "candidate", "note": "gfx936/gfx938. Fallback uses Triton. Opt-in DTK non-MX row-major page64 FP8 with FP32 page-tail scales. Unsupported layouts or unavailable APIs trigger fallback."},
         },
     },
     "vllm_aiter_ep_ipc": {
@@ -964,7 +993,7 @@ BACKEND_CATALOG = {
                                "test_fa_varlen_triton.py 三段式 + "
                                "capture-replay + 零长序列 pit）；"
                                "Dv!=D/fp8-q/softcap/qv/sinks 面仍 emu"
-                               "（BW1101 对拍，性能待 BW1102 复核）。"
+                               "（已对拍，性能待另一设备复核）。"
                                "Serving A/B executed 2026-10-19 (glm53f "
                                "tp4 zero-env vs HCU_FA_IMPL=triton, "
                                "validation-host-26): quality+perf parity <=8k ctx "

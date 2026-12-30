@@ -22,7 +22,7 @@ esac
 # before entering the step that tolerates nightly probe failures.
 case "${2:-}" in
   ""|--prepare)
-    HCU_ADAPTER_HOST=none python3 -m tools.hcu_ci_preflight --devices "$HCU_GPU_IDS"
+    HCU_ADAPTER_HOST=none python3 -m tools.hcu_ci_preflight --devices "$HCU_GPU_IDS" --wait-for-release
     mkdir -p "$(dirname "$OUTPUT_DIR")"
     mkdir "$OUTPUT_DIR"  # refuse stale reports from a previous attempt
     if [[ ${2:-} == --prepare ]]; then
@@ -37,7 +37,12 @@ case "${2:-}" in
   *) exit 2 ;;
 esac
 export HIP_VISIBLE_DEVICES="$HCU_GPU_IDS" CUDA_VISIBLE_DEVICES="$HCU_GPU_IDS"
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" HF_HUB_OFFLINE=1
+export HF_HUB_OFFLINE=1
+# Only source probes need the checkout in child interpreters. The service
+# controllers run via python -m from this directory and launch installed CLIs.
+case "$1" in
+  vllm-comm|vllm-readiness|vllm-numerics) export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" ;;
+esac
 export HCU_ADAPTER_HOST=vllm VLLM_PLUGINS=hcu_adapter
 rc=0
 model_args=()
@@ -65,7 +70,7 @@ case "$1" in
     unset VLLM_PLUGINS
     export HCU_ADAPTER_HOST=none
     python3 -m tools.vllm_model_suite --manifest tests/manifests/vllm_pp_mtp_v036.json \
-      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs "${model_args[@]}" \
+      --devices "$HCU_GPU_IDS" --out "$OUTPUT_DIR" --compare-graphs --probe-logprobs "${model_args[@]}" \
       "q36-${1#vllm-pp-mtp-}-pp2-tp2-ep-mtp3"
     exit 0
     ;;
@@ -103,9 +108,9 @@ case "$1" in
     done
     ;;
   vllm-numerics)
-    # The CPU reference never imports an active host. Only fresh workers see the reserved HCU.
+    # Keep the controller isolated. Only fresh BF16 workers see the reserved HCU.
     HCU_ADAPTER_HOST=none VLLM_PLUGINS=none HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 \
-      timeout 5400 python3 -m tools.vllm_numerics --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS" "${model_args[@]}"
+      timeout 5400 python3 -m tools.vllm_numerics --bf16-switch --out "$OUTPUT_DIR" --device "$HCU_GPU_IDS" "${model_args[@]}"
     exit 0
     ;;
   vllm-observe)

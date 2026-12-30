@@ -81,10 +81,10 @@ def _installed_vllm_version() -> str | None:
 
 def _installed_adapter_version() -> str:
     try:
-        return metadata.version("sgl-kernel")
+        return metadata.version("hcu-adapter")
     except metadata.PackageNotFoundError as exc:
         raise VllmCompatibilityError(
-            "adapter distribution metadata is unavailable: 'sgl-kernel'"
+            "adapter distribution metadata is unavailable: 'hcu-adapter'"
         ) from exc
 
 
@@ -424,9 +424,25 @@ def _configure_v41_graph_default(config):
 
 def _configure_036_defaults(config):
     """Apply only measured HCU limits, before Core resolves its worker."""
-    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
-        from hcu_adapter.infra import hcu_env
+    import sys
 
+    from hcu_adapter.infra import hcu_env
+
+    # Core settles None after the platform hook. Remember user intent on
+    # this engine only, including when a sub-model reuses its resolved cache.
+    cache = getattr(config, "cache_config", None)
+    if getattr(cache, "_extensible_kv_cache_resolved", True) is False:
+        config._hcu_auto_extensible_kv = cache.enable_extensible_kv_cache is None
+
+    # Core 0.36 distinguishes request draining from native worker cleanup.
+    # HIP finalizers can outlive its 15 s grace even with an empty request queue.
+    # Set the documented process budget before spawn, only for the serve CLI.
+    if (sys.argv[1:2] == ["serve"]
+            and getattr(config, "shutdown_timeout", None) == 0
+            and hcu_env.vllm_custom_ops_allowed()):
+        os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "90")
+
+    if getattr(config.parallel_config, "pipeline_parallel_size", 1) > 1:
         scheduler = config.scheduler_config
         if (scheduler.async_scheduling is False
                 and scheduler.scheduler_cls is None
@@ -689,6 +705,12 @@ def _hcu_platform_class() -> type:
             )
             if selected_backend is None and not (uses_mla or uses_sparse):
                 selected_backend = AttentionBackendEnum.TRITON_ATTN
+            if selected_backend is None and uses_mla and uses_sparse:
+                version = _installed_vllm_version()
+                if version and Version(version).release[:2] == (0, 36):
+                    from .vllm_sparse_flashmla import sparse_default
+
+                    selected_backend = sparse_default(attn_selector_config, cls)
             if (uses_mla and not uses_sparse and selected_backend is None
                     and not hcu_env.vllm_custom_ops_allowed()
                     and attn_selector_config.kv_cache_dtype in (
@@ -730,15 +752,20 @@ def _hcu_platform_class() -> type:
                 attn_selector_config,
                 num_heads,
             )
-            # Core caches this class by selector fields, across engine configs.
-            # Decide whether to split MTP rows when building each KV group.
             if (backend == "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
-                    and uses_mla and not uses_sparse
-                    and getattr(attn_selector_config, "use_dcp", False)
-                    and not getattr(attn_selector_config, "use_pcp", False)):
+                    and uses_mla and not uses_sparse):
                 version = _installed_vllm_version()
                 if version and Version(version).release[:2] == (0, 36):
-                    return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
+                    # Explicit and auto-selected Triton use the same Core prefix
+                    # projection, even when optional HCU kernels are disabled.
+                    from .vllm_mla_prefill_dtype import install_w8a8_prefill_proj_dtype
+
+                    install_w8a8_prefill_proj_dtype()
+                    # Core caches this class across engine configs. Decide whether
+                    # to split MTP rows when building each KV group.
+                    if (getattr(attn_selector_config, "use_dcp", False)
+                            and not getattr(attn_selector_config, "use_pcp", False)):
+                        return "hcu_adapter.bridges.vllm_dcp_mtp.HcuTritonMLABackend"
             if (
                 backend == "vllm.v1.attention.backends.triton_attn.TritonAttentionBackend"
                 and getattr(attn_selector_config, "kv_cache_dtype", None) == "fp8_e5m2"
@@ -802,6 +829,30 @@ def _log_post_install_bindings() -> None:
             LOG.warning("HCU adapter install-done: dump refresh failed: %s", error)
 
 
+def _register_vllm_gc_cleanup() -> None:
+    """Return vLLM's frozen heap to CPython only at process finalization."""
+    import atexit
+    import gc
+    import sys
+
+    from hcu_adapter.infra import hcu_env
+
+    if sys.argv[1:2] == ["preload"] or not hcu_env.vllm_custom_ops_allowed():
+        return
+    serving = sys.argv[1:2] == ["serve"]
+
+    def thaw_triton_heap() -> None:
+        # Offline LLM also runs V1 EngineCore, which can refreeze the heap
+        # after shutdown. It may load after the runtime plugin was activated.
+        # Do not import Core here or change GC during inference.
+        if not serving and "vllm.v1.engine.core" not in sys.modules:
+            return
+        if "triton._C.libtriton" in sys.modules and gc.get_freeze_count():
+            gc.unfreeze()
+
+    atexit.register(thaw_triton_heap)
+
+
 def hcu_runtime_plugin() -> None:
     """Apply the required vLLM runtime guards once in each HCU process."""
     # A healthy fork must first activate/adopt its inherited mHC registration;
@@ -829,6 +880,7 @@ def hcu_runtime_plugin() -> None:
             import sys
             from . import vllm_batch_invariant, vllm_gemm
 
+            _register_vllm_gc_cleanup()
             vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:

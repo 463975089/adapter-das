@@ -5,9 +5,11 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 
 from tools import vllm_model_suite as suite
+from tools.vllm_context_limit import verify_receipt
 
 MANIFEST = suite.DEFAULT_MANIFEST.with_name("vllm_fp8_v036.json")
 MODEL = "q3-fp8"
@@ -22,7 +24,7 @@ def _bf16_weights(path):
     return suite.dense_bf16_weight_count(config, suite._tensor_dtypes(path))
 
 
-def _verify_pair(root, arch, device, kv):
+def _verify_pair(root, arch, device, kv, case):
     runs = []
     for arm in ("eager", "default"):
         run = json.loads((root / arm / "result.json").read_text(encoding="utf-8"))
@@ -34,9 +36,24 @@ def _verify_pair(root, arch, device, kv):
                 or ("--enforce-eager" in command) != (arm == "eager")
                 or ("--cudagraph-metrics" in command) != (arm == "default")):
             raise ValueError(f"{arm} device, precision or launch mismatch")
+        raw = (root / arm / "server.log").read_bytes()
+        log = raw.decode(errors="replace")
+        config = dict(case, eager=arm == "eager", kv_cache_dtype=kv)
+        verify_receipt(run)
+        engines = [line for line in log.splitlines() if "Initializing a V1 LLM engine" in line]
+        if not engines or any(re.findall(r"\bserved_model_name=([^,\s]+)", line)
+                              != [run["served_model_name"]] for line in engines):
+            raise ValueError(f"{arm} served model does not match the engine log")
+        if suite.auto_fit_decisions(log) != run["context_length"]["decisions"]:
+            raise ValueError(f"{arm} auto-fit log mismatch")
+        if suite.runtime_evidence(config, log, {}) != run["runtime"]:
+            raise ValueError(f"{arm} engine evidence mismatch")
         runs.append(run)
+        if arm == "default":
+            # Preserve service-wide counts, but bind G5 to the two original requests.
+            suite.recheck_probe_window(raw, run.get("probe_graph_window"))
+            graphs = suite.graph_evidence(log)
     pair = suite.compare_graphs(*runs)
-    graphs = suite.graph_evidence((root / "default/server.log").read_text(errors="replace"))
     if pair["verdict"] != "PASS" or graphs["verdict"] != "PASS":
         raise ValueError("incomplete eager/default parity or runtime graph evidence")
     return pair["gates"], graphs["dispatches"]
@@ -68,7 +85,7 @@ def main(argv=None):
         if suite.main([MODEL, "--manifest", str(MANIFEST), "--model-root", str(args.model_root),
                        "--devices", device, "--out", str(paired), "--compare-graphs"]):
             raise ValueError("paired q3-fp8 run failed; see paired results")
-        gates, dispatches = _verify_pair(paired / MODEL, args.arch, args.device, kv)
+        gates, dispatches = _verify_pair(paired / MODEL, args.arch, args.device, kv, cases[MODEL])
         report.update(verdict="PASS", status="VERIFIED", items={MODEL: "PASS"},
                       models={MODEL: gates}, dispatches=dispatches)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

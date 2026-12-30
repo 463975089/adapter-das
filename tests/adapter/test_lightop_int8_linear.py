@@ -53,25 +53,39 @@ def activation(layer, rows=3):
         torch.ones(rows, 1), torch.bfloat16, torch.Size((rows, k)), kInt8DynamicTokenSym)
 
 
-def test_native_kernel_private_binding_and_qa(monkeypatch):
-    original = native.TritonInt8ScaledMMLinearKernel.apply_weights
+def test_native_kernel_private_binding_and_qa():
+    original = native.TritonInt8LinearKernel.apply_weights
     original_quant = ops.scaled_int8_quant
     layer = build()
     assert get_input_quant_key(layer) == kInt8DynamicTokenSym
-    assert type(layer.scheme.kernel) is native.TritonInt8ScaledMMLinearKernel
+    assert type(layer.scheme.kernel) is native.TritonInt8LinearKernel
     x = torch.ones(3, native.K, dtype=torch.bfloat16)
+    before = len(native.CALLS)
     ordinary = layer(x)[0]
     actual = layer(activation(layer))[0]
     assert torch.equal(actual, ordinary)
-    assert native.TritonInt8ScaledMMLinearKernel.apply_weights is original
+    assert native.CALLS[before:] == ['quant', 'gemm', 'gemm']
+    assert native.TritonInt8LinearKernel.apply_weights is original
     assert ops.scaled_int8_quant is original_quant
+
+
+@pytest.mark.parametrize("leading", [(2, 0), (0, 3)])
+def test_empty_batched_prequantized_keeps_local_width(leading):
+    layer = build()
+    x = activation(layer, rows=0)
+    x = replace(x, orig_shape=torch.Size((*leading, native.K)),
+                data=x.data.view(*leading, native.K), scale=x.scale.view(*leading, 1))
+    before = len(native.CALLS)
+    out, _ = layer(x)
+    assert out.shape == (*leading, native.N) and out.dtype == torch.bfloat16
+    assert len(native.CALLS) == before
 
 
 @pytest.mark.parametrize('kwargs', [dict(static=True), dict(symmetric=False), dict(strategy='tensor')])
 def test_unsupported_schemes_preserve_native(kwargs):
     layer = build(**kwargs)
     assert get_input_quant_key(layer) is None
-    assert layer.scheme.kernel.apply_weights.__func__ is native.TritonInt8ScaledMMLinearKernel.apply_weights
+    assert layer.scheme.kernel.apply_weights.__func__ is native.TritonInt8LinearKernel.apply_weights
     with pytest.raises(TypeError, match='QuantizedActivation'):
         layer(activation(layer))
     assert layer(torch.ones(2, native.K, dtype=torch.bfloat16))[0].shape == (2, native.N)

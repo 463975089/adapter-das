@@ -1,14 +1,13 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM custom-op compatibility bridge used by the sglang host chain.
+"""vLLM runtime, platform discovery and native operator contracts.
 
 Run: python3 -m pytest -q tests/adapter/test_vllm_bridge.py
 """
 
 from __future__ import annotations
 
-import inspect
 import os
 from pathlib import Path
 import subprocess
@@ -31,7 +30,15 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
     """Ordering doubles must not execute real providers on a synthetic HCU."""
     from importlib import import_module
     for name, action, label in (
+        ('vllm_audio', 'install', 'audio'),
+        ('vllm_tokenizer_aliases', 'install', 'tokenizer'),
+        ('vllm_deep_gemm', 'install', 'deep-gemm'),
+        ('vllm_deep_ep', 'install', 'deep-ep'),
+        ('vllm_batch_invariant', 'prepare_flash_attention', 'prepare-fa'),
+        ('vllm_gemm', 'register', 'gemm'),
         ('vllm_fp8', 'install', 'fp8'),
+        ('vllm_empty_linear', 'install', 'empty-linear'),
+        ('vllm_batch_invariant', 'install', 'batch-invariant'),
         ('vllm_scaled_mm', 'install', 'scaled-mm'),
         ('vllm_cutedsl_router', 'install', 'cutedsl-router'),
         ('vllm_input_quant_lightop', 'install', 'input-fp8'),
@@ -280,8 +287,8 @@ def test_platform_plugin_gates_once_and_returns_the_lazy_class_path(monkeypatch)
     assert calls == ["version"]
 
 
-@pytest.mark.parametrize("arch", ("gfx936", "gfx938"))
-@pytest.mark.parametrize("version", ("0.32.0+rocm723", "0.33.0"))
+@pytest.mark.parametrize("arch", ("gfx928", "gfx92a", "gfx936", "gfx938", "gfx946"))
+@pytest.mark.parametrize("version", ("0.32.0+rocm723", "0.33.0", "0.36.0"))
 def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     monkeypatch, arch, version,
 ):
@@ -315,13 +322,15 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
     )
     monkeypatch.setattr(bridge, "_require_vllm_hip_runtime_abi", lambda: calls.append("runtime-abi"))
     # Provider registration has its own contract tests; do not enter a real
-    # platform import from this guard/extension ordering double on either arch.
+    # platform import from this guard/extension ordering double on any arch.
     _stub_runtime_owners(monkeypatch, calls)
-    monkeypatch.setattr(
-        bridge,
-        "_installed_adapter_version",
-        lambda: (calls.append("adapter-version"), "0.1.0")[1],
-    )
+    def installed_version(name):
+        assert name == "hcu-adapter"
+        calls.append("adapter-version")
+        return "0.1.0"
+
+    monkeypatch.setattr(bridge.metadata, "version", installed_version)
+    monkeypatch.setitem(sys.modules, "sgl_kernel", None)
 
     def activate(context, *, health_check_sink):
         calls.append(
@@ -340,9 +349,13 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         "platform",
         "dtk",
         "runtime-abi",
-        "fp8",
-        "scaled-mm",
-        *(["cutedsl-router", "input-fp8", "input-int8"] if version == "0.33.0" else []),
+        *(["audio"] if version == "0.33.0" else []),
+        *(["prepare-fa", "gemm"] if version == "0.36.0" else []),
+        "tokenizer", "deep-gemm", "deep-ep",
+        "fp8", "scaled-mm",
+        *(["empty-linear", "batch-invariant"] if version == "0.36.0" else []),
+        *(["cutedsl-router"] if version == "0.33.0" else []),
+        *(["input-fp8", "input-int8"] if version in ("0.33.0", "0.36.0") else []),
         "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",
         "adapter-version",
         ("extensions", "0.1.0", version),
@@ -397,7 +410,18 @@ def test_adapter_version_comes_from_the_shipping_distribution(monkeypatch):
     monkeypatch.setattr(bridge.metadata, "version", version)
 
     assert bridge._installed_adapter_version() == "0.1.0"
-    assert calls == ["sgl-kernel"]
+    assert calls == ["hcu-adapter"]
+
+
+def test_missing_adapter_metadata_never_uses_the_kernel_version(monkeypatch):
+    def version(name):
+        if name == "hcu-adapter":
+            raise bridge.metadata.PackageNotFoundError(name)
+        return "0.9.0"
+
+    monkeypatch.setattr(bridge.metadata, "version", version)
+    with pytest.raises(bridge.VllmCompatibilityError, match="hcu-adapter"):
+        bridge._installed_adapter_version()
 
 
 def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
@@ -495,6 +519,8 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
     # Core caches this class by selector fields. No run config is installed
     # here. Scheduling, graph mode and the master switch belong to the builder.
     with monkeypatch.context() as local:
+        mla = SimpleNamespace(_get_kv_b_proj_input_dtype=lambda proj, fp8: proj.weight.dtype)
+        local.setitem(sys.modules, "vllm.model_executor.layers.attention", SimpleNamespace(mla_attention=mla))
         native_mla = "vllm.v1.attention.backends.mla.triton_mla.TritonMLABackend"
         local.setattr(RocmPlatform, "get_attn_backend_cls", classmethod(lambda *args: native_mla))
         local.setattr(bridge, "_installed_vllm_version", lambda: "0.36.0")
@@ -646,79 +672,92 @@ def test_import_and_install_do_not_eagerly_import_vllm():
     assert result.returncode == 0, result.stderr
 
 
-def _install_with_fake_custom_ops(monkeypatch):
+def test_missing_sgl_kernel_preserves_vllm_rms_operators(monkeypatch):
     fake_vllm = ModuleType("vllm")
     fake_vllm.__path__ = []
-    custom_ops = ModuleType("vllm._custom_ops")
-    fake_vllm._custom_ops = custom_ops
+    ops = fake_vllm._custom_ops = ModuleType("vllm._custom_ops")
+    plain = ops.rms_norm = object()
+    fused = ops.fused_add_rms_norm = object()
     monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
-    monkeypatch.setitem(sys.modules, "vllm._custom_ops", custom_ops)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", ops)
+    monkeypatch.setitem(sys.modules, "sgl_kernel", None)
 
-    assert bridge.install_rms_norm_bridge() is True
-    return custom_ops
-
-
-def _rms_reference(value, weight, epsilon):
-    value_fp32 = value.float()
-    return (
-        value_fp32
-        * torch.rsqrt(value_fp32.square().mean(dim=-1, keepdim=True) + epsilon)
-        * weight.float()
-    ).to(value.dtype)
+    assert bridge.install_rms_norm_bridge() is False
+    assert ops.rms_norm is plain
+    assert ops.fused_add_rms_norm is fused
 
 
-def test_plain_rms_norm_preserves_the_vllm_destination_signature(monkeypatch):
-    custom_ops = _install_with_fake_custom_ops(monkeypatch)
-    assert list(inspect.signature(custom_ops.rms_norm).parameters) == [
-        "out", "input", "weight", "epsilon"
-    ]
-    value = torch.tensor([[1.0, -2.0, 3.0, -4.0]], dtype=torch.float32)
-    weight = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=torch.float32)
-    out = torch.empty_like(value)
+@pytest.mark.parametrize("fused", [False, True])
+def test_vllm_core_rms_norm_bf16(fused):
+    """Exercise Core's destination and in-place ABIs on the installed HCU wheel."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires HCU")
+    from vllm import _custom_ops as ops
 
-    result = custom_ops.rms_norm(out, value, weight, 1e-6)
-
-    assert result is None
-    torch.testing.assert_close(out, _rms_reference(value, weight, 1e-6))
-
-
-def test_fused_rms_norm_writes_distinct_destinations(monkeypatch):
-    custom_ops = _install_with_fake_custom_ops(monkeypatch)
-    assert list(inspect.signature(custom_ops.fused_add_rms_norm).parameters) == [
-        "out", "input", "residual_out", "residual", "weight", "epsilon"
-    ]
-    value = torch.tensor([[1.0, 2.0, -1.0, -2.0]], dtype=torch.float32)
-    residual = torch.tensor([[0.5, -0.5, 1.5, -1.5]], dtype=torch.float32)
-    residual_before = residual.clone()
-    residual_out = torch.empty_like(residual)
-    weight = torch.tensor([1.0, 0.5, 1.5, 2.0], dtype=torch.float32)
-    out = torch.empty_like(value)
-    summed = residual_before + value
-
-    result = custom_ops.fused_add_rms_norm(
-        out, value, residual_out, residual, weight, 1e-6
-    )
-
-    assert result is None
-    torch.testing.assert_close(residual, residual_before)
-    torch.testing.assert_close(residual_out, summed)
-    torch.testing.assert_close(out, _rms_reference(summed, weight, 1e-6))
+    value = torch.linspace(-2, 2, 3 * 4096, device="cuda").reshape(3, 4096).bfloat16()
+    weight = torch.linspace(0.5, 1.5, 4096, device=value.device).bfloat16()
+    if fused:
+        # A scalar multiple of the input would mostly cancel under RMSNorm.
+        residual = value.roll(1024, dims=-1).mul_(0.25)
+        summed = value.float() + residual.float()
+        assert ops.fused_add_rms_norm(value, residual, weight, 1e-6) is None
+        torch.testing.assert_close(residual, summed.bfloat16(), rtol=0, atol=0)
+        out = value
+    else:
+        original = value.clone()
+        summed = value.float()
+        out = torch.empty_like(value)
+        assert ops.rms_norm(out, value, weight, 1e-6) is None
+        torch.testing.assert_close(value, original, rtol=0, atol=0)
+    ref = summed * torch.rsqrt(summed.square().mean(dim=-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(out, (ref * weight.float()).bfloat16(), rtol=1e-2, atol=1e-3)
 
 
-def test_fused_rms_norm_supports_aliased_residual_destination(monkeypatch):
-    custom_ops = _install_with_fake_custom_ops(monkeypatch)
-    value = torch.tensor([[1.0, -1.0]], dtype=torch.float32)
-    residual = torch.tensor([[2.0, 4.0]], dtype=torch.float32)
-    weight = torch.ones(2, dtype=torch.float32)
-    out = torch.empty_like(value)
-    summed = residual.clone() + value
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
+@pytest.mark.parametrize("transpose", (False, True))
+@torch.inference_mode()
+def test_core_batch_invariant_gemm_without_custom_ops(monkeypatch, dtype, transpose):
+    """Exercise Core's actual shared-memory allocation on HCU, including graph replay."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires HCU")
+    from importlib.metadata import version
+    from packaging.version import Version
 
-    custom_ops.fused_add_rms_norm(
-        out, value, residual, residual, weight, 1e-6
-    )
+    if Version(version("vllm")).release[:2] != (0, 36):
+        pytest.skip("vLLM 0.36 batch-invariant GEMM contract")
 
-    torch.testing.assert_close(residual, summed)
-    torch.testing.assert_close(out, _rms_reference(summed, weight, 1e-6))
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "0")
+    monkeypatch.delenv("HCU_DISABLE_OPS", raising=False)
+    from vllm.model_executor.determinism import batch_invariant as core
+    from hcu_adapter.bridges import vllm_batch_invariant
+
+    original = core._get_matmul_config
+    try:
+        vllm_batch_invariant.install()
+        # Exact integer dot products before the final output cast.
+        rng = torch.Generator().manual_seed(36)
+        x = torch.randint(-2, 3, (129, 256), generator=rng).float()
+        w = torch.randint(-2, 3, (256, 384), generator=rng).float()
+        a, b = x.to("cuda", dtype), w.to("cuda", dtype)
+        if transpose:
+            b = b.T.contiguous().T
+        expected = (x @ w).to(dtype)
+        full = core.matmul_persistent(a, b)
+        torch.testing.assert_close(full.cpu(), expected, rtol=0, atol=0)
+        if dtype == torch.float32:
+            narrow = core.matmul_persistent(a, b[:, :1].contiguous())
+            torch.testing.assert_close(narrow.cpu(), expected[:, :1], rtol=0, atol=0)
+        small = core.matmul_persistent(a[:5], b)
+        assert torch.equal(small.view(torch.uint8), full[:5].view(torch.uint8))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = core.matmul_persistent(a, b)
+        a.neg_()
+        graph.replay()
+        torch.testing.assert_close(replay.cpu(), -expected, rtol=0, atol=0)
+    finally:
+        core._get_matmul_config = original
 
 
 def test_sglang_calls_vllm_bridge_before_grammar_bridge(monkeypatch):

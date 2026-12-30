@@ -9,6 +9,8 @@ from tools.checkpoint_accuracy import POLICY
 MODES = ("0", "1", "default")
 STEPS = 4
 POSITIONS = 6 * STEPS
+BF16_POLICY = "vllm-bf16-switch-top20-v1"
+SWITCH_LIMIT = POLICY["max_top20_logprob_error"]
 
 # vLLM observation only. Keep the original checkpoint verdict alongside it.
 POLICY_NAME = "vllm-bf16-cpu-fp32-top20-tv-v2"
@@ -48,8 +50,45 @@ def _matches_run(report, requested):
     return effective.get("head_dtype") == expected
 
 
+def complete_bf16(report):
+    """Only the BF16 switch run is admissible for vLLM CI."""
+    if (
+        not isinstance(report, dict)
+        or report.get("policy") != BF16_POLICY
+        or "effective" not in report
+        or not _matches_run(report, {})
+    ):
+        return False
+    items, metrics = report.get("items"), report.get("metrics")
+    expected = {f"{key}-{mode}" for mode in MODES for key in ("bf16", "provider")}
+    if (
+        not isinstance(items, dict) or set(items) != expected
+        or any(v not in ("PASS", "FAIL") for v in items.values())
+        or not isinstance(metrics, dict) or set(metrics) != set(MODES)
+        or report.get("verdict") != ("FAIL" if "FAIL" in items.values() else "PASS")
+    ):
+        return False
+    for mode, row in metrics.items():
+        if not isinstance(row, dict):
+            return False
+        matches, delta = row.get("matches"), row.get("max_switch_logprob_error")
+        hits, operators = row.get("hits"), row.get("operators")
+        if (
+            type(row.get("positions")) is not int or row["positions"] != POSITIONS
+            or type(matches) is not int or not 0 <= matches <= POSITIONS
+            or type(delta) not in (int, float) or not math.isfinite(delta) or delta < 0
+            or (mode == "0" and (matches != POSITIONS or delta != 0))
+            or (items[f"bf16-{mode}"] == "PASS") != (matches == POSITIONS and delta <= SWITCH_LIMIT)
+            or type(operators) is not int or operators < 0
+            or (hits is not None and (type(hits) is not int or hits < 0))
+            or (items[f"provider-{mode}"] == "PASS" and (not operators or hits != int(mode != "0")))
+        ):
+            return False
+    return True
+
+
 def complete(report, *, requested=None):
-    """CI expects the default run. Only the diagnostic CLI opts into overrides."""
+    """Validate a standalone CPU reference report, including historical results."""
     if not isinstance(report, dict) or report.get("policy") != POLICY_NAME:
         return False
     if not _matches_run(report, {} if requested is None else requested):
@@ -102,6 +141,17 @@ def complete(report, *, requested=None):
 
 
 def lines(report):
+    if complete_bf16(report):
+        rows = []
+        for mode, label in zip(MODES, ("关闭（基线）", "开启", "默认")):
+            m = report["metrics"][mode]
+            hits = m["hits"] if m.get("hits") is not None else "无结果"
+            rows.append(
+                f"总控{label} · BF16 同基线 token {m['matches']}/{POSITIONS} · "
+                f"开关 Δlogp {m['max_switch_logprob_error']:.4g} · "
+                f"模型算子 {m['operators']} 类 · 独立 FP8 探针命中 {hits}"
+            )
+        return rows
     # Permit rendering diagnostic evidence without admitting it as default CI.
     requested = report.get("requested") if isinstance(report, dict) else None
     if not complete(report, requested=requested):

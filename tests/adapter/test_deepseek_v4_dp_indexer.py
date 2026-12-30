@@ -197,8 +197,11 @@ def test_tp_c4_graph(monkeypatch, stride, batch, tokens, enabled):
 
     monkeypatch.setattr(core, 'rocm_fp8_paged_mqa_logits', unexpected)
     rows = batch * tokens
-    out = torch.empty(rows, 2560, device='cuda')
-    manager = Namespace(get_simultaneous=lambda *args: (out,))
+    # Core 0.36 reserves both radix TopK scratch and logits. Keep the real
+    # manager alive across warmup, capture and changed-input replays.
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    manager = WorkspaceManager(torch.device('cuda', torch.cuda.current_device()))
     monkeypatch.setattr(core, 'current_workspace_manager', lambda: manager)
     raw = torch.zeros(40, stride, device='cuda', dtype=torch.uint8)
     cache = raw[:, :8448].view(40, 64, 1, 132)

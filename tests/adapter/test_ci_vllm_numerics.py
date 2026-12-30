@@ -3,13 +3,14 @@
 """CPU-only negative controls for the three fresh vLLM Engine trials."""
 
 import json
+import math
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
 from ci import feishu_notify as notify
-from ci.vllm_numerics_report import MODES, POLICY_NAME, STEPS, complete
+from ci.vllm_numerics_report import BF16_POLICY, MODES, POLICY_NAME, STEPS, complete, complete_bf16
 from tools import checkpoint_accuracy as accuracy
 from tools import vllm_numerics as suite
 from tools.vllm_numerics_worker import (
@@ -98,6 +99,10 @@ def test_extract_rejects_incomplete_and_unrelated_responses():
         extract(request, case)
     output.logprobs = [{i: SimpleNamespace(logprob=-4.) for i in range(20)}] * STEPS
     with pytest.raises(ValueError, match="missing top20"):
+        extract(request, case)
+    output.token_ids = [19] * STEPS
+    output.logprobs[-1] = {i: SimpleNamespace(logprob=-2.9) for i in range(20)}
+    with pytest.raises(ValueError, match="top20 probability mass exceeds one"):
         extract(request, case)
 
 
@@ -201,7 +206,7 @@ def test_accuracy_and_provider_can_fail_independently():
     assert detail["1"]["first_difference_vs_off"]["context-512"] is None
 
 
-def test_common_tail_drift_keeps_v1_failure_and_warns_without_hiding_switch_regression():
+def test_common_tail_drift_keeps_diagnostic_v1_failure_out_of_ci():
     cases, runs, ref = evidence()
     for run in runs.values():
         last = run["rows"][0]["top20"][0]
@@ -214,7 +219,7 @@ def test_common_tail_drift_keeps_v1_failure_and_warns_without_hiding_switch_regr
     report = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": "PASS"}
     needs = {"vllm-numerics": {"result": "success", "outputs": {"summary": json.dumps(report)}}}
     states = notify.job_results(needs)
-    assert notify.overall(states, needs)[1] == "orange"
+    assert notify.overall(states, needs)[1] == "red"
     assert notify.overall({**states, "l2": "failure"}, needs)[1] == "red"
     assert complete(report)
     metrics["1"]["v1"] = "PASS"
@@ -353,7 +358,7 @@ def test_switch_off_leak_and_silent_fallback_are_rejected():
         assert not suite.check_provider(record)
 
 
-def test_card_does_not_accept_partial_evidence():
+def test_cpu_diagnostics_are_never_ci_evidence():
     cases, runs, ref = evidence()
     items, metrics, _ = suite.evaluate(cases, runs, lambda p, t: ref)
     good = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": "PASS"}
@@ -384,11 +389,81 @@ def test_card_does_not_accept_partial_evidence():
         states = notify.job_results(needs)
         status = notify.overall(states, needs)
         assert complete(report) == (change == "none")
-        assert status[1] == ("green" if change == "none" else "red")
+        assert status[1] == "red"
         card = json.dumps(notify.build_card(needs, states, *status), ensure_ascii=False)
         if change == "none":
             assert card.count("FP32 Top1 24/24") == 3
             assert "最大 JSD" in card
+
+
+def test_bf16_switch_compares_all_positions_and_checks_providers():
+    cases, runs, _ = evidence()
+    assert suite.parse_args(["--device", "0", "--out", "results", "--bf16-switch"]).bf16_switch
+    with pytest.raises(SystemExit):
+        suite.parse_args(["--device", "0", "--out", "r", "--bf16-switch", "--attention-backend", "FLASH_ATTN"])
+    items, metrics, _ = suite.evaluate_bf16(cases, runs)
+    good = {
+        "policy": BF16_POLICY, "items": items, "metrics": metrics, "verdict": "PASS",
+        "requested": {}, "diagnostic": False,
+        "effective": {"attention_backend": "TRITON_ATTN", "dtype": "bfloat16", "head_dtype": "bfloat16"},
+    }
+    assert complete_bf16(good)
+    assert set(items) == {f"{prefix}-{mode}" for prefix in ("bf16", "provider") for mode in MODES}
+    for field, bad in (("hits", 0), ("operators", 0), ("matches", 23), ("positions", 23),
+                       ("max_switch_logprob_error", float("nan")), ("max_switch_logprob_error", 0.151)):
+        report = deepcopy(good)
+        report["metrics"]["default"][field] = bad
+        assert not complete_bf16(report)
+    for field, bad in (("dtype", "float32"), ("head_dtype", "float32"), ("attention_backend", "")):
+        report = deepcopy(good)
+        report["effective"][field] = bad
+        assert not complete_bf16(report)
+    runs["1"]["rows"][2]["top20"][1][0] = (-0.8, 31)
+    runs["default"]["quant_probe"]["lightop_hits"] = 0
+    items, metrics, _ = suite.evaluate_bf16(cases, runs)
+    assert {k for k, v in items.items() if v == "FAIL"} == {"bf16-1", "provider-default"}
+    assert metrics["1"]["matches"] == 24
+    runs["default"]["rows"][2]["top20"][1].pop()
+    with pytest.raises(ValueError, match="top20"):
+        suite.evaluate_bf16(cases, runs)
+
+
+@pytest.mark.parametrize("modes", [("0",), ("1",), ("default",), MODES])
+def test_bf16_switch_rejects_excess_top20_mass_even_for_agreeing_modes(modes):
+    cases, runs, _ = evidence()
+    for mode in modes:
+        top = runs[mode]["rows"][0]["top20"]
+        top[0] = [(lp + 0.1, token) for lp, token in top[0]]
+        assert max(lp for lp, _ in top[0]) < 0
+    with pytest.raises(ValueError, match="top20 probability mass exceeds one"):
+        suite.evaluate_bf16(cases, runs)
+
+
+@pytest.mark.parametrize("mass", [0.6, 1.0000099, 1.0000101])
+def test_bf16_switch_checks_last_position_but_allows_a_tail_and_roundoff(mass):
+    cases, runs, _ = evidence()
+    for run in runs.values():
+        row = run["rows"][-1]
+        row["top20"][-1] = [(math.log(mass / 20), i) for i in range(12, 32)]
+    if mass > 1.00001:
+        with pytest.raises(ValueError, match="top20 probability mass exceeds one"):
+            suite.evaluate_bf16(cases, runs)
+    else:
+        items, _, _ = suite.evaluate_bf16(cases, runs)
+        assert set(items.values()) == {"PASS"}
+
+
+def test_bf16_switch_rejects_different_greedy_tokens_even_on_ties():
+    cases, runs, _ = evidence()
+    for run in runs.values():
+        top = run["rows"][0]["top20"][0]
+        tied = math.log((math.exp(top[0][0]) + math.exp(top[1][0])) / 2)
+        top[:2] = [(tied, 31), (tied, 30)]
+    runs["1"]["rows"][0]["token_ids"][0] = 30
+    items, metrics, details = suite.evaluate_bf16(cases, runs)
+    assert metrics["1"]["max_switch_logprob_error"] == 0
+    assert items["bf16-1"] == "FAIL"
+    assert details["1"][0]["first_difference_vs_off"] == 0
 
 
 def test_capture_alone_or_identical_stale_modes_cannot_pass():

@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -44,7 +45,7 @@ JOBS = [
     ("vllm-comm", "vLLM 双卡通信"),
     ("vllm-readiness", "vLLM 启动与图模式"),
     ("vllm-observe", "vLLM 模型观察"),
-    ("vllm-numerics", "vLLM 精度与算子"),
+    ("vllm-numerics", "vLLM BF16 开关一致性与算子"),
     ("vllm-parallel", "vLLM TP2 / EP2 / PP3"),
 ]
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⏭️"}
@@ -54,6 +55,10 @@ GATES = [
     ("G3-precision", "精度"),
     ("G4-long", "长文"),
 ]
+VLLM_L2_EXTRA_GATES = (
+    "G5-graph", "MTP", "sampling", "tools", "probe-logprobs",
+    "prefix-cache", "prefix-extension", "prefix-boundaries", "prefix-suffixes",
+)
 TRIGGER = {"schedule": "定时任务", "workflow_dispatch": "手动触发"}
 VLLM_L15_STAGES = {
     "setup": "准备阶段未完成，测试未执行",
@@ -118,7 +123,7 @@ def job_results(needs):
             if (not isinstance(items, dict) or not items or report.get("verdict") != "PASS"
                     or any(item != "PASS" for item in items.values())):
                 state = "failure"
-            elif jid == "vllm-numerics" and not numerics.complete(report):
+            elif jid == "vllm-numerics" and not numerics.complete_bf16(report):
                 state = "failure"
             elif jid == "vllm-parallel":
                 models = model_results(needs[jid]["outputs"], jid)
@@ -131,7 +136,6 @@ def job_results(needs):
 
 def overall(results, needs=None):
     # observe affects job exit status, never the meaning of recorded failures.
-    v1_failure = False
     for jid, value in (needs or {}).items():
         outputs = value.get("outputs", {})
         for key in ("summary", "models"):
@@ -144,8 +148,6 @@ def overall(results, needs=None):
             items = artifact.get("items", {})
             if artifact.get("verdict") == "FAIL" or (isinstance(items, dict) and "FAIL" in items.values()):
                 return "存在失败", "red"
-            if jid == "vllm-numerics" and key == "summary" and numerics.complete(artifact):
-                v1_failure = any(m["v1"] == "FAIL" for m in artifact["metrics"].values())
             if key == "models" and any(isinstance(gates, dict) and "FAIL" in gates.values()
                                        for gates in artifact.values()):
                 return "存在失败", "red"
@@ -157,8 +159,6 @@ def overall(results, needs=None):
     if "failure" in states or "cancelled" in states:
         return "存在失败", "red"
     if states - {"skipped"} == {"success"}:
-        if v1_failure and results.get("vllm-numerics") == "success":
-            return "vLLM V2 通过，V1 精度超限", "orange"
         return ("已执行车道通过" if "skipped" in states else "全部通过"), "green"
     return "未完整执行", "grey"
 
@@ -173,6 +173,9 @@ def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
     lines = [f"**{label} 判定**"]
     for mid in order:
         gates = models.get(mid) or {}
+        # Both the manual selection and the report can supply lark_md content.
+        if jid == "vllm-l2" and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}(?::(?:graphs|rust|frontends))?", mid):
+            mid = "无效模型 ID"
         if not isinstance(gates, dict) or not gates:
             lines.append(f"**{mid}** — 未执行（无 result 文件）")
             continue
@@ -190,6 +193,11 @@ def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
             else:
                 # 文件被 judge_model 截断或 G1 之后就中断时会缺门
                 parts.append(f"{gate_label} ⏭️")
+        if jid == "vllm-l2":
+            failed = {key for key, state in gates.items() if state == "FAIL"} - dict(GATES).keys()
+            parts.extend(f"{key} ❌" for key in VLLM_L2_EXTRA_GATES if key in failed)
+            if failed.difference(VLLM_L2_EXTRA_GATES):
+                parts.append("其他门禁 ❌")
         lines.append(f"**{mid}**  " + "  ".join(parts))
     if jid == "vllm-parallel":
         try:

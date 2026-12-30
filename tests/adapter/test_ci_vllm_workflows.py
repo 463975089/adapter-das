@@ -24,6 +24,323 @@ PP_VARIANTS = tuple(fmt + suffix for fmt in ("bf16", "fp8", "w4a8", "slimquant")
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_daily_image_matches_the_existing_publisher(self):
+        import yaml
+        from ci.vllm_runtime_check import daily_image
+        target = json.loads((ROOT / "ci/line_card.json").read_text(encoding="utf-8"))["targets"]["vllm"]
+        publisher = yaml.safe_load((ROOT / ".github/workflows/nightly-image.yml").read_text(encoding="utf-8"))
+        build = publisher["jobs"]["build-image"]
+        namespace = build["env"]["IMAGE_NAMESPACE"]
+        self.assertEqual(target["image_repository"], namespace + "/vllm")
+        self.assertIn('LATEST_TAG="${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}:${IMAGE_VERSION}-latest"',
+                      next(s["run"] for s in build["steps"] if s.get("name") == "Build and push"))
+        for version in (target["version"], "1.2.3"):
+            with self.subTest(version=version):
+                self.assertEqual(daily_image("registry.example:5000", dict(target, version=version)),
+                                 f"registry.example:5000/{namespace}/vllm:{version}-latest")
+
+    def test_daily_image_rejects_malformed_inputs(self):
+        from ci.vllm_runtime_check import daily_image
+        target = dict(version="1.2.3", image_repository="ci/vllm")
+        for registry, config in [("", target), ("wrong/path", target),
+                                 ("registry", dict(target, version="1.2.3\nother=x")),
+                                 ("registry", dict(target, image_repository="ci/sglang"))]:
+            with self.assertRaises(ValueError):
+                daily_image(registry, config)
+
+    def test_vllm_jobs_use_the_core_image_and_isolate_discovery(self):
+        import yaml
+        for name in ("hcu-nightly-test", "pr-hcu-test"):
+            path = ROOT / f".github/workflows/{name}.yml"
+            jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+            read = next(s for s in jobs["image"]["steps"] if s.get("id") == "read")
+            self.assertEqual(read["run"].count("python3 -ISB ci/vllm_runtime_check.py --image"), 1)
+            sglang = next(s for s in jobs["image"]["steps"] if s.get("id") == "sglang_image")
+            self.assertNotIn("ci_docker_image", read["run"])
+            self.assertNotIn("GH_TOKEN", sglang.get("env", {}))
+            self.assertIn("ci/ci_docker_image", sglang["run"])
+            if name == "hcu-nightly-test":
+                self.assertEqual(sglang["if"], jobs["l15"]["if"])
+                self.assertEqual(read["if"], jobs["vllm-build"]["if"])
+            else:
+                self.assertIn("!startsWith(inputs.lane, 'vllm')", sglang["if"])
+                self.assertIn("inputs.lane == 'all'", read["if"])
+                self.assertIn('"ci-all"', read["if"])
+            self.assertEqual(read["env"]["HARBOR_SITE"], "${{ vars.HARBOR_SITE }}")
+            self.assertNotIn("actions", jobs["image"].get("permissions", {}))
+            self.assertNotIn("GH_TOKEN", read["env"])
+            self.assertNotIn("gh api", read["run"])
+            self.assertIn("vllm_image", jobs["image"]["outputs"])
+            for key, job in jobs.items():
+                if key.startswith("vllm-"):
+                    spec = job.get("container", job.get("with", {}))
+                    self.assertEqual(spec["image"], "${{ needs.image.outputs.vllm_image }}", key)
+                elif key in ("l1", "l15", "l2"):
+                    self.assertEqual(job["container"]["image"], "${{ needs.image.outputs.image }}")
+                code = "\n".join(s.get("run", "") for s in job.get("steps", []))
+                self.assertEqual("pip uninstall -y hcu-vllm-das-plugin" in code,
+                                 key == "vllm-lane")
+            if name == "hcu-nightly-test":
+                steps = str(jobs["vllm-build"]["steps"])
+                self.assertLess(steps.index("vllm_runtime_check.py"), steps.index("packaging/build.sh"))
+
+    def test_core_image_preflight_fails_before_inventory(self):
+        from ci import vllm_runtime_check as guard
+        dist = mock.Mock(version="0.36.0+dtk2610.torch2130")
+        dist.locate_file.return_value = ROOT / "vllm"
+        spec = mock.Mock(origin=ROOT / "vllm/__init__.py")
+        with mock.patch.object(guard.metadata, "distribution", return_value=dist) as find, \
+                mock.patch.object(guard.util, "find_spec", return_value=spec):
+            guard.verify("0.36.0")
+            with self.assertRaisesRegex(SystemExit, "Wrong vLLM"):
+                guard.verify("0.33.0")
+            spec.origin = ROOT / "other/vllm/__init__.py"
+            with self.assertRaisesRegex(SystemExit, "import does not resolve"):
+                guard.verify("0.36.0")
+            find.side_effect = guard.metadata.PackageNotFoundError("vllm")
+            with self.assertRaisesRegex(SystemExit, "Missing vLLM"):
+                guard.verify("0.36.0")
+
+    def test_vllm_l2_card_names_failed_extra_gates_safely(self):
+        from ci import feishu_notify as notify
+
+        model = "q4-ple-w8a8:rust"
+        attack = "[bad](https://invalid)<at>all</at>"
+        gates = dict.fromkeys((key for key, _ in notify.GATES), "PASS")
+        gates.update({"MTP": "FAIL", "G5-graph": "FAIL", "tools": "PASS", attack: "FAIL"})
+        outputs = {"models": json.dumps({model: gates, attack: {"G1-launch": "FAIL"}})}
+        needs = {jid: {"outputs": outputs} for jid in ("l2", "vllm-l2")}
+        for order in ("", f"{model} {attack} **spoof**"):
+            with self.subTest(order=order), mock.patch.dict(os.environ, VLLM_L2_MODELS=order):
+                card = notify.l2_markdown(needs, "vllm-l2", "vLLM", "VLLM_L2_MODELS")
+                self.assertIn(f"**{model}**  启动 ✅  生成 ✅  精度 ✅  长文 ✅", card)
+                self.assertIn("MTP ❌", card)
+                self.assertIn("G5-graph ❌", card)
+                self.assertEqual(card.count("其他门禁 ❌"), 1)
+                self.assertIn("**无效模型 ID**  启动 ❌", card)
+                for unsafe in ("tools", "[bad]", "<at>", "spoof"):
+                    self.assertNotIn(unsafe, card)
+        with mock.patch.dict(os.environ, L2_MODELS=model):
+            self.assertNotIn("❌", notify.l2_markdown(needs))
+
+    def plan_models(self, selection):
+        steps = self.validation_steps()
+        plan = next(s for s in steps if s.get("id") == "l2_plan")
+        self.assertEqual(plan["if"], "github.event_name == 'workflow_dispatch' && inputs.suite == 'models'")
+        self.assertTrue(plan["run"].startswith('python3 -I -S - <<\'PY\' >> "$GITHUB_OUTPUT"\n'))
+        self.assertNotIn("from tools", plan["run"])
+        self.assertEqual(plan["env"]["MODEL_IDS"], "${{ inputs.models }}")
+        self.assertLess(steps.index(plan), next(i for i, step in enumerate(steps)
+                                               if "tools.hcu_ci_preflight" in step.get("run", "")))
+        script = plan["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "env"
+            path.touch()
+            env = dict(os.environ, MODEL_IDS=selection, GITHUB_ENV=str(path))
+            raw = subprocess.check_output([sys.executable, "-I", "-S", "-c", script], env=env,
+                                          cwd=ROOT, text=True, stderr=subprocess.PIPE, timeout=10)
+            return dict(line.split("=", 1) for line in path.read_text().splitlines()), raw.strip()
+
+    def test_manual_qwen_rejects_invalid_selections(self):
+        self.assertEqual(self.plan_models("q25-05b q3-32b q3-30b-a3b"), ({}, ""))
+        for value in ("", "unknown", "q3-32b q3-32b", "q38-27b-fp8", "q38-next-int8:bad",
+                      "q4-ple-w4a8 q3-32b", "q3-32b\nq4-ple-w4a8", "q4-ple-w8a8 --manifest other",
+                      "q4-ple-w4a8 q38-next-int8", "q3-32b:graphs", "--devices 0,1,2,3"):
+            with self.subTest(value=value), self.assertRaises(subprocess.CalledProcessError):
+                self.plan_models(value)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_manual_qwen_modes_and_reservation(self):
+        steps = self.validation_steps()
+        step = next(s for s in steps if s.get("name") == "vLLM L2 real server suite")
+        check = next(s for s in steps if s.get("name") == "Validate suite and reserved device")
+        for stage in (step, check, next(s for s in steps if s.get("id") == "summary")):
+            self.assertEqual(stage["env"]["QWEN_DEVICES"], "${{ steps.l2_plan.outputs.devices }}")
+        stub = 'python3() { printf "%s\\n" "$@"; }\n'
+        for model in ("q38-27b-bf16", "q38-27b-prefix", "q38-27b-int8",
+                      "q4-ple-w4a8", "q4-ple-w8a8", "q38-next-int8",
+                      "q4-ple-w4a8-tp-aiter", "q4-ple-w8a8-tp-aiter", "q4-ple-fp8-tp-aiter",
+                      "q38-next-int8-tp-aiter", "q38-next-fp8-tp-aiter"):
+            devices = "0,1,2,3" if model.startswith("q38-next-") else "0,1"
+            suffix = {"q38-27b-prefix": ":graphs", "q4-ple-w4a8": ":frontends",
+                      "q4-ple-w8a8": ":rust", "q38-next-int8": ":rust"}.get(model, "")
+            masks, output = self.plan_models(model + suffix)
+            self.assertEqual(masks, {"HIP_VISIBLE_DEVICES": devices, "CUDA_VISIBLE_DEVICES": devices})
+            self.assertEqual(output, "devices=" + devices)
+            env = dict(os.environ, **masks, QWEN_DEVICES=devices, MODEL_IDS=model + suffix, NIGHTLY="1", SUITE="models",
+                       WEIGHT_LOADING="", HCU_VLLM_MODEL_ROOT="/model", COMPARE_FRONTENDS="false",
+                       COMPARE_GRAPHS="false" if suffix in (":graphs", ":rust") else "true")
+            argv = ["bash", "-eu", "-c", stub + step["run"]]
+            preflight = ["bash", "-eu", "-c", stub + check["run"]]
+            self.assertEqual(subprocess.check_output(preflight, env=env, text=True).splitlines(),
+                             ["-m", "tools.hcu_ci_preflight", "--devices", devices, "--wait-for-release"])
+            command = subprocess.check_output(argv, env=env, text=True).splitlines()
+            mode = ["--compare-frontends"] if suffix == ":frontends" else ["--compare-graphs", "--probe-logprobs"]
+            if suffix != ":frontends":
+                mode.extend(["--graph-frontend", "rust" if suffix == ":rust" else "python"])
+            self.assertEqual(command, ["-m", "tools.vllm_model_suite", "--devices", devices,
+                                       "--out", "results/vllm-l2", "--model-root", "/model",
+                                       "--manifest", "tests/manifests/vllm_qwen_mtp_v036.json",
+                                       "--startup-timeout", "3600", *mode, model])
+        for key in masks:
+            for command in (preflight, argv):
+                self.assertNotEqual(subprocess.run(command, env=dict(env, **{key: "0"})).returncode, 0)
+
+    def test_aiter_tp_requires_matching_plugin_and_inventory_in_every_mode(self):
+        from ci.vllm_l2_report import check_summary
+
+        model = "q4-ple-w4a8-tp-aiter"
+        for mode in ("graphs", "rust", "frontends"):
+            request = f"{model}:{mode}"
+            arms = ("python", "rust") if mode == "frontends" else ("eager", "default")
+            gates = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long",
+                                   "MTP", "tools", "prefix-cache", "aiter-experts"), "PASS")
+            if mode != "frontends":
+                gates.update({"G5-graph": "PASS", "probe-logprobs": "PASS"})
+            packages = {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0+git.1"}
+            report = dict(items={model: "PASS"}, models={model: gates}, verdict="PASS",
+                          packages=packages, probe_logprobs=True,
+                          graph_frontend="rust" if mode == "rust" else "python",
+                          placements={model: {arm: dict(devices=[0, 1], tp=2, enable_expert_parallel=False,
+                                                       architectures=["gfx936"] * 2) for arm in arms}})
+            with self.subTest(mode=mode):
+                self.assertTrue(check_summary(report, request, "0,1"))
+                self.assertFalse(check_summary(dict(report, packages={"vllm": "0.36.0"}), request, "0,1"))
+                for arm in arms:
+                    placement = report["placements"][model][arm]
+                    for changes in (dict(tp=4), dict(tp=2.0), dict(enable_expert_parallel=True),
+                                    dict(enable_expert_parallel=0), dict(devices=[0, 0])):
+                        with mock.patch.dict(placement, changes):
+                            self.assertFalse(check_summary(report, request, "0,1"))
+                    for key in ("tp", "enable_expert_parallel"):
+                        with mock.patch.dict(placement):
+                            del placement[key]
+                            self.assertFalse(check_summary(report, request, "0,1"))
+                gates.pop("aiter-experts")
+                self.assertFalse(check_summary(report, request, "0,1"))
+
+    def test_manual_l2_report_requires_opt_in_and_fp8_weight_placement(self):
+        from ci.vllm_l2_report import check_summary
+
+        for model, tp in (("q38-27b-fp8", 2), ("q4-ple-fp8-tp-aiter", 2), ("q38-next-fp8-tp-aiter", 4)):
+            devices = list(range(tp))
+            mask = ",".join(map(str, devices))
+            gates = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long",
+                                   "MTP", "tools", "prefix-cache", "aiter-experts"), "PASS")
+            arms = {arm: dict(devices=devices, tp=tp, enable_expert_parallel=False,
+                              fp8_weights=True, architectures=["gfx938"] * tp) for arm in ("python", "rust")}
+            report = dict(items={model: "PASS"}, models={model: gates}, verdict="PASS",
+                          packages={"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0"},
+                          placements={model: arms})
+            request = model + ":frontends"
+            with self.subTest(model=model):
+                if model == "q38-27b-fp8":
+                    self.assertFalse(check_summary(report, request, mask))
+                    continue
+                self.assertTrue(check_summary(report, request, mask))
+                for arm in arms.values():
+                    for change in (dict(fp8_weights=False), dict(fp8_weights=1), dict(architectures=None),
+                                   dict(architectures=["gfx938"] * (tp - 1)),
+                                   dict(architectures=["gfx938"] * (tp - 1) + ["gfx936"])):
+                        with mock.patch.dict(arm, change):
+                            self.assertFalse(check_summary(report, request, mask))
+                # A matching pair of duplicate device lists is not a TP reservation.
+                with mock.patch.dict(arms["python"], devices=[0] * tp), mock.patch.dict(
+                    arms["rust"], devices=[0] * tp
+                ):
+                    self.assertFalse(check_summary(report, request, ",".join(["0"] * tp)))
+
+    def test_manual_qwen_notification_preserves_raw_evidence(self):
+        from ci import feishu_notify as notify
+
+        model = "q4-ple-w8a8"
+        request = model + ":frontends"
+        gates = {"G1-launch": "PASS", "MTP": "FAIL"}
+        result = {"items": {model: "FAIL"}, "models": {model: gates}, "verdict": "FAIL"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "results/vllm-l2"
+            root.mkdir(parents=True)
+            (root / "summary.json").write_text(json.dumps(result))
+            outputs = self.summarize(self.validation_steps(), temp, "models", "failure",
+                                     MODEL_IDS=request, QWEN_DEVICES="0,1")
+        self.assertEqual(json.loads(outputs["summary"]), result)
+        self.assertEqual(json.loads(outputs["models"]), {request: gates})
+        needs = {"vllm-l2": {"result": "failure", "outputs": outputs}}
+        with mock.patch.dict(os.environ, VLLM_L2_MODELS=request):
+            card = notify.l2_markdown(needs, "vllm-l2", "vLLM", "VLLM_L2_MODELS")
+        self.assertIn(request, card)
+        self.assertNotIn("未执行", card)
+        self.assertEqual(notify.overall(notify.job_results(needs), needs)[1], "red")
+
+    def test_default_nightly_l2_requires_the_manifest_gates_and_both_arms(self):
+        from ci.vllm_l2_report import check_summary
+
+        ids = "q25-05b q3-32b q3-30b-a3b"
+        passed = dict.fromkeys(ids.split(), "PASS")
+        base = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long"), "PASS")
+        report = {"verdict": "PASS", "items": passed, "models": {mid: dict(base) for mid in passed},
+                  "packages": {"vllm": "0.36.0+dtk2610.torch2130"}}
+        self.assertFalse(check_summary(report, ids, ""))
+        report.update(probe_logprobs=True, placements={
+            mid: {"eager": {"devices": [0]}, "default": {"devices": [0]}} for mid in passed})
+        for gates in report["models"].values():
+            gates.update({"G5-graph": "PASS", "probe-logprobs": "PASS"})
+        self.assertFalse(check_summary(report, ids, ""))
+        report["models"]["q25-05b"]["sampling"] = "PASS"
+        self.assertTrue(check_summary(report, ids, ""))
+        plugin = "hcu-vllm-das-plugin"
+        mixed = {"vllm": "0.36.0", plugin: "0.33.0"}
+        for packages in (None, {}, [], {"vllm": None}, {"vllm": "0.33.0"}, mixed,
+                         {**mixed, plugin: None}, {"vllm": "0.36.0+"}, {"vllm": "0.36.0rc1"}):
+            with self.subTest(packages=packages):
+                self.assertFalse(check_summary(dict(report, packages=packages), ids, ""))
+        self.assertTrue(check_summary(dict(report, packages={**mixed, plugin: "0.36.0+local.4"}), ids, ""))
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "results/vllm-l2/summary.json"
+            p.parent.mkdir(parents=True)
+            p.write_text(json.dumps(report))
+            outputs = self.summarize(self.validation_steps(), temp, "models", "success",
+                                     MODEL_IDS=ids, L2_PAIR="graphs", NIGHTLY="1")
+            self.assertEqual(json.loads(outputs["summary"]), report)
+        report["placements"]["q3-32b"]["default"]["devices"] = [1]
+        self.assertFalse(check_summary(report, ids, ""))
+        report["placements"]["q3-32b"]["default"]["devices"] = [0]
+        del report["models"]["q3-32b"]["G5-graph"]
+        self.assertFalse(check_summary(report, ids, ""))
+
+    def test_l2_rejects_stale_or_missing_evidence_after_successful_step(self):
+        model = "q4-ple-w4a8"
+        steps = self.validation_steps()
+        summary = next(s for s in steps if s.get("id") == "summary")
+        self.assertIn("steps.l2_models.outcome", summary["env"]["OUTCOME"])
+        gates = dict.fromkeys(("G1-launch", "G2-generation", "G3-precision", "G4-long",
+                               "MTP", "tools", "prefix-cache", "G5-graph", "probe-logprobs"), "PASS")
+        placements = dict.fromkeys(("eager", "default"), {"devices": [0, 1]})
+        result = {"items": {model: "PASS"}, "models": {model: gates}, "verdict": "PASS",
+                  "packages": {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.36.0+git.1"},
+                  "placements": {model: placements}, "graph_frontend": "rust", "probe_logprobs": True}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "results/vllm-l2/summary.json"
+            path.parent.mkdir(parents=True)
+            for changes in (None, {"graph_frontend": "python"}, {"probe_logprobs": False},
+                            {"packages": {"vllm": "0.33.0", "hcu-vllm-das-plugin": "0.33.0"}},
+                            {"packages": {"vllm": "0.36.0", "hcu-vllm-das-plugin": "0.33.0"}},
+                            {"packages": {}},
+                            {"items": {"stale": "PASS"}}, {"placements": {model: {"default": {}}}},
+                            {"models": {model: dict(gates, MTP="FAIL")}},
+                            {"models": {model: {k: v for k, v in gates.items() if k != "G5-graph"}}}):
+                if changes is not None:
+                    path.write_text(json.dumps(dict(result, **changes)))
+                with self.subTest(changes=changes), self.assertRaises(subprocess.CalledProcessError):
+                    self.summarize(steps, temp, "models", "success", MODEL_IDS=model + ":rust", QWEN_DEVICES="0,1")
+            path.write_text(json.dumps(result))
+            outputs = self.summarize(steps, temp, "models", "success", MODEL_IDS=model + ":rust", QWEN_DEVICES="0,1")
+            self.assertEqual(json.loads(outputs["summary"]), result)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.summarize(steps, temp, "models", "success", MODEL_IDS=model + ":frontends", QWEN_DEVICES="0,1")
+            outputs = self.summarize(steps, temp, "models", "failure", MODEL_IDS=model + ":rust", QWEN_DEVICES="0,1")
+            self.assertEqual(json.loads(outputs["summary"])["verdict"], "FAIL")
+
     def test_only_nightly_graph_pairs_replay_logprobs(self):
         import yaml
 
@@ -182,17 +499,31 @@ class WorkflowTests(unittest.TestCase):
             daemon = dict(command=["vllm", "preload", "--model", *common, "--weight-cache-socket-dir", "/tmp/pc"],
                           pid=100, exit_code=143, identities=[[1, 2, 3], [1, 3, 4]])
             report = dict(tp=2, model=model, devices=["0", "1"], architectures=["gfx936"] * 2,
+                          packages={"vllm": "0.36.0+dtk2610"},
                           verdict="PASS", sockets=sockets, daemon=daemon, clients=[])
-            (directory / "daemon.log").write_text("Weight cache daemon READY: node 0/1 serving 2 daemon(s)\n"
-                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets)))
+            daemon_log = directory / "daemon.log"
+            daemon_log.write_text("(MainProcess pid=100) Weight cache daemon READY: node 0/1 serving 2 daemon(s) in /tmp/pc\n"
+                + "".join(f"Weight cache target daemon rank {i} serving on {p}\n" for i, p in enumerate(sockets))
+                + "".join(f"Weight cache target daemon rank {k} sent 430 storages (+35 aliases) to engine\n"
+                          for k in (0, 1)))
             for i in (1, 2):
                 name = f"ipc-pc-{i}"
                 ranks = {str(k): dict(pid=10*i+k, tensors=436) for k in (0, 1)}
                 command = ["vllm", "serve", *common, "--served-model-name", name, "--load-format", "ipc_cache",
+                           "--host", "127.0.0.1", "--port", str(8010 + i), "--max-num-seqs", "64",
                            "--model-loader-extra-config", json.dumps({"socket_dir": "/tmp/pc", "fallback": False})]
                 report["clients"].append(dict(model=name, command=command, pid=100+i, exit_code=0,
+                                               shutdown=dict(returncode=0, escalation=None, nanobind_leak=False,
+                                                             device_fault=False),
                                                ranks=ranks, answer="4"))
-                (directory / f"client{i}.log").write_text("".join(
+                args = dict(model_tag=model, model=model, served_model_name=[name], tensor_parallel_size=2,
+                            load_format="ipc_cache", model_loader_extra_config=json.loads(command[-1]),
+                            host="127.0.0.1", port=8010 + i, dtype="bfloat16", max_num_seqs=64)
+                (directory / f"client{i}.log").write_text(
+                    f"(APIServer pid={100+i}) INFO [startup.py:96] non-default args: {args!r}\n"
+                    f"(EngineCore pid={200+i}) Initializing a V1 LLM engine (v0.36.0+dtk2610) with config: "
+                    f"model={model!r}, dtype=torch.bfloat16, load_format=ipc_cache, tensor_parallel_size=2, "
+                    f"served_model_name={name}, enable_prefix_caching=True\n" + "".join(
                     f"(Worker_TP{k} pid={10*i+k}) INFO Mapped 436 tensors from the weight cache daemon "
                     "via zero-copy sharing\n" for k in (0, 1)))
             child = directory / "summary.json"
@@ -202,6 +533,7 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "failure", **env)
             for fault in ("fallback", "wrong-rank", "missing-client", "wrong-devices", "wrong-answer",
+                          "sigterm", "missing-shutdown", "old-core", "old-plugin", "shutdown-timeout",
                           "duplicate-daemon-socket", "bad-identity", "wrong-dtype", "failed-exit", "missing-summary"):
                 bad = json.loads(json.dumps(report))
                 second = bad["clients"][1]
@@ -223,12 +555,43 @@ class WorkflowTests(unittest.TestCase):
                     second["command"][second["command"].index("--dtype") + 1] = "float16"
                 elif fault == "failed-exit":
                     bad["daemon"]["exit_code"] = 1
+                elif fault == "sigterm":
+                    second["exit_code"] = second["shutdown"]["returncode"] = 143
+                elif fault == "missing-shutdown":
+                    del second["shutdown"]
+                elif fault == "old-core":
+                    bad["packages"]["vllm"] = "0.33.0"
+                elif fault == "old-plugin":
+                    bad["packages"]["hcu-vllm-das-plugin"] = "0.33.0"
+                elif fault == "shutdown-timeout":
+                    second["shutdown"]["escalation"] = "worker"
                 child.write_text(json.dumps(bad))
                 if fault == "missing-summary":
                     child.unlink()
                 with self.subTest(fault=fault):
                     self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
             child.write_text(json.dumps(report))
+            for filename, before, after in (
+                ("client2.log", "ipc-pc-2", "ipc-pc-1"),
+                ("client2.log", "pid=102", "pid=101"),
+                ("client2.log", "v0.36.0", "v0.33.0"),
+                ("client2.log", "8012", "8011"),
+                ("client2.log", "load_format=ipc_cache", "load_format=auto"),
+                ("client2.log", "False", "True"),
+                ("client2.log", "model='/models", "model='/other"),
+                ("client2.log", "dtype=torch.bfloat16", "dtype=torch.float16"),
+                ("client2.log", "sharing", "sharing\nnanobind: leaked 4 instances!"),
+                ("daemon.log", "sent 430", "sent 0"),
+                ("daemon.log", "pid=100", "pid=200"),
+                ("daemon.log", "aliases)", "aliases)\nException ignored in atexit callback: finalize"),
+            ):
+                path = directory / filename
+                good = path.read_text()
+                with self.subTest(filename=filename, before=before):
+                    self.assertIn(before, good)
+                    path.write_text(good.replace(before, after, 1))
+                    self.assertEqual(validate_reuse(directory, "/models", "0,1")["verdict"], "FAIL")
+                path.write_text(good)
             (directory / "client2.log").unlink()
             with self.assertRaises(subprocess.CalledProcessError):
                 self.summarize(steps, temp, lane, "success", **env)
@@ -384,50 +747,167 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(mid, ids)
                 self.assertEqual(run.splitlines(), [
                     "-m", "tools.vllm_model_suite", "--manifest", manifest, "--devices", "2,3,6,7",
-                    "--out", env["OUTPUT_DIR"], "--compare-graphs", *(["--model-root", root] if root else []), mid,
+                    "--out", env["OUTPUT_DIR"], "--compare-graphs", "--probe-logprobs",
+                    *(["--model-root", root] if root else []), mid,
                 ])
 
     def test_pp_mtp_rejects_incomplete_and_mislabeled_evidence(self):
+        import hashlib
+
         from ci.vllm_parallel_report import GATES, validate_pp_mtp
+        from tools import vllm_model_suite as suite
+        from tools.vllm_runtime_versions import PLUGIN
 
         for precision in PP_VARIANTS:
             fmt = precision.removesuffix("-rust")
             rust = precision.endswith("-rust")
+            version = "0.36.0+dtk2610.torch2130" if rust else "0.36.0"
             with self.subTest(weights=precision), tempfile.TemporaryDirectory() as tmp:
                 root, lane = Path(tmp), "vllm-pp-mtp-" + precision
                 mid = f"q36-{precision}-pp2-tp2-ep-mtp3"
-                gates = dict.fromkeys((*GATES, "MTP", "G5-graph", "tools"), "PASS")
+                gates = dict.fromkeys((*GATES, "MTP", "G5-graph", "tools", "probe-logprobs"), "PASS")
                 settings = json.loads((ROOT / "tests/manifests/vllm_pp_mtp_v036.json").read_text())
                 config = settings["defaults"]["tool_probe"]
+                profile = {**settings["defaults"], **next(m for m in settings["models"] if m["id"] == mid)}
                 receipt = dict(tool_choice="auto", tool_ok=True, structured_ok=True, reasoning_usage_ok=True,
                                tool_call_count=1, matching_call_count=1, generated_tool_starts=1,
                                finish_reason="tool_calls", presence_penalty=1.5, has_reasoning=True)
-                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates}}
+                summary = {"verdict": "PASS", "items": {mid: "PASS"}, "models": {mid: gates},
+                           "probe_logprobs": True, "packages": {"vllm": version}}
                 case = dict(id=mid, workers=4, tp=2, enable_expert_parallel=True, fp8_weights=fmt == "fp8",
                             weight_format=fmt, rust_requested=rust,
                             tool_probe=config, tools=dict(normal=receipt, stream=dict(receipt, stream=True)),
-                            model_path="/models/q36", model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
+                            model_path="/models/" + profile["path"], model_config_sha256="a" * 64, devices=[0, 1, 2, 3],
+                            graph_probes=[" 3", " 9"],
+                            responses={gate: {"usage": {"prompt_tokens": 9}, "choices": ["ok"]}
+                                       for gate in GATES[1:]},
                             verdict="PASS", runtime={"dtype": "bfloat16", "frontend": "rust" if rust else "python"}, gates=gates,
                             speculation=dict(pp_ranks=[0, 1], drafts=4, draft_tokens=12,
-                                             accepted_tokens=6, accepted_by_position=[3, 2, 1]),
-                            graphs={"dispatches": {"FULL": 4, "PIECEWISE": 2}})
+                                             accepted_tokens=6, accepted_by_position=[3, 2, 1],
+                                             verified_by_position=[4, 4, 4]))
                 for mode in ("eager", "default"):
                     path = root / mid / mode / "result.json"
                     path.parent.mkdir(parents=True)
                     self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
-                    case["command"] = ["--enforce-eager" if mode == "eager" else "--cudagraph-metrics",
-                                       "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"]
-                    if mode == "default" and rust:
-                        case["command"] += ["--worker-extension-cls", "tools.vllm_graph_worker.GraphDispatchWorker"]
-                        case["graphs"]["source"] = "worker_dispatch"
-                    case["served_model_name"] = "ci-" + mode
+                    eager = mode == "eager"
+                    case["graph_services"] = {"eager": f"ci-{mid}-" + "a" * 32, "graph": f"ci-{mid}-" + "b" * 32}
+                    name = case["served_model_name"] = case["graph_services"]["eager" if eager else "graph"]
+                    arm = dict(profile, eager=eager, verify_graphs=True)
+                    case["command"] = suite.server_argv(arm, case["model_path"], 16276, name)
+                    rows = [dict(prompt=p, model=name, finish_reason="stop",
+                                 usage=dict(prompt_tokens=5, completion_tokens=1, total_tokens=6))
+                            for p in suite.GRAPH_PROMPTS]
+                    case["probe_receipts"] = dict(original=rows, replay=rows)
+                    case["probe_logprobs"] = [
+                        [dict(token=t, logprob=-1, top_logprobs={t: -1, "b": -2, "c": -3, "d": -4, "e": -5})]
+                        for t in case["graph_probes"]]
+                    header = (f"Frontend selection: frontend={case['runtime']['frontend']}\n"
+                              + ("Launching Rust frontend\n" if rust else "")
+                              + "[startup.py:96] non-default args: {'tensor_parallel_size': 2, "
+                              "'pipeline_parallel_size': 2, 'enable_expert_parallel': True}\n"
+                              "(Worker_PP0_TP0_EP0 pid=15) INFO Loading model\n"
+                              "(Worker_PP1_TP0_EP0 pid=16) INFO Loading model\n"
+                              "(EngineCore pid=11) INFO 12-28 08:00:00 [core.py:162] "
+                              f"Initializing a V1 LLM engine (v{version}) with config: model={case['model_path']!r}, "
+                              "speculative_config=SpeculativeConfig(method='mtp', num_spec_tokens=3), "
+                              "dtype=torch.bfloat16, tensor_parallel_size=2, pipeline_parallel_size=2, "
+                              f"data_parallel_size=1, decode_context_parallel_size=1, enforce_eager={eager}, "
+                              f"served_model_name={name},\n").encode()
+                    path.with_name("server.log").write_bytes(header)
+                    if mode == "default":
+                        marker = (b"(Worker_PP1_TP0_EP0 pid=16) INFO 12-28 08:01:00 [vllm_graph_worker.py:46] "
+                                  b"HCU worker dispatch dp=0 rank=2 - Mode: FULL_AND_PIECEWISE **CUDAGraph Stats:** "
+                                  if rust else b"- Mode: FULL_AND_PIECEWISE\n**CUDAGraph Stats:**\n")
+                        full = marker + b"| 1 | 1 | 0 | FULL | 1 |\n"
+                        pw = marker + b"| 5 | 8 | 3 | PIECEWISE | 1 |\n"
+                        before = header + b"Graph capturing finished in 2 secs\n" + pw
+                        after = before + full + pw + pw
+                        path.with_name("server.log").write_bytes(after + full)
+                        case["graphs"] = suite.graph_evidence(after.decode())
+                        window = case["probe_graph_window"] = suite.probe_graph_window(before, after, output_rank=2)
                     path.write_text(json.dumps(case))
                 self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS")
-                diagnostic = dict(summary, compilation_config={"backend": "eager"})
-                self.assertEqual(validate_pp_mtp(diagnostic, root, lane)["verdict"], "FAIL")
-                head = dict(summary, hf_overrides={"head_dtype": "float32"})
-                self.assertEqual(validate_pp_mtp(head, root, lane)["verdict"], "FAIL")
+                # Only old Rust receipts may add the no-op immediately before the parser.
+                flag = "--enable-auto-tool-choice"
+                command = case["command"]
+                prefix = command[:-2] if rust else command[:-3]
+                parser = ["--tool-call-parser", config["parser"]]
+                alternate = prefix + ([flag] if rust else []) + parser
+                path.write_text(json.dumps(dict(case, command=alternate)))
+                self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "PASS" if rust else "FAIL")
+                bad_port = command.copy()
+                bad_port[bad_port.index("--port") + 1] = flag
+                for invalid in (bad_port, prefix + [flag, flag] + parser, prefix + parser + [flag],
+                                command[:-2], command[:-1] + ["other"], command + parser):
+                    path.write_text(json.dumps(dict(case, command=invalid)))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                path.write_text(json.dumps(case))
+                paired = dict(summary, packages={"vllm": version, PLUGIN: "0.36.0+dtk2610"})
+                self.assertEqual(validate_pp_mtp(paired, root, lane)["verdict"], "PASS")
+                missing = {k: v for k, v in summary.items() if k != "packages"}
+                self.assertEqual(validate_pp_mtp(missing, root, lane)["verdict"], "FAIL")
+                for packages in (None, {}, {PLUGIN: "0.36.0"}, {"vllm": version, PLUGIN: "0.33.0"}):
+                    self.assertEqual(validate_pp_mtp(dict(summary, packages=packages), root, lane)["verdict"], "FAIL")
+                # Keep log lengths and probe window offsets unchanged. Check each
+                # arm independently, then a matching but obsolete pair of wheels.
+                stale = version.replace("0.36.0", "0.33.0")
+                other = version.replace("2610", "2611") if rust else stale
+                logs = {}
+                for arm in ("eager", "default"):
+                    file = root / mid / arm / "server.log"
+                    logs[file] = file.read_bytes()
+                    file.write_bytes(logs[file].replace(version.encode(), other.encode()))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                    file.write_bytes(logs[file])
+                for file, raw in logs.items():
+                    file.write_bytes(raw.replace(version.encode(), stale.encode()))
+                self.assertEqual(validate_pp_mtp(paired, root, lane)["verdict"], "FAIL")
+                old_summary = dict(summary, packages={"vllm": stale})
+                self.assertEqual(validate_pp_mtp(old_summary, root, lane)["verdict"], "FAIL")
+                for file, raw in logs.items():
+                    file.write_bytes(raw)
+                for change in (dict(probe_logprobs=False), dict(performance_mode="interactivity"),
+                               dict(kernel_config={}), dict(compilation_config={}), dict(hf_overrides={})):
+                    self.assertEqual(validate_pp_mtp(dict(summary, **change), root, lane)["verdict"], "FAIL")
+                for old, new in ((name.encode(), name.replace("-bbbb", "-aaaa").encode()),
+                                 (b"pipeline_parallel_size=2", b"pipeline_parallel_size=1")):
+                    path.with_name("server.log").write_bytes((after + full).replace(old, new))
+                    self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                # A valid graph table and digest with only one of the two original prefills.
+                partial = before + full + pw
+                short = dict(case, graphs=suite.graph_evidence(partial.decode()),
+                             probe_graph_window=suite.probe_graph_window(before, partial, output_rank=2))
+                path.with_name("server.log").write_bytes(partial)
+                path.write_text(json.dumps(short))
+                self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                path.with_name("server.log").write_bytes(after + full)
+                path.write_text(json.dumps(case))
+                if rust:
+                    # A matching raw log and digest from another DP or PP stage
+                    # cannot stand in for the output worker of this TP2/PP2 pair.
+                    for old, wrong in ((b"dp=0 rank=2", b"dp=0 rank=0"),
+                                       (b"dp=0 rank=2", b"dp=7 rank=2"),
+                                       (b"PP1_TP0_EP0 pid=16", b"PP0_TP0_EP0 pid=15"),
+                                       (b"PP1_TP0_EP0 pid=16", b"PP1_TP0_EP0 pid=93")):
+                        bad = header + after[len(header):].replace(old, wrong)
+                        wrong_window = dict(window, sha256=hashlib.sha256(bad[len(before):]).hexdigest())
+                        path.with_name("server.log").write_bytes(bad)
+                        path.write_text(json.dumps(dict(case, probe_graph_window=wrong_window)))
+                        self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
+                    path.with_name("server.log").write_bytes(after + full)
+                    path.write_text(json.dumps(case))
+                path.write_text(json.dumps({key: value for key, value in case.items() if key != "probe_graph_window"}))
+                self.assertEqual(validate_pp_mtp(summary, root, lane)["verdict"], "FAIL")
                 for faults in ({"graphs": dict(case["graphs"], source="api" if rust else "worker_dispatch")},
+                               {"probe_receipts": None}, {"probe_logprobs": []},
+                               {"command": case["command"] + ["--performance-mode", "interactivity"]},
+                               {"command": case["command"] + ["--pipeline-parallel-size", "1"]},
+                               {"gates": dict(gates, **{"probe-logprobs": "FAIL"})},
+                               {"probe_graph_window": dict(window, end_byte=window["end_byte"] + 1)},
+                               {"probe_graph_window": dict(window, sha256="0" * 64)},
+                               {"probe_graph_window": suite.probe_graph_window(before, before + full, output_rank=2)},
+                               {"graph_probes": [" 3", " 9!"]},
+                               {"gates": dict(gates, **{"G5-graph": "FAIL"})},
                                {"command": case["command"] + ['--hf-overrides={"head_dtype":"float32"}']},
                                {"command": case["command"] + ["--compilation-config", '{"backend":"eager"}']},
                                {"fp8_weights": not case["fp8_weights"]}, {"enable_expert_parallel": False},
@@ -444,6 +924,8 @@ class WorkflowTests(unittest.TestCase):
                                {"command": ["--enforce-eager"]}, {"served_model_name": "ci-eager"},
                                {"model_config_sha256": "b" * 64}, {"devices": [1, 2, 3, 4]},
                                {"speculation": dict(case["speculation"], accepted_by_position=[3, 2, True])},
+                               {"speculation": dict(case["speculation"], accepted_by_position=[2, 3, 1])},
+                               {"speculation": dict(case["speculation"], verified_by_position=[4, 4, 3])},
                                {"speculation": dict(case["speculation"], pp_ranks=[0])},
                                {"speculation": dict(case["speculation"], draft_tokens=11)},
                                {"graphs": {"dispatches": {"FULL": 0, "PIECEWISE": 2}}},
@@ -473,6 +955,7 @@ class WorkflowTests(unittest.TestCase):
         step = next(s for s in steps if s.get("id") == "summary")
         code = step["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
         env = {**os.environ, **BARE_INTERPRETER, "SUITE": suite, "OUTCOME": outcome,
+               "L2_PAIR": "graphs", "NIGHTLY": "1",
                "PYTHONPATH": str(ROOT), **outcomes}
         raw = subprocess.check_output([sys.executable, "-c", code], cwd=root, env=env,
                                       text=True, timeout=10)
@@ -668,24 +1151,31 @@ class WorkflowTests(unittest.TestCase):
         del report["requested"]
         self.assertFalse(complete(report))
 
-    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
-        from tools.checkpoint_accuracy import POLICY
+    def test_numerics_switch_consistency_in_summary_and_standalone_card(self):
+        from ci.vllm_numerics_report import BF16_POLICY, MODES, POSITIONS, SWITCH_LIMIT
 
         steps = self.validation_steps()
         suite = "vllm-numerics"
-        for jsd, decision, expected, color in (
-            (POLICY["max_top20_tail_jsd"], "PASS", "PASS", "green"),
-            (0.1, "PASS", "FAIL", "red"),
-            (0.1, "FAIL", "FAIL", "red"),
+        self.assertIn("tools.vllm_numerics --bf16-switch", (ROOT / "ci/vllm_extended.sh").read_text())
+        for delta, decision, expected, color in (
+            (SWITCH_LIMIT, "PASS", "PASS", "green"),
+            (0.2, "PASS", "FAIL", "red"),
+            (0.2, "FAIL", "FAIL", "red"),
         ):
-            with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
-                report = self.numerics_report()
-                report["verdict"] = report["items"]["fp32-1"] = decision
-                metrics = report["metrics"]
-                metrics["1"]["jsd"] = jsd
-                metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
-                if jsd > POLICY["max_top20_tail_jsd"]:
-                    metrics["1"]["v1"] = "FAIL"
+            with self.subTest(delta=delta, decision=decision), tempfile.TemporaryDirectory() as temp:
+                metrics = {
+                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                        "hits": int(m != "0"), "max_switch_logprob_error": 0}
+                    for m in MODES
+                }
+                metrics["1"]["max_switch_logprob_error"] = delta
+                report = {
+                    "policy": BF16_POLICY, "metrics": metrics, "verdict": decision,
+                    "items": {f"{k}-{m}": "PASS" for m in MODES for k in ("bf16", "provider")},
+                    "diagnostic": False, "requested": {},
+                    "effective": {"attention_backend": "TRITON_ATTN", "dtype": "bfloat16", "head_dtype": "bfloat16"},
+                }
+                report["items"]["bf16-1"] = decision
                 folder = Path(temp) / "results" / suite
                 folder.mkdir(parents=True)
                 (folder / "summary.json").write_text(json.dumps(report))
@@ -702,8 +1192,9 @@ class WorkflowTests(unittest.TestCase):
                     cwd=temp, env=env, encoding="utf-8", timeout=10,
                 )
                 self.assertEqual(json.loads(raw)["card"]["header"]["template"], color)
-                if decision == "FAIL":
-                    self.assertIn("最大 JSD 0.1", raw)
+                if decision == expected:
+                    self.assertEqual(raw.count("BF16 同基线 token 24/24"), 3)
+                    self.assertNotIn("FP32 Top1", raw)
 
     @unittest.skipUnless(shutil.which("bash"), "workflow requires Bash")
     def test_only_probe_failures_are_optional_after_install(self):
