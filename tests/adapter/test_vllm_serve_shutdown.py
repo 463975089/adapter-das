@@ -48,6 +48,9 @@ def test_engine_cleanup_default(monkeypatch, args, drain, custom, worker, expect
         ("serve", "1", False, 10, True, False),
         ("serve", "0", True, 10, False, False),
         ("preload", "1", True, 10, False, False),
+        ("offline", "1", True, 10, True, True),
+        ("offline", "0", True, 10, False, False),
+        ("import-only", "1", True, 10, True, False),
     ],
 )
 def test_triton_cleanup_only_at_exit(
@@ -56,18 +59,22 @@ def test_triton_cleanup_only_at_exit(
     import atexit
     import gc
 
-    monkeypatch.setattr(sys, "argv", ["vllm", command, "model"])
+    argv = ["vllm", command, "model"] if command in ("serve", "preload") else ["app.py"]
+    monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", custom)
     callbacks, calls = [], []
     monkeypatch.setattr(atexit, "register", callbacks.append)
     monkeypatch.setattr(gc, "unfreeze", lambda: calls.append("unfreeze"))
     monkeypatch.setattr(gc, "get_freeze_count", lambda: frozen)
     monkeypatch.delitem(sys.modules, "triton._C.libtriton", raising=False)
-    bridge._register_serve_gc_cleanup()
+    monkeypatch.delitem(sys.modules, "vllm.v1.engine.core", raising=False)
+    bridge._register_vllm_gc_cleanup()
     assert len(callbacks) == int(registered)
     assert not calls
     if loaded:
         monkeypatch.setitem(sys.modules, "triton._C.libtriton", object())
+    if command == "offline":
+        monkeypatch.setitem(sys.modules, "vllm.v1.engine.core", object())
     for callback in callbacks:
         callback()
     assert calls == (["unfreeze"] if thaw else [])

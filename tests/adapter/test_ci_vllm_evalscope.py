@@ -64,17 +64,17 @@ def test_eval_graph_window_requires_explicit_mode(monkeypatch, options):
     assert exc.value.code == 2
 
 
-def make_run(root, fault=None, *, model="/models/model", complete=False):
+def make_run(root, fault=None, *, model="/models/model", complete=False, task_count=32):
     folder = Path(model).name
     for name in ("reports", "predictions", "reviews"):
         (root / name / folder).mkdir(parents=True)
     perfect = complete and fault != "low_score"
     metric = dict(identity=dict(name="accuracy", aggregation="pass_at_k", dimensions={"k": 1}),
-                  num=32, score=1.0 if perfect or fault == "metric" else 0.9688)
+                  num=task_count, score=1.0 if perfect or fault == "metric" else round(1 - 1 / task_count, 4))
     (root / "reports" / folder / "humaneval.json").write_text(json.dumps(dict(
-        dataset_name="humaneval", num=32, model_name=folder, metrics=[metric])))
+        dataset_name="humaneval", num=task_count, model_name=folder, metrics=[metric])))
     preds, reviews = [], []
-    for i in range(32):
+    for i in range(task_count):
         meta = {"task_id": f"HumanEval/{i}"}
         usage = dict(reasoning_tokens=0 if fault == "thinking" else 2, output_tokens=3)
         choice = dict(stop_reason="stop" if complete or i else "max_tokens")
@@ -110,6 +110,31 @@ def test_unordered_reviews_and_truncation(tmp_path):
     assert report["truncated"] == ["HumanEval/0"]
     assert report["passed"] == 31
     assert "messages" not in report["results"][0]
+
+
+@pytest.mark.parametrize("task_count", [32, 64])
+def test_extracted_code_passes_do_not_imply_complete_answers(tmp_path, task_count):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, fault="low_score", complete=True, task_count=task_count)
+    path = next(tmp_path.glob("predictions/*/*.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    choices = [row["model_output"]["choices"][0] for row in rows]
+    choices[0]["stop_reason"] = "max_tokens"  # Already failed its code test.
+    choices[1]["stop_reason"] = "max_tokens"  # First code block passed.
+    choices[2]["message"]["content"] = []
+    choices[-1].update(stop_reason="max_tokens", message={"content": ""})
+    path.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
+
+    report = inspect_run(tmp_path, "/models/model", task_count=task_count)
+    assert report["passed"] == task_count - 1
+    assert report["complete_passed"] == task_count - 4
+    assert report["incomplete_passes"] == [
+        "HumanEval/1", "HumanEval/2", f"HumanEval/{task_count - 1}",
+    ]
+    args = suite.parse_args([str(tmp_path), "--model", "/models/model",
+                             "--task-count", str(task_count), "--minimum-passed", "0"])
+    assert not suite.passed(args, report)
 
 
 def test_stop_without_final_text_fails_even_above_minimum(tmp_path, monkeypatch, capsys):
@@ -155,18 +180,65 @@ def test_invalid_evidence(tmp_path, fault):
 
 
 @pytest.mark.parametrize("field", ["text", "reasoning"])
-@pytest.mark.parametrize("period", [1, 2, 32])
+@pytest.mark.parametrize("period", [1, 2, 32, 354, 512])
 def test_truncated_exact_cycle(tmp_path, field, period):
     make_run(tmp_path)
     path = next(tmp_path.glob("predictions/*/*.jsonl"))
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    sample = ("q" * (period - 1) + "z") * 2048
+    sample = ("q" * (period - 1) + "z") * (2048 // period + 2)
     for row in rows[:2]:
         row["model_output"]["choices"][0]["message"] = {"content": [{field: sample}]}
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     report = inspect_run(tmp_path, "/models/model")
     assert report["repeated_tail"] == ["HumanEval/0"]
     assert sample not in json.dumps(report)
+
+
+def test_tail_diagnostic_requires_four_exact_cycles():
+    from tools.vllm_output_diagnostics import repeated_tail
+
+    paragraph = "a" * 353 + "b"
+    assert repeated_tail((paragraph * 97)[:-71])
+    assert not repeated_tail((paragraph * 97)[:-71] + "c")
+    assert not repeated_tail(("a" * 512 + "b") * 5)
+    assert not repeated_tail("a" * 2047)
+
+
+@pytest.mark.parametrize("args", [
+    ["--minimum-passed", "33"], ["--minimum-passed", "-1"], ["--task-count", "31"],
+    ["--task-count", "64", "--minimum-passed", "65"],
+])
+def test_humaneval_rejects_invalid_size_or_threshold(args):
+    from tools.vllm_evalscope import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(["run", "--model", "model", *args])
+
+
+def test_task_count_must_be_selected_before_reading_results(tmp_path):
+    from tools import vllm_evalscope as suite
+
+    make_run(tmp_path, "low_score", complete=True, task_count=64)
+    cli = [str(tmp_path), "--model", "/models/model"]
+    with pytest.raises(ValueError, match="summary"):
+        suite.validate(suite.parse_args(cli))
+    args = suite.parse_args(cli + ["--task-count", "64", "--minimum-passed", "64"])
+    report = suite.validate(args)
+    assert report["total"] == 64 and report["passed"] == 63
+    assert report["complete_passed"] == 63 and report["incomplete_passes"] == []
+    assert report["results"][-1]["task_id"] == "HumanEval/63"
+    assert not suite.passed(args, report)
+    args.minimum_passed = 63
+    assert suite.passed(args, report)
+    with pytest.raises(ValueError, match="Output count"):
+        suite.inspect_mooncake([], task_count=64, output_lengths=[1] * 32)
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "mismatch", "metric", "scorer"])
+def test_humaneval_64_rejects_incomplete_or_inconsistent_artifacts(tmp_path, fault):
+    make_run(tmp_path, fault, task_count=64)
+    with pytest.raises(ValueError):
+        inspect_run(tmp_path, "/models/model", task_count=64)
 
 
 def test_structured_evidence_is_independent_of_token_accounting(tmp_path):
@@ -1160,12 +1232,12 @@ def _marked_window(start, delta, before, after, *, frontend="python", round_id="
     return start, start + delta + marker("after", after)
 
 
-def _layerwise_case(root, *, fault=None, full_only=True):
+def _layerwise_case(root, *, fault=None, full_only=True, task_count=32, packed=False):
     """Two real log shapes, including the producer rank-zero bootstrap server."""
     from tools import vllm_mooncake_probe as probe
 
     samples = SpeculativeWindowTests()
-    make_run(root, model=samples.model, complete=True)
+    make_run(root, model=samples.model, complete=True, task_count=task_count)
     paths = []
     for tag in ("p", "d"):
         producer = tag == "p"
@@ -1179,6 +1251,8 @@ def _layerwise_case(root, *, fault=None, full_only=True):
                     speculative_config=dict(method="mtp", num_speculative_tokens=3),
                     all2all_backend="deepep_high_throughput" if producer else "deepep_low_latency",
                     kv_transfer_config=cfg)
+        if packed:
+            opts.update(attention_backend="FLASHMLA_SPARSE", kv_cache_dtype="fp8_ds_mla")
         start, access, graph = _frontend_logs("python")
         start = "".join(line for line in start.splitlines(keepends=True)
                         if "Graph capturing finished" not in line)
@@ -1196,6 +1270,14 @@ def _layerwise_case(root, *, fault=None, full_only=True):
                 start += prefix + "The Mooncake Transfer Engine is using tcp as its protocol.\n"
             if fault != "protocol" or producer or not i:
                 start += prefix + "The Mooncake Transfer Engine is using rdma as its protocol.\n"
+        if packed:
+            # Core publishes its inventory once, not once for every EP rank.
+            row = f"(Worker_{rank}0_EP0 pid=30) INFO [utils.py:486]   attention | "
+            layer = "FLASHMLA_SPARSE [kv_cache=fp8_ds_mla] | model.layers."
+            start += row + "78 | " + layer + "[0-77].self_attn\n"
+            start += row + ("21 | DEEPSEEK_V32_INDEXER | "
+                            "model.layers.[0-74 (21)].self_attn.indexer.k_cache\n")
+            start += row + "1 | " + layer + "[78].mtp_block.self_attn\n"
         if producer:
             if fault not in ("override", "mixed_prefill"):
                 start += ("(APIServer pid=42) WARNING 12-29 00:57:43 [rocm.py:1188] "
@@ -1220,7 +1302,7 @@ def _layerwise_case(root, *, fault=None, full_only=True):
                     graph = graph.replace("] |", "] \x1b[37m|")
             if fault == "fallback":
                 graph += graph.splitlines()[-1].replace("FULL", "NONE") + "\n"
-        delta = access * (31 if fault == "missing_" + tag else 32) + graph
+        delta = access * (task_count - int(fault == "missing_" + tag)) + graph
         if fault == "new_worker" and not producer:
             delta += prefix.replace("pid=31", "pid=32") + "Initializing Mooncake Transfer Engine worker id\n"
         if fault == "late_protocol" and producer:
@@ -1230,9 +1312,9 @@ def _layerwise_case(root, *, fault=None, full_only=True):
             for i in range(count):
                 labels = f'model_name="{samples.model}",engine="{i}"'
                 transfer = dict.fromkeys(probe.TRANSFER_COUNTERS, 0)
-                metrics += _finished(samples.model, i, 5 + step * (32 // count))
+                metrics += _finished(samples.model, i, 5 + step * (task_count // count))
                 if producer:
-                    transfer.update({probe.TRANSFERS: 32 * step, probe.BYTES: 200 * step})
+                    transfer.update({probe.TRANSFERS: task_count * step, probe.BYTES: 200 * step})
                     metrics += samples.scrape(i, 0, 0)
                 else:
                     transfer[probe.EXTERNAL] = 0 if i and fault == "idle" else step * 42
@@ -1253,16 +1335,98 @@ def _layerwise_case(root, *, fault=None, full_only=True):
             "--rdma-tx-counters", "p0.port", "p1.port", "--rdma-rx-counters", "d0.port", "d1.port"]
 
 
-@pytest.mark.parametrize("full_only", [False, True])
-def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only):
+@pytest.mark.parametrize("side", ["p", "d"])
+@pytest.mark.parametrize("fault", [
+    None, "foreign_pid", "foreign_rank", "split", "other_backend", "other_kv", "no_draft",
+    "untagged", "wrong_startup", "wrong_cli", "wrong_draft", "wrong_draft_kv", "late_inventory",
+])
+def test_layerwise_packed_mla_binds_both_inventories(tmp_path, monkeypatch, side, fault):
     from tools import vllm_evalscope as suite
 
     monkeypatch.chdir(tmp_path)
-    args = suite.parse_args(_layerwise_case(tmp_path, full_only=full_only))
+    argv = _layerwise_case(tmp_path, packed=True, full_only=False)
+    args = suite.parse_args(argv + ["--require-packed-mla"])
+    rank = "PCP" if side == "p" else "DP"
+    for phase in ("start", "end"):
+        path = tmp_path / f"{side}.{phase}"
+        text = path.read_text()
+        draft = next(line for line in text.splitlines() if "mtp_block" in line)
+        if fault == "late_inventory" and phase == "end":
+            records = text.splitlines(keepends=True)
+            records.insert(-1, draft + "\n")
+            text = "".join(records)
+        if fault == "wrong_startup":
+            text = text.replace("'kv_cache_dtype': 'fp8_ds_mla'", "'kv_cache_dtype': 'auto'")
+        if fault == "wrong_cli":
+            text = text.replace("'attention_backend': 'FLASHMLA_SPARSE'",
+                                "'attention_backend': 'TRITON_MLA'")
+        if fault == "wrong_draft":
+            text = text.replace("'method': 'mtp'", "'method': 'mtp', 'attention_backend': 'FLASHMLA'")
+        if fault == "wrong_draft_kv":
+            text = text.replace("'method': 'mtp'", "'method': 'mtp', 'kv_cache_dtype': 'bfloat16'")
+        if fault in ("foreign_pid", "foreign_rank"):
+            old = f"Worker_{rank}0_EP0 pid=30) INFO [utils.py:"
+            new = (old.replace("pid=30", "pid=77") if fault == "foreign_pid"
+                   else old.replace("0_EP0", "1_EP1"))
+            text = text.replace(old, new)
+        replacement = {
+            "split": draft.replace("0_EP0 pid=30", "1_EP1 pid=31"),
+            "other_kv": draft.replace("fp8_ds_mla", "fp8_e4m3"),
+            "other_backend": draft.replace("FLASHMLA_SPARSE", "ROCM_AITER_MLA_SPARSE"),
+            "no_draft": "",
+            "untagged": draft.replace(" [kv_cache=fp8_ds_mla]", ""),
+        }.get(fault, draft)
+        path.write_text(text.replace(draft, replacement))
+    if fault:
+        with pytest.raises(ValueError, match="attention|packed MLA"):
+            suite.validate(args)
+    else:
+        report = suite.validate(args)
+        assert suite.passed(args, report)
+        assert report["layerwise"]["packed_mla"] == {
+            name: {"target": "FLASHMLA_SPARSE", "draft": "FLASHMLA_SPARSE"}
+            for name in ("prefill", "decode")
+        }
+
+
+@pytest.mark.parametrize("value", [
+    "'attention_backend': 'flashmla_sparse'",
+    "'attention_backend': 'auto'",
+    "'attention_config': AttentionConfig(backend=<AttentionBackendEnum.FLASHMLA_SPARSE: "
+    "'vllm.v1.attention.backends.mla.flashmla_sparse.FlashMLASparseBackend'>)",
+    "'attention_config': {'backend': 'TRITON_MLA', "
+    "'backend_per_kind': {'mla_attention': 'FLASHMLA_SPARSE'}}",
+])
+def test_layerwise_packed_mla_core_backend_selection(tmp_path, value):
+    from tools.vllm_parallel_profile import check_layerwise_startup
+
+    _layerwise_case(tmp_path, packed=True)
+    log = (tmp_path / "d.start").read_text().replace("'attention_backend': 'FLASHMLA_SPARSE'", value)
+    assert check_layerwise_startup(log, SpeculativeWindowTests.model, "decode", 2, 3, "d",
+                                   require_packed_mla=True) == 2
+
+
+def test_packed_mla_requires_layerwise_endpoints():
+    from tools import vllm_evalscope as suite
+
+    with pytest.raises(SystemExit) as exc:
+        suite.parse_args(["run", "--model", "m", "--require-packed-mla"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("full_only", [False, True])
+@pytest.mark.parametrize("task_count", [32, 64])
+def test_eval_layerwise_mtp_same_window(tmp_path, monkeypatch, full_only, task_count):
+    from tools import vllm_evalscope as suite
+
+    monkeypatch.chdir(tmp_path)
+    args = suite.parse_args(_layerwise_case(tmp_path, full_only=full_only, task_count=task_count)
+                            + ["--task-count", str(task_count)])
     report = suite.validate(args)
     assert report["metric_round"] == "a" * 32
     assert report["layerwise"]["prefill"]["graphs"]["dispatches"]["PIECEWISE"] == 2
-    assert report["layerwise"]["prefill"]["chat_window"]["successful_chat"] == 32
+    assert report["layerwise"]["prefill"]["chat_window"]["successful_chat"] == task_count
+    assert report["chat_window"]["successful_chat"] == task_count
     assert report["layerwise"]["role_dispatch"] == "PASS"
     assert report["mooncake"]["speculative"]["accepted_by_position"] == [6, 4, 2]
     assert report["mooncake"]["speculative"]["verified_by_position"] == [8, 8, 8]
@@ -1421,20 +1585,23 @@ def test_graphs_and_metrics_use_one_capture_even_without_layout(tmp_path, monkey
 
 
 @pytest.mark.parametrize("side,exit_code", [("prefill", 0), ("decode", 1)])
-def test_layerwise_local_logs_keep_strict_graph_result(tmp_path, monkeypatch, capsys, side, exit_code):
+@pytest.mark.parametrize("task_count", [32, 64])
+def test_layerwise_local_logs_keep_strict_graph_result(tmp_path, monkeypatch, capsys, side, exit_code, task_count):
     from tools.vllm_parallel_profile import main
 
     monkeypatch.chdir(tmp_path)
-    _layerwise_case(tmp_path)
+    _layerwise_case(tmp_path, task_count=task_count)
     tag = side[0]
     startup = ["--server-log", tag + ".end", "--model", SpeculativeWindowTests.model,
                "--side", side, "--rdma-device", tag, "--size", "2", "--width", "3"]
     assert main(startup) == 0
     assert json.loads(capsys.readouterr().out)["startup"] == "PASS"
-    assert main([*startup, "--before-log", tag + ".start"]) == exit_code
+    flags = [] if task_count == 32 else ["--task-count", str(task_count)]
+    assert main([*startup, "--before-log", tag + ".start", *flags]) == exit_code
     data = capsys.readouterr().out
     assert "127.0.0.1" not in data and SpeculativeWindowTests.model not in data
     report = json.loads(data)
+    assert report["chat_window"]["successful_chat"] == task_count
     assert report["role_dispatch"] == "PASS"
     assert report["graphs"]["verdict"] == ("FAIL" if exit_code else "PASS")
 
@@ -1776,7 +1943,8 @@ def test_evalscope_matrix_cli_duplicate_slot(tmp_path, monkeypatch, capsys):
     "last_acceptance", "low_score", "thinking", "reasoning", "generation",
     "swapped_metrics", "previous_run", "wrong_startup_alias",
 ])
-def test_hy41_dfly_matrix(tmp_path, fault):
+@pytest.mark.parametrize("task_count", [32, 64])
+def test_hy41_dfly_matrix(tmp_path, fault, task_count):
     from tools.vllm_evalscope_matrix import check_matrix
 
     eval_root, log_root = tmp_path / "eval", tmp_path / "logs"
@@ -1789,7 +1957,7 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         samples.model = f"hy41-{weight}-{frontend}-{run}"
         root = eval_root / run
         make_run(root, defect if defect in ("low_score", "thinking", "reasoning") else None,
-                 model=samples.model, complete=True)
+                 model=samples.model, complete=True, task_count=task_count)
         template = dict(reasoning_effort="high", enable_thinking=True)
         generation = dict(max_tokens=14336, temperature=0.9, top_p=1, seed=int(defect == "generation"),
                           batch_size=32, timeout=3600, retries=0, extra_body=dict(chat_template_kwargs=template))
@@ -1810,8 +1978,8 @@ def test_hy41_dfly_matrix(tmp_path, fault):
                                                + _finished(samples.model, 0, 0))
         accepted = (7, 6, 5, 4, 3, 2, 0 if defect == "last_acceptance" else 1)
         (directory / "eval.after").write_text(samples.positions(drafts=index + 7, accepted=accepted)
-                                              + _finished(samples.model, 0, 32))
-        start, end = _marked_window(startup, access * 32 + rows, directory / "eval.before",
+                                              + _finished(samples.model, 0, task_count))
+        start, end = _marked_window(startup, access * task_count + rows, directory / "eval.before",
                                     directory / "eval.after", frontend=frontend, round_id=f"{index:032x}")
         for name, text in (("evalgraph.before", start), ("evalgraph.after", end)):
             if defect == "reused_log":
@@ -1838,13 +2006,13 @@ def test_hy41_dfly_matrix(tmp_path, fault):
         errors = {"duplicate": "independent run directory", "reused_log": "reused graph window",
                   "reused_metrics": "reused metric window"}
         with pytest.raises(ValueError, match=errors.get(fault)):
-            check_matrix(HY41_MANIFEST, eval_root, log_root, runs)
+            check_matrix(HY41_MANIFEST, eval_root, log_root, runs, task_count=task_count)
         return
-    windows = check_matrix(HY41_MANIFEST, eval_root, log_root, runs)["windows"]
+    windows = check_matrix(HY41_MANIFEST, eval_root, log_root, runs, task_count=task_count)["windows"]
     assert set(windows) == set(runs)
     for slot, report in windows.items():
         weight, frontend = slot.split("-")
-        assert report["model"] == f"hy41-{weight}-{frontend}-{runs[slot]}" and report["passed"] == 32
+        assert report["model"] == f"hy41-{weight}-{frontend}-{runs[slot]}" and report["passed"] == task_count
         assert report["generation"]["reasoning_effort"] == "high"
         assert all(row["reasoning_chars"] > 0 for row in report["results"])
         assert report["chat_window"]["frontend"] == frontend
@@ -2275,7 +2443,7 @@ def test_pd_checks_receipts_in_the_scored_chat_window(tmp_path, monkeypatch, cap
     assert result["prefill_chat_window"]["successful_chat"] == 32
     assert result["prefill_chat_window"]["frontend"] == frontend
     assert result["dspark_receipts"] == receipts.return_value
-    receipts.assert_called_once_with(start, end,
+    receipts.assert_called_once_with(start, end, prefill_logs=tuple(marked),
                                      expected_requests=32, expected_decode_engines=8)
     reused = vllm_evalscope.parse_args(flags[1:])
     reused.prefill_logs = reused.graph_logs
@@ -2544,6 +2712,70 @@ def test_mooncake_invalid_transfer_cli(monkeypatch, capsys, option, value, metri
     assert option in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("args,count", [
+    ([], 32), (["--limit", "32"], 32), (["--limit=64"], 64), (["--limit", "64"], 64),
+])
+def test_isolated_cohort_uses_evalscope_limit_and_preserves_options(args, count):
+    from tools.vllm_evalscope import task_ids
+    from tools.vllm_evalscope_isolated import cohort
+
+    rest = ["--eval-batch-size", "8", "--generation-config", '{"max_tokens":32768}']
+    tasks, command = cohort([*rest, *args])
+    assert tasks == task_ids(count)
+    assert command == ["--limit", str(count), *rest]
+
+
+@pytest.mark.parametrize("args", [
+    ["--limit", "16"], ["--limit", "64", "--limit=32"], ["--limit=0.5"], ["--limit"], ["--", "--limit=64"],
+])
+def test_isolated_grader_rejects_ambiguous_count_before_docker(monkeypatch, args):
+    from tools import vllm_evalscope_isolated as isolated
+
+    monkeypatch.setattr(isolated.sp, "check_output", lambda *a, **kw: pytest.fail("unexpected docker call"))
+    with pytest.raises(SystemExit):
+        isolated.main("model", "/tmp/he/env", *args)
+
+
+@pytest.mark.parametrize("fault", ["none", "missing", "duplicate", "outside", "wrong-result"])
+def test_isolated_64_requires_all_tasks_in_one_run(monkeypatch, capsys, fault):
+    import io
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from tools import vllm_evalscope_isolated as isolated
+
+    tasks = list(reversed(range(64)))
+    if fault == "missing":
+        tasks.pop()
+    if fault == "duplicate":
+        tasks[-1] = tasks[0]
+    if fault == "outside":
+        tasks[-1] = 64
+    lines = ["HE_ISOLATE=" + json.dumps({"problem": {"task_id": f"HumanEval/{i}"}}) for i in tasks]
+    graded = []
+
+    def judge(image, source, payload):
+        task = json.loads(payload)["problem"]["task_id"]
+        graded.append(task)
+        return {"task_id": "HumanEval/0" if fault == "wrong-result" else task, "passed": task != "HumanEval/2"}
+
+    def process(cmd, **kwargs):
+        assert cmd[cmd.index("--limit") + 1] == "64"
+        return nullcontext(SimpleNamespace(stdin=io.StringIO(), stdout=lines, returncode=0))
+
+    monkeypatch.setattr(isolated.sp, "Popen", process)
+    monkeypatch.setattr(isolated, "judge", judge)
+    expected, cmd = isolated.cohort(["--limit", "64"])
+    if fault == "none":
+        isolated.grade(cmd, "image", "source", expected)
+        assert "Verified 63 / 64" in capsys.readouterr().out
+        assert len(graded) == 64
+    else:
+        with pytest.raises(SystemExit if fault == "missing" else RuntimeError):
+            isolated.grade(cmd, "image", "source", expected)
+        assert "Verified" not in capsys.readouterr().out
+        assert len(graded) < 64
+
+
 def test_isolated_grader_counts_one_boolean_per_matching_task():
     from tools.vllm_evalscope_isolated import record
 
@@ -2568,6 +2800,8 @@ def test_humaneval_judge_uses_a_fresh_offline_container(monkeypatch):
 
     def execute(args, **kwargs):
         assert args[:3] == ["docker", "run", "--rm"]
+        assert "--pull=never" in args
+        assert args[args.index("--memory") + 1] == args[args.index("--memory-swap") + 1] == "256m"
         assert "--read-only" in args and "--privileged" not in args
         assert not set(args).intersection({"-v", "--volume", "--mount", "--device"})
         for flag, value in (("--network", "none"), ("--user", "65534:65534"),

@@ -104,7 +104,8 @@ RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
     ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
     [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
     HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-        "hcu-adapter[vllm-runtime]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
+        "hcu-adapter[vllm-runtime]==${ADAPTER_VERSION:-${ADAPTER_BASE}}" && \
+    HCU_ADAPTER_HOST=none python3 -I -c 'import meteorjson'
 
 # 5) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位
 RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \

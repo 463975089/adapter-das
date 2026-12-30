@@ -13,7 +13,8 @@ def config(pcp=16, batch=98304, seqs=256):
         parallel_config=NS(prefill_context_parallel_size=pcp,
             decode_context_parallel_size=1, tensor_parallel_size=1),
         scheduler_config=NS(max_num_batched_tokens=batch, max_num_seqs=seqs),
-        speculative_config=NS(num_speculative_tokens=3, parallel_drafting=False),
+        speculative_config=NS(num_speculative_tokens=3, parallel_drafting=False,
+                              max_num_new_slots_for_drafting=0),
         use_v2_model_runner=True, attention_config=NS(hisparse_config=None))
 
 

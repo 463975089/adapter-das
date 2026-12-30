@@ -33,6 +33,11 @@ on:
         type: choice
         options: [FULL_AND_PIECEWISE, PIECEWISE]
         default: FULL_AND_PIECEWISE
+      task_count:
+        description: Number of HumanEval tasks expected in this scoring window
+        type: choice
+        options: ['32', '64']
+        default: '32'
       capture_tokens:
         description: Leave empty for default policy or set the controlled decode capture limit
         type: string
@@ -60,6 +65,9 @@ on:
       graph_mode:
         type: string
         default: FULL_AND_PIECEWISE
+      task_count:
+        type: string
+        default: '32'
       capture_tokens:
         type: string
         default: ''
@@ -80,6 +88,7 @@ jobs:
       CORE_VERSION: ${{ inputs.core_version }}
       TOOLS_SHA: ${{ inputs.tools_sha }}
       GRAPH_MODE: ${{ inputs.graph_mode }}
+      TASK_COUNT: ${{ inputs.task_count }}
       CAPTURE_TOKENS: ${{ inputs.capture_tokens }}
     steps:
       - name: Validate independent expectations
@@ -93,6 +102,7 @@ jobs:
               "ARCH": "gfx(928|92a|936|938|946)",
               "CORE_VERSION": r"0\.36\.0(?:\+[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*)?",
               "GRAPH_MODE": "FULL_AND_PIECEWISE|PIECEWISE",
+              "TASK_COUNT": "32|64",
               "CAPTURE_TOKENS": r"(?:[1-9][0-9]*)?",
           }
           for key in ("ADAPTER_SHA", "PLUGIN_SHA", "TOOLS_SHA"):
@@ -132,7 +142,7 @@ jobs:
           argv = [str(pd[0]), str(evaluation[0]), "--arch", env["ARCH"],
                   "--adapter", env["ADAPTER_SHA"], "--plugin", env["PLUGIN_SHA"],
                   "--core", env["CORE_VERSION"], "--adapter-tools", env["TOOLS_SHA"],
-                  "--expected-graph-mode", env["GRAPH_MODE"]]
+                  "--expected-graph-mode", env["GRAPH_MODE"], "--task-count", env["TASK_COUNT"]]
           if env["CAPTURE_TOKENS"]:
               argv.extend(["--capture-tokens", env["CAPTURE_TOKENS"]])
           raise SystemExit(main(argv))

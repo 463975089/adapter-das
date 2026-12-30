@@ -48,6 +48,18 @@ class Worker(OfficialWorker):
         configure_extensible_allocator(self)
         return result
 
+    def extensible_kv_cache_unsupported_reason(self) -> str | None:
+        from hcu_adapter.bridges.vllm_kv_cache import vmm_reservation_reason
+
+        return super().extensible_kv_cache_unsupported_reason() or vmm_reservation_reason(self)
+
+    def disable_extensible_kv_cache(self) -> None:
+        # The static allocator has its own Core default. Preserve explicit caps.
+        implicit = getattr(self, "_hcu_vmm_utilization", None)
+        if implicit is not None and self.cache_config.gpu_memory_utilization == implicit:
+            self.cache_config.gpu_memory_utilization = None
+        super().disable_extensible_kv_cache()
+
     def _make_model_runner(self):
         from hcu_adapter.bridges.vllm_model_runner import create_model_runner
         from hcu_adapter.features.hy4 import pcp_profile

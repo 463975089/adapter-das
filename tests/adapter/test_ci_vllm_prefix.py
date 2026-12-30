@@ -188,6 +188,56 @@ class PrefixProbeTests(unittest.TestCase):
             with self.subTest(length=length, extra=extra, unit=unit), self.assertRaises(ValueError):
                 probe.sweep_suffixes(None, None, list(range(length)), [1] * extra, unit)
 
+    def origins(self, *, change=(), bad_hit=None, bad_echo=None):
+        calls, counts = [], [0, 0]
+
+        def generate(salt, prompt):
+            index = len(calls)
+            n, step = divmod(index, 5)
+            calls.append(salt)
+            self.assertEqual(prompt, list(range(55 if step == 0 else 97 + n // 2)))
+            counts[0] += 80 if index == bad_hit else (0, 48, 0, 96, 96)[step]
+            counts[1] += len(prompt)
+            output = [87542 if step == 0 else 92470] * 8
+            if index in change:
+                output[6] += 1
+            echo = prompt[::-1] if index == bad_echo else prompt
+            return dict(choices=[dict(prompt_token_ids=echo, token_ids=output, finish_reason="length")],
+                        usage=dict(prompt_tokens=len(prompt)))
+
+        result = probe.sweep_origins(lambda: tuple(counts), generate, list(range(103)),
+                                     list(range(103, 112)), 16)
+        self.assertEqual(len(calls), 160)
+        self.assertEqual(len(set(calls)), 64)
+        for i in range(0, len(calls), 5):
+            a, b = calls[i], calls[i + 2]
+            self.assertEqual(calls[i:i + 5], [a, a, b, a, b])
+        return result
+
+    def test_origins_disambiguate_repeated_builds_without_retaining_ids(self):
+        good = self.origins()
+        self.assertEqual(good["verdict"], "PASS")
+        self.assertNotIn("92470,", json.dumps(good))
+        self.assertEqual(good["origins"][6]["cold_reference_sha256"],
+                         probe._reference(list(range(103)), [92470] * 8))
+        # Both replays of the complete cold prefill differ consistently.
+        bad = self.origins(change=(4, 9))
+        self.assertEqual(bad["verdict"], "FAIL")
+        self.assertEqual([row["suffix_tokens"] for row in bad["origins"] if row["verdict"] == "FAIL"], [1])
+        row = bad["origins"][0]
+        self.assertFalse(any(row["repeat_mismatch_1based"].values()))
+        self.assertEqual(row["first_mismatch_1based"],
+                         [dict(warm_vs_cold=None, replay_vs_warm=None, replay_vs_cold=7, replay_origins=7)] * 2)
+        # Each trial agrees internally but the next pair of salts changes every answer.
+        drift = self.origins(change=(6, 7, 8, 9))
+        self.assertEqual(drift["verdict"], "FAIL")
+        self.assertEqual(drift["origins"][0]["repeat_mismatch_1based"]["cold"], 7)
+        self.assertEqual(self.origins(bad_hit=159)["verdict"], "FAIL")
+        with self.assertRaisesRegex(ValueError, "exact prefix"):
+            self.origins(bad_echo=9)
+        with self.assertRaises(ValueError):
+            probe.run("local", 8000, sweep_origins_unit=16, sweep_suffix_unit=16)
+
     def test_suffix_tokenization_preserves_full_reference_and_omits_second_bos(self):
         original, tail = list(range(103)), list(range(103, 112))
         replies = [json.dumps(dict(tokens=ids)) for ids in (original, tail)]
@@ -202,6 +252,9 @@ class PrefixProbeTests(unittest.TestCase):
             self.assertIs(second.args[1]["add_special_tokens"], False)
         with self.assertRaises(ValueError):
             probe.run("local", 8000, sweep_match_unit=16, sweep_suffix_unit=16)
+        with patch.object(probe, "request", side_effect=replies), patch.object(probe, "sweep_origins") as check:
+            probe.run("local", 8000, sweep_origins_unit=16)
+            self.assertEqual(check.call_args.args[2:], (original, tail, 16))
 
     def test_paired_suffix_gate_cannot_hide_a_single_different_cold_output(self):
         def arm(data):
@@ -220,13 +273,44 @@ class PrefixProbeTests(unittest.TestCase):
         legacy = dict(gates={"prefix-boundaries": "PASS"}, prefix_boundaries=self.sweep())
         self.assertEqual(suite._paired_gates(legacy, legacy)["prefix-suffixes"], "FAIL")
 
+    def test_paired_prefix_reports_recheck_rows_even_with_two_pass_labels(self):
+        def check(gate, report, expected="FAIL"):
+            arm = {"gates": {gate: "PASS"}, gate.replace("-", "_"): report}
+            self.assertEqual(suite._paired_gates(arm, arm)[gate], expected)
+
+        cache = self.measure()
+        check("prefix-extension", cache)
+        check("prefix-cache", dict(cache, hits=[False, 64, 0]))
+        check("prefix-cache", dict(cache, hits=[0, 97, 0]))
+        check("prefix-cache", dict(cache, identical_token_ids=False))
+        sweep = self.sweep()
+        first, second = sweep["boundaries"]
+        check("prefix-extension", first, "PASS")
+        check("prefix-extension", dict(first, hits=[0, 192, 0, 422]))
+        check("prefix-extension", dict(first, hits=[0, 233, 0, 384]))
+        check("prefix-extension", dict(first, first_mismatch_1based={"warm_isolated": 3}))
+        check("prefix-cache", first)
+        for edit in (dict(hits=[0, 192, 0, 384]), dict(hits=[0, 256, 0, 383]),
+                     dict(hits=[1, 256, 0, 384]), dict(hits=[]), dict(expected_warm_hits=192),
+                     dict(extended_tokens=420), dict(prompt_tokens=287), dict(identical_token_ids=False),
+                     dict(first_mismatch_1based={"warm_replay": 3})):
+            with self.subTest(edit=edit):
+                check("prefix-boundaries", dict(sweep, boundaries=[first, dict(second, **edit)]))
+        check("prefix-boundaries", dict(sweep, boundaries=[first, first]))
+        suffixes = self.suffixes()
+        rows = suffixes["suffixes"]
+        for edit in (dict(hits=[False, 48, 0, 96]), dict(hits=[0, 48.0, 0, 96]),
+                     dict(extended_tokens=97.0), dict(prompt_tokens=55.0)):
+            check("prefix-suffixes", dict(suffixes, suffixes=[dict(rows[0], **edit), *rows[1:]]))
+
     def test_qwen_gate_is_present_on_both_runs(self):
         cases = suite.load_models(suite.DEFAULT_MANIFEST.with_name("vllm_qwen_mtp_v036.json"))
         self.assertTrue(all(case["verify_prefix_cache"] for case in cases))
         self.assertTrue(any(case.get("enable_mamba_shared_prefix_checkpoint") for case in cases))
         for gate in ("prefix-cache", "prefix-extension", "prefix-boundaries"):
             key = gate.replace("-", "_")
-            report = self.sweep() if gate == "prefix-boundaries" else self.measure()
+            report = {"prefix-cache": self.measure(), "prefix-extension": self.sweep()["boundaries"][0],
+                      "prefix-boundaries": self.sweep()}[gate]
             ok = {"gates": {gate: "PASS"}, key: report}
             self.assertEqual(suite._paired_gates(ok, ok)[gate], "PASS")
             self.assertEqual(suite._paired_gates(ok, dict(gates={}))[gate], "FAIL")

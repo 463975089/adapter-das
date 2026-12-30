@@ -17,14 +17,18 @@ from torch.nn import Parameter
 from vllm.model_executor.utils import set_weight_attrs
 
 
-class PackedCTParameters:
-    """Own raw CT parameters and a single checked transition to packed storage."""
+class RawCTParameters:
+    """Load channel INT4 codes before the caller converts them to its own layout."""
+
+    # Both matrices pack eight INT4 codes per INT32 along their K dimension.
+    _alignment = (8, 8)
 
     def __init__(self, layer, num_experts, hidden_size, intermediate_size, weight_loader):
         if any(type(v) is not int or v <= 0 for v in (num_experts, hidden_size, intermediate_size)):
             raise ValueError("CT W4A8 dimensions must be positive integers")
-        if hidden_size % 512 or intermediate_size % 256:
-            raise ValueError("CT W4A8 requires H divisible by 512 and I by 256")
+        h, i = self._alignment
+        if hidden_size % h or intermediate_size % i:
+            raise ValueError(f"CT W4A8 requires H divisible by {h} and I by {i}")
         if not callable(weight_loader):
             raise ValueError("CT W4A8 requires the native expert weight loader")
         self.layer = layer
@@ -63,3 +67,9 @@ class PackedCTParameters:
                 self.layer.w2_weight_scale,
             )
         )
+
+
+class PackedCTParameters(RawCTParameters):
+    """Preserve the stricter contract for existing packed backend consumers."""
+
+    _alignment = (512, 256)

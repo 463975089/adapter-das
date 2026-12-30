@@ -64,6 +64,8 @@ def _arm(folder, case, arch, devices, kv, version):
     alias, path, command = run["served_model_name"], run["model_path"], run["command"]
     config = dict(case, eager=eager, verify_graphs=True, kv_cache_dtype=kv)
     expected = suite.server_argv(config, path, command[command.index("--port") + 1], alias)
+    if run.get("batch_invariance_env") != {}:
+        raise ValueError("default G5 requires both batch invariance flags to be unset")
     if (run["id"] != case["id"] or Path(path).name != case["path"] or command != expected
             or not re.fullmatch(r"ci-" + re.escape(case["id"]) + r"-[0-9a-f]{32}", alias)
             or run["devices"] != devices or run["architectures"] != [arch, arch]

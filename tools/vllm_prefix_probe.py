@@ -51,13 +51,8 @@ def measure(fetch, generate, *, extend=None):
     return report
 
 
-def _measure(fetch, generate, extend, *, expected_prompts=None):
-    """Keep the independent cold reference in memory, outside the CI report."""
-    first, fresh = secrets.token_hex(16), secrets.token_hex(16)
-    hits, outputs, lengths, prompts = [], [], [], []
-    requests = [(generate, first), (generate, first), (generate, fresh)]
-    if extend is not None:
-        requests = [(generate, first), (extend, first), (extend, fresh), (extend, first)]
+def _collect(fetch, requests, expected_prompts):
+    hits, outputs, prompts = [], [], []
     for index, (send, salt) in enumerate(requests):
         h0, q0 = fetch()
         reply = send(salt)
@@ -90,7 +85,17 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
             raise ValueError("prefix counters do not match this request")
         hits.append(h1 - h0)
         outputs.append(ids)
-        lengths.append(size)
+    return hits, outputs, prompts
+
+
+def _measure(fetch, generate, extend, *, expected_prompts=None):
+    """Keep the independent cold reference in memory, outside the CI report."""
+    first, fresh = secrets.token_hex(16), secrets.token_hex(16)
+    requests = [(generate, first), (generate, first), (generate, fresh)]
+    if extend is not None:
+        requests = [(generate, first), (extend, first), (extend, fresh), (extend, first)]
+    hits, outputs, prompts = _collect(fetch, requests, expected_prompts)
+    lengths = list(map(len, prompts))
     reference = _reference(prompts[2], outputs[2])
     if extend is not None:
         if not (lengths[0] < lengths[1] and prompts[1] == prompts[2] == prompts[3]):
@@ -109,8 +114,7 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
         if not stable:
             # Compare the same longer prompt only. Keep generated content out of CI reports.
             result["first_mismatch_1based"] = {
-                name: next((i for i, (a, b) in enumerate(zip(outputs[left], outputs[right]), 1)
-                            if a != b), None)
+                name: _first_difference(outputs[left], outputs[right])
                 for name, left, right in (("warm_isolated", 1, 2), ("warm_replay", 1, 3),
                                           ("isolated_replay", 2, 3))
             }
@@ -125,20 +129,30 @@ def _measure(fetch, generate, extend, *, expected_prompts=None):
     return result, outputs[2]
 
 
+def _first_difference(left, right):
+    return next((i for i, (a, b) in enumerate(zip(left, right), 1) if a != b), None)
+
+
 def _check_sweep(tokens, unit):
     if not _token_ids(tokens) or type(unit) is not int or unit < 10 or len(tokens) < 6 * unit:
         raise ValueError("need six match units with space for a partial unit and eight generated tokens")
 
 
+def boundary_layout(size, unit):
+    """Return each adjacent warm boundary and the primer size that produces it."""
+    # Leave a partial unit after the boundary. Even the eight generated tokens
+    # of the primer cannot fill this unit and leak into the expected hit count.
+    midpoint = size // (2 * unit) * unit
+    return [(boundary, boundary + min(unit // 2, unit - 9))
+            for boundary in (midpoint, midpoint + unit)]
+
+
 def sweep(fetch, generate, tokens, unit):
     """Hold the continuation fixed while moving the cache boundary by one unit."""
     _check_sweep(tokens, unit)
-    # Leave a partial unit after the boundary. Even the eight generated tokens
-    # of the primer cannot fill this unit and leak into the expected hit count.
-    midpoint = len(tokens) // (2 * unit) * unit
     rows, cold = [], []
-    for boundary in (midpoint, midpoint + unit):
-        primer = tokens[:boundary + min(unit // 2, unit - 9)]
+    for boundary, primer_size in boundary_layout(len(tokens), unit):
+        primer = tokens[:primer_size]
         row, reference = _measure(fetch, lambda salt: generate(salt, primer),
                                   lambda salt: generate(salt, tokens),
                                   expected_prompts=(primer, tokens, tokens, tokens))
@@ -164,14 +178,53 @@ def suffix_layout(size, unit):
     return warm + min(unit // 2, unit - 9), warm, replay
 
 
-def sweep_suffixes(fetch, generate, tokens, tail, unit):
-    """Hold both cache boundaries fixed and vary the uncached part of the replay."""
+def _suffix_inputs(tokens, tail, unit):
     _check_sweep(tokens, unit)
     primer_size, warm, replay = suffix_layout(len(tokens), unit)
-    primer = tokens[:primer_size]
     if not _token_ids(tail) or len(tokens) + len(tail) < replay + unit:
         raise ValueError("insufficient tokenized input for the complete suffix sweep")
-    source = tokens + tail
+    return tokens[:primer_size], warm, replay, tokens + tail
+
+
+def sweep_origins(fetch, generate, tokens, tail, unit):
+    """Compare equal-hit replays after building the cache all at once or in two stages."""
+    primer, warm, replay, source = _suffix_inputs(tokens, tail, unit)
+    rows = []
+    names = ("primer", "warm", "cold", "replay_warm", "replay_cold")
+    for n in range(1, unit + 1):
+        full = source[:replay + n]
+        paths, hits, comparisons = [], [], []
+
+        def send(salt, prompt=full):
+            return generate(salt, prompt)
+
+        for _ in range(2):
+            a, b = secrets.token_hex(16), secrets.token_hex(16)
+            requests = [(lambda salt: generate(salt, primer), a),
+                        (send, a), (send, b), (send, a), (send, b)]
+            counts, out, _prompts = _collect(fetch, requests, (primer, full, full, full, full))
+            hits.append(counts)
+            paths.append(out)
+            comparisons.append({
+                "warm_vs_cold": _first_difference(out[1], out[2]),
+                "replay_vs_warm": _first_difference(out[3], out[1]),
+                "replay_vs_cold": _first_difference(out[4], out[2]),
+                "replay_origins": _first_difference(out[3], out[4]),
+            })
+        repeat = {name: _first_difference(x, y) for name, x, y in zip(names, *paths)}
+        ok = (hits == [[0, warm, 0, replay, replay]] * 2 and not any(repeat.values())
+              and not any(any(c.values()) for c in comparisons))
+        rows.append(dict(suffix_tokens=n, extended_tokens=len(full), hits=hits,
+                         first_mismatch_1based=comparisons, repeat_mismatch_1based=repeat,
+                         cold_reference_sha256=_reference(full, paths[0][2]),
+                         verdict="PASS" if ok else "FAIL"))
+    return dict(match_unit=unit, reference_tokens=len(tokens), origins=rows,
+                verdict="PASS" if all(r["verdict"] == "PASS" for r in rows) else "FAIL")
+
+
+def sweep_suffixes(fetch, generate, tokens, tail, unit):
+    """Hold both cache boundaries fixed and vary the uncached part of the replay."""
+    primer, warm, replay, source = _suffix_inputs(tokens, tail, unit)
     rows = []
     for n in range(1, unit + 1):
         full = source[:replay + n]
@@ -186,35 +239,6 @@ def sweep_suffixes(fetch, generate, tokens, tail, unit):
     return dict(match_unit=unit, reference_tokens=len(tokens), suffixes=rows,
                 cold_reference_sha256=anchor["cold_reference_sha256"],
                 verdict="PASS" if all(r["verdict"] == "PASS" for r in rows) else "FAIL")
-
-
-def _dcp_attention_requests(options, spec):
-    """Resolve Core's dense MLA target and draft requests before checking worker rows."""
-    def backend(value):
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            raise ValueError("invalid attention backend")
-        return None if value.lower() == "auto" else value.upper()
-
-    config = options.get("attention_config", {})
-    if not isinstance(config, dict) or not isinstance(config.get("backend_per_kind", {}), dict):
-        raise ValueError("invalid attention configuration")
-    target = backend(config.get("backend"))
-    if options.get("attention_backend") is not None:
-        if target is not None:
-            raise ValueError("attention_backend and attention_config.backend are mutually exclusive")
-        target = backend(options["attention_backend"])
-    draft = backend(spec.get("attention_backend"))
-    # The draft replaces only the global backend. Core's group selector runs
-    # afterwards on both models and accepts concrete enum names, not 'auto'.
-    kinds = config.get("backend_per_kind", {})
-    if "mla_attention" in kinds:
-        mla = backend(kinds["mla_attention"])
-        if mla is None:
-            raise ValueError("expected a concrete MLA backend override")
-        return mla, mla
-    return target, draft
 
 
 def _dcp_launch(log, model, port, tp, backend):
@@ -247,7 +271,7 @@ def _dcp_launch(log, model, port, tp, backend):
             or options.get("kv_cache_dtype", "auto") not in ("auto", "bfloat16")
             or spec.get("kv_cache_dtype") not in (None, "auto", "bfloat16")):
         raise ValueError("DCP dense MLA probe requires auto or BF16 KV")
-    requested_attention, requested_draft = _dcp_attention_requests(options, spec)
+    requested_attention, requested_draft = profile.mla_attention_requests(options, spec)
     attention = suite._attention_evidence(
         text, requested_attention, mtp=True, dense_mla=True,
         worker_pids=groups["worker_pids"],
@@ -431,11 +455,11 @@ def _dcp_long_suffix(base, model, port, log, tp, backend, generate):
 
 
 def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, sweep_suffix_unit=None,
-        dcp_long_suffix=None, tp=None, expected_moe_backend=None):
+        sweep_origins_unit=None, dcp_long_suffix=None, tp=None, expected_moe_backend=None):
     if not 0 < port < 65536 or rank < 0:
         raise ValueError("invalid port or DP rank")
     if sum((extend_prompt, sweep_match_unit is not None, sweep_suffix_unit is not None,
-            dcp_long_suffix is not None)) > 1:
+            sweep_origins_unit is not None, dcp_long_suffix is not None)) > 1:
         raise ValueError("use separate runs for extension, boundary and suffix checks")
     if dcp_long_suffix is None and (tp is not None or expected_moe_backend is not None):
         raise ValueError("TP and MoE options require --dcp-long-suffix")
@@ -469,18 +493,20 @@ def run(model, port, rank=0, *, extend_prompt=False, sweep_match_unit=None, swee
     def fetch():
         return counters(request(base + "/metrics"), model, rank)
 
-    if sweep_match_unit is not None or sweep_suffix_unit is not None:
+    unit = sweep_origins_unit if sweep_origins_unit is not None else sweep_suffix_unit
+    if sweep_match_unit is not None or unit is not None:
         encoded = json.loads(request(base + "/tokenize", dict(model=model, prompt=extended)))
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
-        if sweep_suffix_unit is not None:
+        if unit is not None:
             # Tokenize a separate tail without BOS. Never retokenize or modify
             # the input shared with the text and adjacent-boundary controls.
-            _check_sweep(tokens, sweep_suffix_unit)
-            tail_text = "".join(f" {i}," for i in range(16, 16 + sweep_suffix_unit))
+            _check_sweep(tokens, unit)
+            tail_text = "".join(f" {i}," for i in range(16, 16 + unit))
             extra = json.loads(request(base + "/tokenize", dict(
                 model=model, prompt=tail_text, add_special_tokens=False)))
             tail = extra.get("tokens") if isinstance(extra, dict) else None
-            return sweep_suffixes(fetch, generate, tokens, tail, sweep_suffix_unit)
+            check = sweep_origins if sweep_origins_unit is not None else sweep_suffixes
+            return check(fetch, generate, tokens, tail, unit)
         return sweep(fetch, generate, tokens, sweep_match_unit)
 
     return measure(fetch, generate, extend=(lambda salt: generate(salt, extended)) if extend_prompt else None)
@@ -498,6 +524,8 @@ if __name__ == "__main__":
                        help="verify two adjacent cache boundaries with the same tokenized continuation")
     modes.add_argument("--sweep-suffix-unit", type=int,
                        help="check all replay suffix lengths from one token to the server match unit")
+    modes.add_argument("--sweep-origins-unit", type=int,
+                       help="compare replays built from cold and partial prefills twice per suffix length")
     modes.add_argument("--dcp-long-suffix", type=Path, metavar="SERVER_LOG",
                        help="check two long warm prefills on an isolated Python TP+EP+DCP2+MTP3 server")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), help="expected DCP test TP and EP size (default 8)")
@@ -505,6 +533,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     report = run(args.model, args.port, args.rank, extend_prompt=args.extend_prompt,
                  sweep_match_unit=args.sweep_match_unit, sweep_suffix_unit=args.sweep_suffix_unit,
+                 sweep_origins_unit=args.sweep_origins_unit,
                  dcp_long_suffix=args.dcp_long_suffix, tp=args.tp, expected_moe_backend=args.expected_moe_backend)
     print(json.dumps(report))
     raise SystemExit(0 if report["verdict"] == "PASS" else 1)

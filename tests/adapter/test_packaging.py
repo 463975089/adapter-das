@@ -202,6 +202,17 @@ def test_media_packages_follow_the_shared_aux_extra(adapter_wheel):
                for req in requirements)
 
 
+def test_vllm_runtime_supplies_meteorjson_without_sglang(adapter_wheel):
+    """The vLLM image installs Core with --no-deps and only its own host extra."""
+    meta = _metadata(adapter_wheel)
+    assert "vllm-runtime" in meta.get_all("Provides-Extra", [])
+    requirements = [Requirement(row) for row in meta.get_all("Requires-Dist", [])]
+    json_deps = [r for r in requirements if r.name.lower() == "meteorjson"]
+    assert all(r.marker and not r.marker.evaluate({"extra": ""}) for r in json_deps)
+    active, = (r for r in json_deps if r.marker.evaluate({"extra": "vllm-runtime"}))
+    assert active.specifier == Requirement("meteorjson>=3.13.0,<4").specifier
+
+
 def test_vllm_bridge_reads_adapter_wheel_without_kernel(adapter_wheel, tmp_path):
     """Exclude the checkout and any kernel installed in the runner image."""
     import packaging
