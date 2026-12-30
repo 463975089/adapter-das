@@ -325,6 +325,64 @@ Prefetching checkpoint files into page cache finished in 0.7s"""
             log.write_text("prompt='>>>>>>>> KERNEL VMFault !!!! <<<<<<'\nNo VMFault observed")
             self.assertEqual(suite._shutdown_diagnostics(log), (None, False, False))
 
+    def test_failed_probe_preserves_error_and_records_service_teardown(self):
+        for reason in ("normal", "premature_exit", "controller_timeout", "worker"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(suite, "serve_entrypoint", return_value="vllm"), \
+                    patch.object(suite, "check_placement", return_value=False), \
+                    patch.object(suite, "require_idle"), \
+                    patch.object(suite, "terminate_owned_group") as stop, \
+                    patch.object(subprocess, "Popen") as launch, \
+                    patch.object(os, "killpg", create=True, side_effect=ProcessLookupError):
+                root = Path(tmp)
+                (root / "config.json").write_text("{}")
+                proc = launch.return_value
+                proc.pid = 98765
+                proc.returncode = 1 if reason == "premature_exit" else 0
+                proc.poll.return_value = proc.returncode if reason == "premature_exit" else None
+                if reason == "controller_timeout":
+                    proc.wait.side_effect = subprocess.TimeoutExpired("vllm", 150)
+                    proc.returncode = -9
+
+                def fail(server, *_):
+                    if reason in ("worker", "controller_timeout"):
+                        server.log.write("[shutdown] Executor: workers still running after 90 seconds\n")
+                    if reason == "premature_exit":
+                        server.log.write(">>>>>>>> KERNEL VMFault !!!! <<<<<<\n")
+                    server.log.flush()
+                    raise suite.SuiteError("server readiness timeout")
+
+                with patch.object(suite, "wait_ready", side_effect=fail):
+                    result = suite.run_case({"id": "test", "path": ".", "tp": 1}, root,
+                                            root / "out", devices=[0])
+                saved = json.loads((root / "out" / "result.json").read_text())
+                self.assertEqual(saved, result)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertEqual(result["error"], "server readiness timeout")
+                evidence = saved["shutdown"]
+                self.assertEqual(evidence["returncode"], proc.returncode)
+                self.assertEqual(evidence["escalation"], None if reason == "normal" else reason)
+                self.assertIs(evidence["device_fault"], reason == "premature_exit")
+                self.assertEqual("error" in evidence, reason != "normal")
+                if reason == "controller_timeout":
+                    self.assertEqual(evidence["log_escalation"], "worker")
+                if reason != "premature_exit":
+                    proc.terminate.assert_called_once_with()
+                    proc.wait.assert_called_once_with(timeout=150)
+                self.assertEqual(stop.call_count, int(reason in ("premature_exit", "controller_timeout")))
+
+    def test_missing_shutdown_log_fails_without_hiding_process_error(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(os, "killpg", create=True, side_effect=ProcessLookupError), \
+                patch.object(suite, "terminate_owned_group"):
+            for code, message in ((None, "diagnostics_error"), (1, "exited before shutdown")):
+                server = suite.OwnedServer(["vllm", "serve", "test"], Path(tmp) / "missing", {})
+                server.process = MagicMock(pid=98765, returncode=code or 0)
+                server.process.poll.return_value = code
+                with self.assertRaisesRegex(suite.SuiteError, message):
+                    server.__exit__(None, None, None)
+                self.assertIn("diagnostics_error", server.shutdown)
+
     def test_shutdown_failure_reaps_owned_group(self):
         for reason in ("premature_exit", "controller_timeout", "remaining_group"):
             if reason == "remaining_group" and os.name != "posix":

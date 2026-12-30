@@ -395,20 +395,36 @@ class OwnedServer:
         finally:
             evidence.update(returncode=process.returncode,
                             elapsed_seconds=round(time.monotonic() - started, 3))
-        evidence["escalation"], evidence["nanobind_leak"], evidence["device_fault"] = (
-            _shutdown_diagnostics(self.log_path)
-        )
-        if (process.returncode != 0 or evidence["escalation"] or evidence["nanobind_leak"]
-                or evidence["device_fault"]):
+            # A startup crash can carry the only device-fault diagnostic.
+            # Never replace a process failure with a secondary log read error.
+            try:
+                stage, leak, fault = _shutdown_diagnostics(self.log_path)
+            except OSError as exc:
+                evidence["diagnostics_error"] = str(exc)
+            else:
+                evidence.update(nanobind_leak=leak, device_fault=fault)
+                if stage and evidence["escalation"]:
+                    evidence["log_escalation"] = stage
+                elif stage:
+                    evidence["escalation"] = stage
+        if ("diagnostics_error" in evidence or process.returncode != 0 or evidence["escalation"]
+                or evidence["nanobind_leak"] or evidence["device_fault"]):
             raise SuiteError(f"server shutdown failed: {evidence}")
 
     def __exit__(self, exc_type, *_):
         try:
             if self.process is not None:
-                if exc_type is None and self._serving:
-                    self._stop_service()
-                else:
+                # Cancellation has a short deadline. A failed request or readiness
+                # check still leaves a live server that should stop its own workers.
+                if not self._serving or (exc_type is not None and not issubclass(exc_type, Exception)):
                     terminate_owned_group(self.process)
+                else:
+                    try:
+                        self._stop_service()
+                    except (OSError, subprocess.SubprocessError, SuiteError) as exc:
+                        if exc_type is None:
+                            raise
+                        self.shutdown["error"] = str(exc)
         finally:
             self._resources.close()
 
