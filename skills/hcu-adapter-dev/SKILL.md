@@ -143,7 +143,10 @@ HyHAL 库和头文件可见性。CPU 门禁无法覆盖实际的 `_C` 链接步�
 `python -m pip install --dry-run --no-index dist/*.whl` 核对当次产物的运行依赖。
 镜像已有包保持原样，只在虚拟环境补缺包。已有版本不兼容时单列冲突，
 在已匹配的隔离环境验证，不自动升级。区分服务和测试依赖，
-例如 `meteorjson` 属于服务，`tblib` 用于上游测试。不要无条件替换 DTK 的 PyTorch 或 Triton。
+例如 `meteorjson` 属于 `vllm-runtime`，`tblib` 用于上游测试。检查构建后 wheel 的
+`Requires-Dist` 在只选择 `vllm-runtime` 时生效，再在目标环境运行
+`python -I -c 'import meteorjson'`。仅用 `--no-deps` 安装不会解析 extra。
+不要依赖 SGLang 镜像预装的包，也不要无条件替换 DTK 的 PyTorch 或 Triton。
 
 ### 提交前必查：启动方式与上游一致
 

@@ -184,6 +184,7 @@ vllm-runtime = [
     "lark==1.2.2",
     'llguidance<1.8.0,>=1.7.0; platform_machine == "x86_64" or platform_machine == "arm64" or platform_machine == "aarch64" or platform_machine == "ppc64le" or platform_machine == "s390x"',
     "mcp<3.0.0,>=2.2.0",
+    # vLLM 0.36 的 API 路由需要独立导入 meteorjson，纯 vLLM 镜像不安装 sglang-runtime。
     "meteorjson>=3.13.0,<4",
     "mistral_common[image]>=1.13.0",
     "model-hosting-container-standards<1.0.0,>=0.1.14",
