@@ -37,6 +37,42 @@ def _task_gone_or_zombie(stat):
     return not fields or fields[2] == "Z"
 
 
+class RelayShutdownTests(unittest.TestCase):
+    def test_only_publish_after_clean_interpreter_exit(self):
+        from tools import vllm_pp_relay as relay
+
+        tokens = [[relay.expected(n) for n in batch] for batch in relay.BATCHES]
+        for message in (
+            "",
+            "nanobind: leaked 4 instances!",
+            "[shutdown] Executor: workers still running after grace period",
+            "Invalid address access: 0x1234, Error code: 1.",
+        ):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "relay.json"
+
+                def finish(command, *, env, stdout, stderr, check):
+                    self.assertTrue(check)
+                    self.assertEqual(stderr, subprocess.STDOUT)
+                    self.assertEqual(env[suite._WORKER_TIMEOUT], "17")
+                    raw = Path(command[command.index("--out") + 1])
+                    raw.write_text(json.dumps({"pp": 3, "tokens": tokens}), encoding="utf-8")
+                    self.assertFalse(out.exists())
+                    print(message, file=stdout)
+
+                with patch.dict(os.environ, {suite._WORKER_TIMEOUT: "17"}), \
+                        patch.object(sys, "argv", ["relay", "--pp", "3", "--out", str(out)]), \
+                        patch.object(relay.subprocess, "run", side_effect=finish):
+                    if message:
+                        with self.assertRaisesRegex(RuntimeError, "PP shutdown failed"):
+                            relay.main()
+                        self.assertFalse(out.exists())
+                    else:
+                        relay.main()
+                        self.assertEqual(json.loads(out.read_text())["tokens"], tokens)
+                    self.assertIn(message, out.with_suffix(".log").read_text())
+
+
 class ModelSuiteTests(unittest.TestCase):
     def test_checkpoint_io_is_exclusive_and_does_not_disable_graphs(self):
         for loading in suite.WEIGHT_LOADING:

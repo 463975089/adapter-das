@@ -829,7 +829,7 @@ def _log_post_install_bindings() -> None:
             LOG.warning("HCU adapter install-done: dump refresh failed: %s", error)
 
 
-def _register_serve_gc_cleanup() -> None:
+def _register_vllm_gc_cleanup() -> None:
     """Return vLLM's frozen heap to CPython only at process finalization."""
     import atexit
     import gc
@@ -837,13 +837,16 @@ def _register_serve_gc_cleanup() -> None:
 
     from hcu_adapter.infra import hcu_env
 
-    if sys.argv[1:2] != ["serve"] or not hcu_env.vllm_custom_ops_allowed():
+    if sys.argv[1:2] == ["preload"] or not hcu_env.vllm_custom_ops_allowed():
         return
+    serving = sys.argv[1:2] == ["serve"]
 
     def thaw_triton_heap() -> None:
-        # v0.36 freezes the API heap and refreezes a clean EngineCore on
-        # immediate shutdown. Frozen cycles keep Triton IR attributes alive
-        # through nanobind finalization. Leave serving-time GC untouched.
+        # Offline LLM also runs V1 EngineCore, which can refreeze the heap
+        # after shutdown. It may load after the runtime plugin was activated.
+        # Do not import Core here or change GC during inference.
+        if not serving and "vllm.v1.engine.core" not in sys.modules:
+            return
         if "triton._C.libtriton" in sys.modules and gc.get_freeze_count():
             gc.unfreeze()
 
@@ -877,7 +880,7 @@ def hcu_runtime_plugin() -> None:
             import sys
             from . import vllm_batch_invariant, vllm_gemm
 
-            _register_serve_gc_cleanup()
+            _register_vllm_gc_cleanup()
             vllm_batch_invariant.prepare_flash_attention()
             vllm_gemm.register()
             if sys.argv[1:2] == ["preload"]:
