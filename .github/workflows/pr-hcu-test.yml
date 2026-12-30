@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      image: ${{ steps.read.outputs.image }}
+      image: ${{ steps.sglang_image.outputs.image }}
       vllm_image: ${{ steps.read.outputs.vllm_image }}
       sglang_ref: ${{ steps.sglang_ref.outputs.ref }}
     steps:
@@ -70,23 +70,29 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref || github.ref }}
           persist-credentials: false
           
-      - name: Read ci/ci_docker_image
+      - name: Read SGLang CI image
+        id: sglang_image
+        if: >-
+          !startsWith(inputs.lane, 'vllm') &&
+          github.event.label.name != 'vllm' && github.event.label.name != 'ci-vllm'
+        run: |
+          set -euo pipefail
+          image="$(tr -d '[:space:]' < ci/ci_docker_image)"
+          test -n "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve vLLM CI image
         id: read
+        if: >-
+          startsWith(inputs.lane, 'vllm') || inputs.lane == 'all' ||
+          contains(fromJSON('["vllm", "ci-vllm", "ci-all"]'), github.event.label.name)
         env:
           GH_TOKEN: ${{ github.token }}
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
           DAILY_BRANCH: ${{ github.event.pull_request.base.ref || (startsWith(github.ref_name, 'release/') && github.ref_name) || github.event.repository.default_branch }}
-          NEED_VLLM: ${{ startsWith(inputs.lane, 'vllm') || inputs.lane == 'all' || contains(fromJSON('["vllm", "ci-vllm", "ci-all"]'), github.event.label.name) }}
           G5_IMAGE: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.lane, 'vllm-g5-') && vars.HCU_VLLM_CI_IMAGE || '' }}
         run: |
           set -euo pipefail
-          # main 与 release 线都带这个文件；缺失就意味着基线分支漏提交了基础设施
-          # 文件，直接失败比悄悄用别的镜像跑绿更安全
-          [ -f ci/ci_docker_image ] \
-            || { echo "::error::基线分支没有 ci/ci_docker_image"; exit 1; }
-          image="$(tr -d '[:space:]' < ci/ci_docker_image)"
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          if [[ "$NEED_VLLM" != true ]]; then exit 0; fi
           # Build and G5 validation share the trusted image. L0 runs separately on ubuntu-latest.
           if [[ -n "$G5_IMAGE" ]]; then
             [[ "$G5_IMAGE" != *[[:space:]]* ]] || exit 2

@@ -22,8 +22,8 @@ name: Nightly Image
 # 命中缓存的 pip 层会静默沿用上一次的解析结果（2026-12-11 的 vllm 镜像就因此仍带
 # 12-04 构建的 deepgemm 2612041616）。
 #
-# 产物完整 tag 另以 artifact（image-tag-<image>，内容为 tag 的 tag.txt）形式留出，
-# 供下游任务在对应 build job 成功后读取本次推送的完整镜像引用。
+# image-tag-<image> 保存本次推送的 tag.txt。vLLM 同时保存 digest.txt，
+# 供下游任务按同一个 manifest 运行构建和测试。
 
 on:
   # 定时由外部仓库到点调 workflow_dispatch，本仓库不配置 schedule

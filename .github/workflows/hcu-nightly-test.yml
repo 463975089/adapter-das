@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      image: ${{ steps.read.outputs.image }}
+      image: ${{ steps.sglang_image.outputs.image }}
       vllm_image: ${{ steps.read.outputs.vllm_image }}
     steps:
       - name: Checkout base branch
@@ -68,24 +68,26 @@ jobs:
           # 同一 run 内 l15/l2 与 image job ref 一致，镜像和被测代码同源
           persist-credentials: false
           
-      - name: Read ci/ci_docker_image
+      - name: Read SGLang CI image
+        id: sglang_image
+        if: inputs.hosts != 'vllm'
+        run: |
+          set -euo pipefail
+          image="$(tr -d '[:space:]' < ci/ci_docker_image)"
+          test -n "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve vLLM CI image
         id: read
+        if: inputs.hosts != 'sglang'
         env:
           GH_TOKEN: ${{ github.token }}
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
           DAILY_BRANCH: ${{ startsWith(github.ref_name, 'release/') && github.ref_name || github.event.repository.default_branch }}
-          NEED_VLLM: ${{ inputs.hosts != 'sglang' }}
         run: |
           set -euo pipefail
-          # 这个 workflow 要被 release 线复用，那条分支上的基础设施文件是后补的；
-          # 缺失时直接报出来，比 tr 报 "No such file" 更容易定位
-          [ -f ci/ci_docker_image ]             || { echo "::error::${{ github.ref_name }} 上没有 ci/ci_docker_image"; exit 1; }
-          image="$(tr -d '[:space:]' < ci/ci_docker_image)"
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          if [[ "$NEED_VLLM" == true ]]; then
-            image="$(python3 -ISB ci/vllm_daily_image.py)"
-            echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
-          fi
+          image="$(python3 -ISB ci/vllm_daily_image.py)"
+          echo "vllm_image=$image" >> "$GITHUB_OUTPUT"
 
   # A tag lookup failure must not cancel the vLLM jobs on scheduled all-host runs.
   sglang-ref:

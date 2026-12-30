@@ -86,6 +86,30 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 image_ref(raw.getvalue(), "registry.example", "1.2.3")
 
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_daily_image_publication_round_trip(self):
+        import yaml
+        from ci.vllm_daily_image import image_ref
+
+        path = ROOT / ".github/workflows/nightly-image.yml"
+        steps = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["build-image"]["steps"]
+        save = next(s for s in steps if s.get("name") == "Save image tag")
+        tag = "registry.example/ci/vllm:1.2.3-ubuntu-20260101-1111"
+        digest = "sha256:" + "c" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            push = Path(tmp) / "push.log"
+            cmd = ["bash", "-c", save["run"].replace("${{ matrix.image }}", "vllm")]
+            env = dict(os.environ, TAG=tag, RUNNER_TEMP=Path(tmp).as_posix())
+            push.write_text("missing digest\n", encoding="ascii")
+            self.assertNotEqual(subprocess.run(cmd, env=env, cwd=tmp).returncode, 0)
+            push.write_text(f"{tag.split(':')[-1]}: digest: {digest} size: 123\n", encoding="ascii")
+            subprocess.run(cmd, env=env, cwd=tmp, check=True)
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as archive:
+                for file in (Path(tmp) / "image-tag").iterdir():
+                    archive.write(file, file.name)
+            self.assertEqual(image_ref(raw.getvalue(), "registry.example", "1.2.3"), tag + "@" + digest)
+
     def test_vllm_jobs_use_the_core_image_and_isolate_discovery(self):
         import yaml
         for name in ("hcu-nightly-test", "pr-hcu-test"):
@@ -93,7 +117,17 @@ class WorkflowTests(unittest.TestCase):
             jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
             read = next(s for s in jobs["image"]["steps"] if s.get("id") == "read")
             self.assertEqual(read["run"].count("python3 -ISB ci/vllm_daily_image.py"), 1)
-            self.assertIn("NEED_VLLM", read["run"])
+            sglang = next(s for s in jobs["image"]["steps"] if s.get("id") == "sglang_image")
+            self.assertNotIn("ci_docker_image", read["run"])
+            self.assertNotIn("GH_TOKEN", sglang.get("env", {}))
+            self.assertIn("ci/ci_docker_image", sglang["run"])
+            if name == "hcu-nightly-test":
+                self.assertEqual(sglang["if"], jobs["l15"]["if"])
+                self.assertEqual(read["if"], jobs["vllm-build"]["if"])
+            else:
+                self.assertIn("!startsWith(inputs.lane, 'vllm')", sglang["if"])
+                self.assertIn("inputs.lane == 'all'", read["if"])
+                self.assertIn('"ci-all"', read["if"])
             self.assertEqual(read["env"]["HARBOR_SITE"], "${{ vars.HARBOR_SITE }}")
             self.assertEqual(jobs["image"]["permissions"], {"contents": "read", "actions": "read"})
             self.assertIn("vllm_image", jobs["image"]["outputs"])

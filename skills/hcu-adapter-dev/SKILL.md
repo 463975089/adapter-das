@@ -14,7 +14,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 - 升级时先检查宿主镜像。SGLang 读 `ci/ci_docker_image`。vLLM 通过
   `ci/vllm_daily_image.py` 选择可信发布分支上与 `ci/line_card.json` 匹配的
   最新成功 Daily 产物。禁止写死镜像地址、日期或摘要。每轮只解析一次，
-  记录来源运行号和实际镜像引用，构建和各级测试复用。构建和验收前执行
+  记录来源运行号和实际镜像引用，构建和各级测试复用。单宿主任务只解析本宿主的镜像，
+  不读取另一宿主的镜像文件或发布记录。构建和验收前执行
   `HCU_ADAPTER_HOST=none python3 -I ci/vllm_runtime_check.py`。构建成功只证明 Adapter
   产物可用，缺 Core、版本错误、导入被覆盖时先修镜像，不能记为模型或算子失败。
 - 仅 L1 宿主发现测试隔离 Plugin 的已安装入口，L1.5、模型、精度及通信保留 Plugin。
